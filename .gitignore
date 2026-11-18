@@ -1,0 +1,7 @@
+/kvraft
+/bin/
+*.test
+*.out
+coverage.*
+/data/
+.DS_Store

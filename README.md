@@ -32,7 +32,7 @@ client ──HTTP──▶ node (leader)
 | Package | Responsibility |
 |---|---|
 | `internal/store` | Deterministic in-memory state machine (the thing being replicated) |
-| `internal/raft` | Leader election, log replication, persistence, snapshots *(planned)* |
+| `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: Figure 2 state and RPC types)* |
 | `internal/transport` | RPC between nodes *(planned)* |
 | `cmd/kvraft` | Node binary + client-facing HTTP API |
 

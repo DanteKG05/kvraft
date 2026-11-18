@@ -2,6 +2,7 @@ package raft
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,7 +23,7 @@ func (nopTransport) AppendEntries(context.Context, string, AppendEntriesArgs) (A
 
 type nopStateMachine struct{}
 
-func (nopStateMachine) Apply([]byte) {}
+func (nopStateMachine) Apply(int, []byte) {}
 
 // Compile-time checks that the doubles and SystemClock satisfy the
 // interfaces.
@@ -111,26 +112,39 @@ func validConfig() nodeConfig {
 	}
 }
 
-func TestNewNodeRejectsInvalidConfig(t *testing.T) {
+func TestNewNodeValidatesConfig(t *testing.T) {
 	tests := []struct {
-		name       string
+		name string
+		// invalidate breaks one field of a valid config; nil keeps it valid.
 		invalidate func(*nodeConfig)
+		// wantErr is a substring of the expected error; "" means success.
+		wantErr string
 	}{
-		{"empty id", func(c *nodeConfig) { c.id = "" }},
-		{"empty peer id", func(c *nodeConfig) { c.peers = []string{"n2", ""} }},
-		{"self in peers", func(c *nodeConfig) { c.peers = []string{"n2", "n1"} }},
-		{"duplicate peer", func(c *nodeConfig) { c.peers = []string{"n2", "n3", "n2"} }},
-		{"nil transport", func(c *nodeConfig) { c.transport = nil }},
-		{"nil state machine", func(c *nodeConfig) { c.sm = nil }},
-		{"nil clock", func(c *nodeConfig) { c.clock = nil }},
+		{"valid", nil, ""},
+		{"valid single node", func(c *nodeConfig) { c.peers = nil }, ""},
+		{"empty id", func(c *nodeConfig) { c.id = "" }, "node id must not be empty"},
+		{"empty peer id", func(c *nodeConfig) { c.peers = []string{"n2", ""} }, "peer id must not be empty"},
+		{"self in peers", func(c *nodeConfig) { c.peers = []string{"n2", "n1"} }, "must not include the node itself"},
+		{"duplicate peer", func(c *nodeConfig) { c.peers = []string{"n2", "n3", "n2"} }, "duplicate peer"},
+		{"nil transport", func(c *nodeConfig) { c.transport = nil }, "transport must not be nil"},
+		{"nil state machine", func(c *nodeConfig) { c.sm = nil }, "state machine must not be nil"},
+		{"nil clock", func(c *nodeConfig) { c.clock = nil }, "clock must not be nil"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := validConfig()
-			tt.invalidate(&c)
+			if tt.invalidate != nil {
+				tt.invalidate(&c)
+			}
 			n, err := NewNode(c.id, c.peers, c.transport, c.sm, c.clock)
-			if err == nil {
-				t.Fatalf("NewNode succeeded, want error")
+			if tt.wantErr == "" {
+				if err != nil || n == nil {
+					t.Fatalf("NewNode = (%v, %v), want a node and no error", n, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("NewNode error = %v, want one containing %q", err, tt.wantErr)
 			}
 			if n != nil {
 				t.Errorf("NewNode returned a node alongside error %v", err)
@@ -139,10 +153,31 @@ func TestNewNodeRejectsInvalidConfig(t *testing.T) {
 	}
 }
 
-func TestNewNodeAcceptsValidConfig(t *testing.T) {
-	c := validConfig()
-	if _, err := NewNode(c.id, c.peers, c.transport, c.sm, c.clock); err != nil {
-		t.Fatalf("NewNode(validConfig()): %v", err)
+// TestStatusReflectsState sets every field Status reports to a distinct
+// non-zero value, so a field that is mis-mapped or hardcoded fails.
+func TestStatusReflectsState(t *testing.T) {
+	n := newTestNode(t, "n1", []string{"n2", "n3"})
+	n.mu.Lock()
+	n.role = Leader
+	n.currentTerm = 7
+	n.votedFor = "n2"
+	n.log = append(n.log, LogEntry{Term: 2}, LogEntry{Term: 4}, LogEntry{Term: 5}, LogEntry{Term: 5})
+	n.commitIndex = 3
+	n.lastApplied = 2
+	n.mu.Unlock()
+
+	want := Status{
+		ID:           "n1",
+		Role:         Leader,
+		Term:         7,
+		VotedFor:     "n2",
+		CommitIndex:  3,
+		LastApplied:  2,
+		LastLogIndex: 4,
+		LastLogTerm:  5,
+	}
+	if got := n.Status(); got != want {
+		t.Errorf("Status() = %+v, want %+v", got, want)
 	}
 }
 

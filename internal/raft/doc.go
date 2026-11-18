@@ -1,0 +1,19 @@
+// Package raft implements the Raft consensus algorithm as described in
+// "In Search of an Understandable Consensus Algorithm (Extended Version)"
+// by Diego Ongaro and John Ousterhout (2014). Section references such as
+// §5.3 point into that paper; "Figure 2" is its one-page summary of the
+// protocol, and the names in this package (currentTerm, votedFor, log,
+// commitIndex, lastApplied, nextIndex, matchIndex) follow it on purpose so
+// the code can be read side by side with the paper.
+//
+// Why from scratch: the point of this project is to understand and explain
+// consensus, so the algorithm is implemented directly rather than wrapped
+// (see DECISIONS.md D001).
+//
+// Why the interfaces live here: a Node depends on three things it does not
+// own, a Transport to reach peers, a StateMachine to apply committed
+// commands to, and a Clock for timeouts. Each is declared in this package,
+// next to the code that consumes it, so implementations (for example
+// internal/transport) can import raft's message types without creating an
+// import cycle (see DECISIONS.md D004).
+package raft

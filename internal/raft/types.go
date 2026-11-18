@@ -1,0 +1,104 @@
+package raft
+
+import "fmt"
+
+// Role is the part a server currently plays in the cluster (§5.1). Every
+// server is in exactly one role at a time.
+//
+// The zero value is Follower, because every server starts as a follower
+// (§5.2).
+type Role int
+
+const (
+	// Follower is passive: it only responds to RPCs from leaders and
+	// candidates (§5.1).
+	Follower Role = iota
+	// Candidate is a server trying to become leader by collecting votes
+	// (§5.2).
+	Candidate
+	// Leader handles all client requests and replicates its log to the
+	// followers (§5.1, §5.3).
+	Leader
+)
+
+// String returns the lower-case role name, e.g. "follower". It is used in
+// logs and in the HTTP status API.
+func (r Role) String() string {
+	switch r {
+	case Follower:
+		return "follower"
+	case Candidate:
+		return "candidate"
+	case Leader:
+		return "leader"
+	default:
+		return fmt.Sprintf("Role(%d)", int(r))
+	}
+}
+
+// LogEntry is one slot of the replicated log (Figure 2, "log[]"): a command
+// for the state machine plus the term in which the leader received it.
+//
+// An entry's index is its position in the log rather than a stored field;
+// see Node.log for how positions map to indices.
+type LogEntry struct {
+	// Term is the leader's term when the entry was created (§5.3). Terms
+	// are what the consistency check in AppendEntries compares.
+	Term int
+	// Command is an opaque, already-encoded state machine command. Raft
+	// never interprets it; it only replicates it and hands it to the
+	// StateMachine once committed. It is nil for the sentinel entry at
+	// index 0.
+	Command []byte
+}
+
+// RequestVoteArgs are the arguments of the RequestVote RPC, sent by
+// candidates to gather votes (Figure 2, §5.2).
+type RequestVoteArgs struct {
+	// Term is the candidate's term.
+	Term int
+	// CandidateID is the candidate requesting the vote.
+	CandidateID string
+	// LastLogIndex is the index of the candidate's last log entry (§5.4.1).
+	LastLogIndex int
+	// LastLogTerm is the term of the candidate's last log entry (§5.4.1).
+	LastLogTerm int
+}
+
+// RequestVoteReply is the result of the RequestVote RPC (Figure 2).
+type RequestVoteReply struct {
+	// Term is the receiver's currentTerm, for the candidate to update
+	// itself if it is behind.
+	Term int
+	// VoteGranted is true if the receiver voted for the candidate.
+	VoteGranted bool
+}
+
+// AppendEntriesArgs are the arguments of the AppendEntries RPC, sent by the
+// leader to replicate log entries (§5.3) and, with no entries, as a
+// heartbeat (§5.2).
+type AppendEntriesArgs struct {
+	// Term is the leader's term.
+	Term int
+	// LeaderID lets followers redirect clients to the leader.
+	LeaderID string
+	// PrevLogIndex is the index of the log entry immediately preceding the
+	// new ones.
+	PrevLogIndex int
+	// PrevLogTerm is the term of the entry at PrevLogIndex.
+	PrevLogTerm int
+	// Entries are the log entries to store; empty for a heartbeat.
+	Entries []LogEntry
+	// LeaderCommit is the leader's commitIndex.
+	LeaderCommit int
+}
+
+// AppendEntriesReply is the result of the AppendEntries RPC (Figure 2).
+type AppendEntriesReply struct {
+	// Term is the receiver's currentTerm, for the leader to update itself
+	// if it is behind.
+	Term int
+	// Success is true if the follower contained an entry matching
+	// PrevLogIndex and PrevLogTerm.
+	Success bool
+}

@@ -3,6 +3,7 @@ package raft
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 )
 
@@ -21,6 +22,9 @@ type Node struct {
 	transport Transport
 	sm        StateMachine
 	clock     Clock
+	// logger already carries the "node" attribute; code that logs adds
+	// "term" and "role" (AGENTS.md).
+	logger *slog.Logger
 
 	mu sync.Mutex
 
@@ -70,51 +74,89 @@ type Node struct {
 	matchIndex map[string]int
 }
 
+// Config holds everything NewNode needs to build a Node. Required fields
+// must be set; optional fields have the zero-value defaults documented on
+// each field, applied in one place by NewNode.
+//
+// Config grows with the milestones that need new dependencies (a Persister
+// in #3, injectable randomness in #4); adding a field does not change
+// NewNode's signature or any existing caller. See DECISIONS.md D007.
+type Config struct {
+	// ID identifies this node. Required: must be non-empty.
+	ID string
+	// Peers lists the IDs of every other member of the cluster. It may be
+	// empty (a single-node cluster) but must not contain ID, empty
+	// strings, or duplicates. NewNode copies it, so the caller may reuse
+	// the slice.
+	Peers []string
+	// Transport sends RPCs to peers. Required.
+	Transport Transport
+	// StateMachine receives committed commands. Required.
+	StateMachine StateMachine
+	// Clock drives timeouts. Optional: nil means SystemClock{}. Tests
+	// inject a fake.
+	Clock Clock
+	// Logger receives the node's log output. Optional: nil means
+	// slog.Default(). NewNode adds a "node" attribute with ID, so callers
+	// do not need to.
+	Logger *slog.Logger
+}
+
 // NewNode returns a node that starts, like every Raft server, as a follower
 // in term 0 with an empty log and no vote cast (§5.2).
 //
-// id must be non-empty. peers lists every other member of the cluster: it
-// may be empty (a single-node cluster) but must not contain id, empty
-// strings, or duplicates. transport, sm, and clock must be non-nil (a
-// typed nil pointer wrapped in a non-nil interface is not detected). NewNode
-// copies peers, so the caller may reuse the slice.
+// NewNode validates cfg as documented on each Config field and returns an
+// error naming the first invalid field (e.g. "Config.Transport"). A typed nil pointer wrapped in a
+// non-nil interface (for example a nil *MyTransport) is not detected.
 //
 // NewNode does not start any goroutines.
-func NewNode(id string, peers []string, transport Transport, sm StateMachine, clock Clock) (*Node, error) {
-	if id == "" {
-		return nil, errors.New("raft: node id must not be empty")
+func NewNode(cfg Config) (*Node, error) {
+	if cfg.ID == "" {
+		return nil, errors.New("raft: Config.ID must not be empty")
 	}
-	seen := make(map[string]bool, len(peers))
-	for _, p := range peers {
+	seen := make(map[string]bool, len(cfg.Peers))
+	for _, p := range cfg.Peers {
 		switch {
 		case p == "":
-			return nil, errors.New("raft: peer id must not be empty")
-		case p == id:
-			return nil, fmt.Errorf("raft: peers must not include the node itself (%q)", id)
+			return nil, errors.New("raft: Config.Peers must not contain an empty ID")
+		case p == cfg.ID:
+			return nil, fmt.Errorf("raft: Config.Peers must not include the node itself (%q)", cfg.ID)
 		case seen[p]:
-			return nil, fmt.Errorf("raft: duplicate peer %q", p)
+			return nil, fmt.Errorf("raft: Config.Peers contains %q twice", p)
 		}
 		seen[p] = true
 	}
-	if transport == nil {
-		return nil, errors.New("raft: transport must not be nil")
+	if cfg.Transport == nil {
+		return nil, errors.New("raft: Config.Transport must not be nil")
 	}
-	if sm == nil {
-		return nil, errors.New("raft: state machine must not be nil")
-	}
-	if clock == nil {
-		return nil, errors.New("raft: clock must not be nil")
+	if cfg.StateMachine == nil {
+		return nil, errors.New("raft: Config.StateMachine must not be nil")
 	}
 
+	cfg = cfg.withDefaults()
+
 	return &Node{
-		id:        id,
-		peers:     append([]string(nil), peers...),
-		transport: transport,
-		sm:        sm,
-		clock:     clock,
+		id:        cfg.ID,
+		peers:     append([]string(nil), cfg.Peers...),
+		transport: cfg.Transport,
+		sm:        cfg.StateMachine,
+		clock:     cfg.Clock,
+		logger:    cfg.Logger.With("node", cfg.ID),
 		role:      Follower,
 		log:       []LogEntry{{Term: 0}}, // sentinel at index 0, see Node.log
 	}, nil
+}
+
+// withDefaults returns a copy of c with every unset optional field replaced
+// by its documented default. It is the only place defaults are chosen.
+func (c Config) withDefaults() Config {
+	if c.Clock == nil {
+		c.Clock = SystemClock{}
+	}
+	if c.Logger == nil {
+		c.Logger = slog.Default()
+	}
+	return c
 }
 
 // Status is a point-in-time snapshot of a node's state, for tests,
@@ -164,8 +206,8 @@ func (n *Node) lastLogIndex() int {
 }
 
 // lastLogTerm returns the term of the last entry in the log, or 0 if the
-// log holds only the sentinel. Used by the election restriction (§5.4.1). The caller must
-// hold n.mu.
+// log holds only the sentinel. Used by the election restriction (§5.4.1).
+// The caller must hold n.mu.
 func (n *Node) lastLogTerm() int {
 	return n.log[len(n.log)-1].Term
 }

@@ -1,7 +1,9 @@
 package raft
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -25,19 +27,42 @@ type nopStateMachine struct{}
 
 func (nopStateMachine) Apply(int, []byte) {}
 
+// stubClock is a Clock distinct from SystemClock, so tests can tell
+// whether NewNode kept an injected clock or substituted the default. It is
+// only for identity checks: After never fires, so a timer wait on it would
+// hang. Election tests (#4) need a real fake clock.
+type stubClock struct{}
+
+func (*stubClock) Now() time.Time                       { return time.Time{} }
+func (*stubClock) After(time.Duration) <-chan time.Time { return nil }
+
 // Compile-time checks that the doubles and SystemClock satisfy the
 // interfaces.
 var (
 	_ Transport    = nopTransport{}
 	_ StateMachine = nopStateMachine{}
 	_ Clock        = SystemClock{}
+	_ Clock        = (*stubClock)(nil)
 )
+
+// validConfig returns a Config that NewNode accepts, with only the
+// required fields set. Tests change one field at a time from here.
+func validConfig() Config {
+	return Config{
+		ID:           "n1",
+		Peers:        []string{"n2", "n3"},
+		Transport:    nopTransport{},
+		StateMachine: nopStateMachine{},
+	}
+}
 
 func newTestNode(t *testing.T, id string, peers []string) *Node {
 	t.Helper()
-	n, err := NewNode(id, peers, nopTransport{}, nopStateMachine{}, SystemClock{})
+	cfg := validConfig()
+	cfg.ID, cfg.Peers = id, peers
+	n, err := NewNode(cfg)
 	if err != nil {
-		t.Fatalf("NewNode(%q, %v): %v", id, peers, err)
+		t.Fatalf("NewNode(%+v): %v", cfg, err)
 	}
 	return n
 }
@@ -92,43 +117,26 @@ func TestNewNodeCopiesPeers(t *testing.T) {
 	}
 }
 
-// nodeConfig bundles NewNode's arguments so table-driven tests can start
-// from a valid config and break one field at a time.
-type nodeConfig struct {
-	id        string
-	peers     []string
-	transport Transport
-	sm        StateMachine
-	clock     Clock
-}
-
-func validConfig() nodeConfig {
-	return nodeConfig{
-		id:        "n1",
-		peers:     []string{"n2", "n3"},
-		transport: nopTransport{},
-		sm:        nopStateMachine{},
-		clock:     SystemClock{},
-	}
-}
-
 func TestNewNodeValidatesConfig(t *testing.T) {
 	tests := []struct {
 		name string
-		// invalidate breaks one field of a valid config; nil keeps it valid.
-		invalidate func(*nodeConfig)
+		// invalidate changes one field of a valid config; nil keeps it as is.
+		invalidate func(*Config)
 		// wantErr is a substring of the expected error; "" means success.
 		wantErr string
 	}{
-		{"valid", nil, ""},
-		{"valid single node", func(c *nodeConfig) { c.peers = nil }, ""},
-		{"empty id", func(c *nodeConfig) { c.id = "" }, "node id must not be empty"},
-		{"empty peer id", func(c *nodeConfig) { c.peers = []string{"n2", ""} }, "peer id must not be empty"},
-		{"self in peers", func(c *nodeConfig) { c.peers = []string{"n2", "n1"} }, "must not include the node itself"},
-		{"duplicate peer", func(c *nodeConfig) { c.peers = []string{"n2", "n3", "n2"} }, "duplicate peer"},
-		{"nil transport", func(c *nodeConfig) { c.transport = nil }, "transport must not be nil"},
-		{"nil state machine", func(c *nodeConfig) { c.sm = nil }, "state machine must not be nil"},
-		{"nil clock", func(c *nodeConfig) { c.clock = nil }, "clock must not be nil"},
+		{"valid with only required fields", nil, ""},
+		{"valid with all optional fields", func(c *Config) {
+			c.Clock = &stubClock{}
+			c.Logger = slog.New(slog.DiscardHandler)
+		}, ""},
+		{"valid single node", func(c *Config) { c.Peers = nil }, ""},
+		{"empty id", func(c *Config) { c.ID = "" }, "Config.ID must not be empty"},
+		{"empty peer id", func(c *Config) { c.Peers = []string{"n2", ""} }, "Config.Peers must not contain an empty ID"},
+		{"self in peers", func(c *Config) { c.Peers = []string{"n2", "n1"} }, "Config.Peers must not include the node itself"},
+		{"duplicate peer", func(c *Config) { c.Peers = []string{"n2", "n3", "n2"} }, `Config.Peers contains "n2" twice`},
+		{"nil transport", func(c *Config) { c.Transport = nil }, "Config.Transport must not be nil"},
+		{"nil state machine", func(c *Config) { c.StateMachine = nil }, "Config.StateMachine must not be nil"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -136,7 +144,7 @@ func TestNewNodeValidatesConfig(t *testing.T) {
 			if tt.invalidate != nil {
 				tt.invalidate(&c)
 			}
-			n, err := NewNode(c.id, c.peers, c.transport, c.sm, c.clock)
+			n, err := NewNode(c)
 			if tt.wantErr == "" {
 				if err != nil || n == nil {
 					t.Fatalf("NewNode = (%v, %v), want a node and no error", n, err)
@@ -150,6 +158,73 @@ func TestNewNodeValidatesConfig(t *testing.T) {
 				t.Errorf("NewNode returned a node alongside error %v", err)
 			}
 		})
+	}
+}
+
+func TestConfigWithDefaults(t *testing.T) {
+	t.Run("unset optional fields get defaults", func(t *testing.T) {
+		got := validConfig().withDefaults()
+		if _, ok := got.Clock.(SystemClock); !ok {
+			t.Errorf("Clock = %T, want SystemClock", got.Clock)
+		}
+		if got.Logger != slog.Default() {
+			t.Errorf("Logger = %p, want slog.Default() %p", got.Logger, slog.Default())
+		}
+	})
+	t.Run("set optional fields are kept", func(t *testing.T) {
+		c, l := &stubClock{}, slog.New(slog.DiscardHandler)
+		cfg := validConfig()
+		cfg.Clock, cfg.Logger = c, l
+		got := cfg.withDefaults()
+		if gotClock, ok := got.Clock.(*stubClock); !ok || gotClock != c {
+			t.Errorf("Clock = %#v, want the injected *stubClock %p", got.Clock, c)
+		}
+		if got.Logger != l {
+			t.Errorf("Logger = %p, want the injected logger %p", got.Logger, l)
+		}
+	})
+}
+
+// TestNewNodeAppliesDefaults checks that NewNode goes through withDefaults
+// rather than storing nil optional fields.
+func TestNewNodeAppliesDefaults(t *testing.T) {
+	n := newTestNode(t, "n1", nil)
+	if _, ok := n.clock.(SystemClock); !ok {
+		t.Errorf("clock = %T, want SystemClock", n.clock)
+	}
+	if n.logger == nil {
+		t.Error("logger is nil, want slog.Default() with a node attribute")
+	}
+}
+
+func TestNewNodeKeepsInjectedClock(t *testing.T) {
+	c := &stubClock{}
+	cfg := validConfig()
+	cfg.Clock = c
+	n, err := NewNode(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := n.clock.(*stubClock); !ok || got != c {
+		t.Errorf("clock = %#v, want the injected *stubClock %p", n.clock, c)
+	}
+}
+
+// TestNewNodeLoggerHasNodeAttribute checks that every record the node logs
+// is tagged with its ID. It injects a logger rather than swapping
+// slog.Default, because slog.SetDefault also redirects the standard log
+// package and restoring the previous default does not undo that.
+func TestNewNodeLoggerHasNodeAttribute(t *testing.T) {
+	var buf bytes.Buffer
+	cfg := validConfig()
+	cfg.Logger = slog.New(slog.NewJSONHandler(&buf, nil))
+	n, err := NewNode(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.logger.Info("hello")
+	if got := buf.String(); !strings.Contains(got, `"node":"n1"`) || !strings.Contains(got, `"msg":"hello"`) {
+		t.Errorf("log output = %q, want a hello record with node=n1", got)
 	}
 }
 
@@ -188,7 +263,7 @@ func TestLastLogIndexAndTerm(t *testing.T) {
 		wantIndex int
 		wantTerm  int
 	}{
-		{name: "empty log", entries: nil, wantIndex: 0, wantTerm: 0},
+		{name: "sentinel only", entries: nil, wantIndex: 0, wantTerm: 0},
 		{name: "one entry", entries: []LogEntry{{Term: 1}}, wantIndex: 1, wantTerm: 1},
 		{
 			name:      "multiple terms",

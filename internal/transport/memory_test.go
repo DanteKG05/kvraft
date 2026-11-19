@@ -119,6 +119,29 @@ func TestUnknownPeerIsUnreachable(t *testing.T) {
 	}
 }
 
+// TestUnregisteredSenderGetsReply checks that only the receiver has to be
+// registered: an endpoint with no handler (a test probing a node, or a
+// node not yet registered) still gets its reply.
+func TestUnregisteredSenderGetsReply(t *testing.T) {
+	net, nodes := newCluster(t, 1, 2)
+	reply, err := net.Endpoint("probe").RequestVote(context.Background(), "n2", raft.RequestVoteArgs{Term: 4, CandidateID: "probe"})
+	if err != nil {
+		t.Fatalf("RequestVote from unregistered sender: %v", err)
+	}
+	if want := (raft.RequestVoteReply{Term: 4, VoteGranted: true}); reply != want {
+		t.Errorf("reply = %+v, want %+v", reply, want)
+	}
+	if n := nodes["n2"].calls(); n != 1 {
+		t.Errorf("n2 handled %d RPCs, want 1", n)
+	}
+
+	// Partitions still apply to it.
+	net.Partition([]string{"probe"}, []string{"n2"})
+	if err := ping(net, "probe", "n2"); !errors.Is(err, ErrUnreachable) {
+		t.Errorf("after partition: err = %v, want ErrUnreachable", err)
+	}
+}
+
 func TestRegisterReplacesHandler(t *testing.T) {
 	net, nodes := newCluster(t, 1, 2)
 	restarted := &recorder{id: "n2"}
@@ -176,6 +199,22 @@ func TestPartitionsAccumulate(t *testing.T) {
 	}
 	if err := ping(net, "n2", "n3"); err != nil {
 		t.Errorf("n2 -> n3: err = %v, want delivered", err)
+	}
+}
+
+// TestOverlappingPartitionKeepsSelfLinks checks that a node listed on both
+// sides is cut from the other side but not from itself.
+func TestOverlappingPartitionKeepsSelfLinks(t *testing.T) {
+	net, _ := newCluster(t, 1, 3)
+	net.Partition([]string{"n1", "n2"}, []string{"n2", "n3"})
+
+	if err := ping(net, "n2", "n2"); err != nil {
+		t.Errorf("n2 -> n2: err = %v, want delivered", err)
+	}
+	for _, l := range [][2]string{{"n1", "n2"}, {"n2", "n3"}, {"n1", "n3"}} {
+		if err := ping(net, l[0], l[1]); !errors.Is(err, ErrUnreachable) {
+			t.Errorf("%s -> %s: err = %v, want ErrUnreachable", l[0], l[1], err)
+		}
 	}
 }
 
@@ -363,6 +402,38 @@ func TestDropsAreSeededAndLoseBothDirections(t *testing.T) {
 	}
 }
 
+// TestCancelledCallKeepsSequence checks that a call that fails on its
+// context still draws its random values, so it does not shift the faults
+// seen by the calls after it.
+func TestCancelledCallKeepsSequence(t *testing.T) {
+	const n, cancelAt = 100, 10
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	run := func(cancelOne bool) []bool {
+		net, _ := newCluster(t, 9, 2)
+		net.SetDropRate(0.5)
+		ep := net.Endpoint("n1")
+		dropped := make([]bool, n)
+		for i := range dropped {
+			ctx := context.Background()
+			if cancelOne && i == cancelAt {
+				ctx = cancelled
+			}
+			_, err := ep.AppendEntries(ctx, "n2", raft.AppendEntriesArgs{})
+			dropped[i] = errors.Is(err, ErrDropped)
+		}
+		return dropped
+	}
+
+	want, got := run(false), run(true)
+	for i := cancelAt + 1; i < n; i++ {
+		if got[i] != want[i] {
+			t.Fatalf("call %d: dropped = %v after a cancelled call, want %v as without it", i, got[i], want[i])
+		}
+	}
+}
+
 func TestDelayIsBoundedAndSeeded(t *testing.T) {
 	const max = 10 * time.Millisecond
 	delays := func(seed uint64) []time.Duration {
@@ -397,6 +468,21 @@ func TestDelayIsBoundedAndSeeded(t *testing.T) {
 	}
 	if len(distinct) < 2 {
 		t.Errorf("all %d delays were %v, want them drawn at random", len(a), a[0])
+	}
+}
+
+// TestRealDelayDelivers uses the real sleep with a short delay: the request
+// waits, then arrives.
+func TestRealDelayDelivers(t *testing.T) {
+	net, nodes := newCluster(t, 1, 2)
+	net.SetMaxDelay(time.Millisecond)
+	for i := 0; i < 5; i++ {
+		if err := ping(net, "n1", "n2"); err != nil {
+			t.Fatalf("ping %d: %v", i, err)
+		}
+	}
+	if n := nodes["n2"].calls(); n != 5 {
+		t.Errorf("n2 handled %d RPCs, want 5", n)
 	}
 }
 
@@ -475,10 +561,13 @@ func nanFloat() float64 {
 }
 
 // TestConcurrentUse exercises the network from many goroutines while the
-// topology and fault settings change. Run with -race.
+// topology and fault settings change. Run with -race. Every call must
+// either succeed or fail with a network fault, and once the churn stops
+// and the network is healed, every link must work again.
 func TestConcurrentUse(t *testing.T) {
 	net, nodes := newCluster(t, 1, 3)
 	ids := []string{"n1", "n2", "n3"}
+	errs := make(chan error, 6*2*200)
 	var wg sync.WaitGroup
 	for _, from := range ids {
 		for _, to := range ids {
@@ -491,8 +580,10 @@ func TestConcurrentUse(t *testing.T) {
 				ep := net.Endpoint(from)
 				for i := 0; i < 200; i++ {
 					args := raft.AppendEntriesArgs{Term: i, Entries: []raft.LogEntry{{Term: i, Command: []byte("c")}}}
-					_, _ = ep.AppendEntries(context.Background(), to, args)
-					_, _ = ep.RequestVote(context.Background(), to, raft.RequestVoteArgs{Term: i})
+					_, err := ep.AppendEntries(context.Background(), to, args)
+					errs <- err
+					_, err = ep.RequestVote(context.Background(), to, raft.RequestVoteArgs{Term: i})
+					errs <- err
 				}
 			}()
 		}
@@ -507,4 +598,20 @@ func TestConcurrentUse(t *testing.T) {
 		net.Register("n3", nodes["n3"])
 	}
 	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err != nil && !errors.Is(err, ErrUnreachable) && !errors.Is(err, ErrDropped) {
+			t.Errorf("unexpected error %v, want nil or a network fault", err)
+		}
+	}
+	for _, from := range ids {
+		for _, to := range ids {
+			if from != to {
+				if err := ping(net, from, to); err != nil {
+					t.Errorf("after churn: %s -> %s: %v", from, to, err)
+				}
+			}
+		}
+	}
 }

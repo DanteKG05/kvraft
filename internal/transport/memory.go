@@ -33,8 +33,9 @@ import (
 //
 // Random choices (drops, delays) come from a generator seeded in
 // NewNetwork, so a sequence of RPCs sent one after another sees the same
-// faults on every run. RPCs sent concurrently draw from the generator in
-// scheduling order, so their faults are only reproducible in aggregate.
+// faults on every run. RPCs sent concurrently, as a Raft candidate or
+// leader sends them, draw from the generator in scheduling order, so for
+// them the seed fixes the fault rates but not which RPC gets which fault.
 //
 // A Network is safe for concurrent use. The zero value is not usable; use
 // NewNetwork.
@@ -98,15 +99,18 @@ func (n *Network) Endpoint(id string) *Endpoint {
 }
 
 // Partition cuts every link between a node in a and a node in b, in both
-// directions. Links within a or within b are unaffected. Partitions
-// accumulate until Heal. For example, Partition([]string{"n1"},
+// directions. Links within a or within b are unaffected, and a node that
+// appears in both sets is not cut off from itself. Partitions accumulate
+// until Heal. For example, Partition([]string{"n1"},
 // []string{"n2", "n3"}) isolates n1 from the rest of a 3-node cluster.
 func (n *Network) Partition(a, b []string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for _, x := range a {
 		for _, y := range b {
-			n.cut[newLink(x, y)] = true
+			if x != y {
+				n.cut[newLink(x, y)] = true
+			}
 		}
 	}
 }
@@ -168,7 +172,10 @@ func (n *Network) decide() fate {
 	return f
 }
 
-// route returns the handler for to if the link from -> to is up.
+// route returns the handler registered for to if the link from -> to is
+// up. Only the receiver has to be registered: a sender may be an endpoint
+// with no handler (a test probing a node directly, or a node that has not
+// registered yet).
 func (n *Network) route(from, to string) (Handler, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -177,6 +184,15 @@ func (n *Network) route(from, to string) (Handler, error) {
 		return nil, fmt.Errorf("%w: %s -> %s", ErrUnreachable, from, to)
 	}
 	return h, nil
+}
+
+// linkUp reports whether the link between from and to is not partitioned.
+// The reply path uses it: the reply goes back to the sender's endpoint,
+// whether or not the sender has registered a handler.
+func (n *Network) linkUp(from, to string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return !n.cut[newLink(from, to)]
 }
 
 // Endpoint is one node's view of a Network: it sends RPCs from that node.
@@ -213,10 +229,13 @@ func (e *Endpoint) AppendEntries(ctx context.Context, peer string, args raft.App
 // while the receiver is handling it, still stops the message.
 func call[Reply any](ctx context.Context, e *Endpoint, peer string, handle func(Handler) Reply) (Reply, error) {
 	var zero Reply
+	// Draw before checking ctx so that a call with a cancelled context
+	// still consumes its random values and does not shift the faults of
+	// the calls after it.
+	f := e.net.decide()
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
-	f := e.net.decide()
 	if f.dropRequest {
 		return zero, fmt.Errorf("%w: request %s -> %s", ErrDropped, e.id, peer)
 	}
@@ -230,8 +249,8 @@ func call[Reply any](ctx context.Context, e *Endpoint, peer string, handle func(
 		return zero, err
 	}
 	reply := handle(h)
-	if _, err := e.net.route(peer, e.id); err != nil {
-		return zero, err
+	if !e.net.linkUp(peer, e.id) {
+		return zero, fmt.Errorf("%w: reply %s -> %s", ErrUnreachable, peer, e.id)
 	}
 	if f.dropReply {
 		return zero, fmt.Errorf("%w: reply %s -> %s", ErrDropped, peer, e.id)

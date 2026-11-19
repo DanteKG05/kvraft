@@ -1,0 +1,286 @@
+package transport
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"sync"
+	"time"
+
+	"github.com/DanteKG05/kvraft/internal/raft"
+)
+
+// Network is an in-memory network connecting the nodes of one cluster in a
+// single process. Each node registers its Handler under its ID and sends
+// RPCs through the Endpoint for that ID.
+//
+// Delivery is a direct function call: an RPC runs the receiver's handler
+// on the sender's goroutine and returns its reply, after optional faults:
+//
+//   - Partition cuts links between nodes until Heal.
+//   - SetDropRate loses requests and replies with a given probability.
+//   - SetMaxDelay delays each request by a random duration.
+//
+// Because the handler runs on the sender's goroutine, a sender must not
+// hold a lock the receiver's handler needs while it waits for a reply. A
+// Raft node should not hold its mutex across an RPC in any case: RPCs to
+// peers are issued in parallel and can be slow (§5.1).
+//
+// Faults fail fast with ErrUnreachable or ErrDropped rather than blocking
+// until the caller's context expires, so tests do not wait on timeouts;
+// Raft's own timers decide when to retry.
+//
+// Random choices (drops, delays) come from a generator seeded in
+// NewNetwork, so a sequence of RPCs sent one after another sees the same
+// faults on every run. RPCs sent concurrently, as a Raft candidate or
+// leader sends them, draw from the generator in scheduling order, so for
+// them the seed fixes the fault rates but not which RPC gets which fault.
+//
+// A Network is safe for concurrent use. The zero value is not usable; use
+// NewNetwork.
+type Network struct {
+	// sleep waits for d or until ctx is done. It is time-based in
+	// production and replaced in tests so delay paths run without real
+	// waiting.
+	sleep func(ctx context.Context, d time.Duration) error
+
+	mu       sync.Mutex
+	handlers map[string]Handler
+	// cut holds the partitioned links. Links are undirected: a cut
+	// stops traffic both ways.
+	cut      map[link]bool
+	dropRate float64
+	maxDelay time.Duration
+	rng      *rand.Rand
+}
+
+// link is an undirected connection between two nodes, stored with a <= b so
+// that (x, y) and (y, x) are the same key.
+type link struct{ a, b string }
+
+func newLink(x, y string) link {
+	if x > y {
+		x, y = y, x
+	}
+	return link{x, y}
+}
+
+// NewNetwork returns a network with no nodes, no partitions, no drops and
+// no delay. seed fixes the random choices made once drops or delays are
+// enabled.
+func NewNetwork(seed uint64) *Network {
+	return &Network{
+		sleep:    sleepCtx,
+		handlers: make(map[string]Handler),
+		cut:      make(map[link]bool),
+		rng:      rand.New(rand.NewPCG(seed, seed)),
+	}
+}
+
+// Register makes h the handler for RPCs sent to id, replacing any handler
+// previously registered for id. Until a node registers, RPCs to it fail
+// with ErrUnreachable.
+func (n *Network) Register(id string, h Handler) {
+	if h == nil {
+		panic("transport: Register with nil handler")
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.handlers[id] = h
+}
+
+// Endpoint returns the raft.Transport that node id uses to send RPCs. The
+// sender's ID is what partitions are checked against. Endpoint can be
+// called before id registers, which is what lets a raft.Node be built with
+// its transport and then registered as the handler.
+func (n *Network) Endpoint(id string) *Endpoint {
+	return &Endpoint{net: n, id: id}
+}
+
+// Partition cuts every link between a node in a and a node in b, in both
+// directions. Links within a or within b are unaffected, and a node that
+// appears in both sets is not cut off from itself. Partitions accumulate
+// until Heal. For example, Partition([]string{"n1"},
+// []string{"n2", "n3"}) isolates n1 from the rest of a 3-node cluster.
+func (n *Network) Partition(a, b []string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, x := range a {
+		for _, y := range b {
+			if x != y {
+				n.cut[newLink(x, y)] = true
+			}
+		}
+	}
+}
+
+// Heal restores every link cut by Partition. It does not change the drop
+// rate or delay.
+func (n *Network) Heal() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	clear(n.cut)
+}
+
+// SetDropRate makes the network lose each request, and independently each
+// reply, with probability p. A lost request never reaches the receiver; a
+// lost reply is lost after the receiver has handled the request. It panics
+// unless 0 <= p <= 1.
+func (n *Network) SetDropRate(p float64) {
+	if !(p >= 0 && p <= 1) { // also rejects NaN
+		panic(fmt.Sprintf("transport: drop rate %v not in [0, 1]", p))
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.dropRate = p
+}
+
+// SetMaxDelay delays each request by a duration drawn uniformly from
+// [0, d] before it is delivered. Zero, the default, disables delay. It
+// panics if d is negative.
+func (n *Network) SetMaxDelay(d time.Duration) {
+	if d < 0 {
+		panic(fmt.Sprintf("transport: negative max delay %v", d))
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.maxDelay = d
+}
+
+// fate is what the network decided for one RPC before sending it.
+type fate struct {
+	dropRequest bool
+	dropReply   bool
+	delay       time.Duration
+}
+
+// decide draws the random faults for one RPC. It draws the same number of
+// values for every RPC (given the current settings), whatever the outcome,
+// so one RPC's fate does not shift the random sequence for the next.
+func (n *Network) decide() fate {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var f fate
+	if n.dropRate > 0 {
+		f.dropRequest = n.rng.Float64() < n.dropRate
+		f.dropReply = n.rng.Float64() < n.dropRate
+	}
+	if n.maxDelay > 0 {
+		f.delay = time.Duration(n.rng.Int64N(int64(n.maxDelay) + 1))
+	}
+	return f
+}
+
+// route returns the handler registered for to if the link from -> to is
+// up. Only the receiver has to be registered: a sender may be an endpoint
+// with no handler (a test probing a node directly, or a node that has not
+// registered yet).
+func (n *Network) route(from, to string) (Handler, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	h, ok := n.handlers[to]
+	if !ok || n.cut[newLink(from, to)] {
+		return nil, fmt.Errorf("%w: %s -> %s", ErrUnreachable, from, to)
+	}
+	return h, nil
+}
+
+// linkUp reports whether the link between from and to is not partitioned.
+// The reply path uses it: the reply goes back to the sender's endpoint,
+// whether or not the sender has registered a handler.
+func (n *Network) linkUp(from, to string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return !n.cut[newLink(from, to)]
+}
+
+// Endpoint is one node's view of a Network: it sends RPCs from that node.
+// It implements raft.Transport.
+type Endpoint struct {
+	net *Network
+	id  string
+}
+
+var _ raft.Transport = (*Endpoint)(nil)
+
+// RequestVote delivers args to peer's HandleRequestVote (§5.2).
+func (e *Endpoint) RequestVote(ctx context.Context, peer string, args raft.RequestVoteArgs) (raft.RequestVoteReply, error) {
+	return call(ctx, e, peer, func(h Handler) raft.RequestVoteReply {
+		return h.HandleRequestVote(args)
+	})
+}
+
+// AppendEntries delivers a deep copy of args to peer's HandleAppendEntries
+// (§5.3). The copy is taken before any delay, so the receiver never shares
+// Entries or any Command with the sender, as raft.Transport requires.
+func (e *Endpoint) AppendEntries(ctx context.Context, peer string, args raft.AppendEntriesArgs) (raft.AppendEntriesReply, error) {
+	args.Entries = cloneEntries(args.Entries)
+	return call(ctx, e, peer, func(h Handler) raft.AppendEntriesReply {
+		return h.HandleAppendEntries(args)
+	})
+}
+
+// call is the delivery path shared by both RPCs. handle invokes the right
+// Handler method; Reply is the RPC's reply type.
+//
+// The link is checked when the request is delivered and again when the
+// reply comes back, so a partition made while a request is delayed, or
+// while the receiver is handling it, still stops the message.
+func call[Reply any](ctx context.Context, e *Endpoint, peer string, handle func(Handler) Reply) (Reply, error) {
+	var zero Reply
+	// Draw before checking ctx so that a call with a cancelled context
+	// still consumes its random values and does not shift the faults of
+	// the calls after it.
+	f := e.net.decide()
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	if f.dropRequest {
+		return zero, fmt.Errorf("%w: request %s -> %s", ErrDropped, e.id, peer)
+	}
+	if f.delay > 0 {
+		if err := e.net.sleep(ctx, f.delay); err != nil {
+			return zero, err
+		}
+	}
+	h, err := e.net.route(e.id, peer)
+	if err != nil {
+		return zero, err
+	}
+	reply := handle(h)
+	if !e.net.linkUp(peer, e.id) {
+		return zero, fmt.Errorf("%w: reply %s -> %s", ErrUnreachable, peer, e.id)
+	}
+	if f.dropReply {
+		return zero, fmt.Errorf("%w: reply %s -> %s", ErrDropped, peer, e.id)
+	}
+	return reply, nil
+}
+
+// cloneEntries deep-copies entries, including each Command. nil stays nil,
+// so a heartbeat (no entries) looks the same to the receiver.
+func cloneEntries(entries []raft.LogEntry) []raft.LogEntry {
+	if entries == nil {
+		return nil
+	}
+	out := make([]raft.LogEntry, len(entries))
+	for i, ent := range entries {
+		out[i] = ent
+		out[i].Command = bytes.Clone(ent.Command)
+	}
+	return out
+}
+
+// sleepCtx waits for d, returning early with ctx.Err() if ctx is done
+// first.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}

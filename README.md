@@ -33,7 +33,7 @@ client ──HTTP──▶ node (leader)
 |---|---|
 | `internal/store` | Deterministic in-memory state machine (the thing being replicated) |
 | `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: Figure 2 state and RPC types)* |
-| `internal/transport` | RPC between nodes *(planned)* |
+| `internal/transport` | RPC between nodes: an in-memory network for tests that can partition, drop and delay messages *(a multi-process transport is planned)* |
 | `cmd/kvraft` | Node binary + client-facing HTTP API |
 
 Design choices and the reasoning behind them are recorded in [DECISIONS.md](DECISIONS.md).

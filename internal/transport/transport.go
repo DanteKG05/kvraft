@@ -1,0 +1,52 @@
+// Package transport carries Raft RPCs between nodes. It implements
+// raft.Transport, which is declared in internal/raft next to the code that
+// uses it (see DECISIONS.md D004).
+//
+// Why an in-memory network first: Raft's hard cases (split votes, a leader
+// cut off from the majority, lost replies, a lagging follower catching up)
+// all come from the network misbehaving. Network runs every node of a
+// cluster inside one process and lets a test partition nodes, drop messages
+// and delay them, with seeded randomness so a failing run can be replayed.
+// That makes the election and replication tests in M1 and M2, and the
+// fault-injection harness in M6, possible without sockets or sleeps on a
+// real network. A transport for multi-process clusters will be added to
+// this package later.
+package transport
+
+import (
+	"errors"
+
+	"github.com/DanteKG05/kvraft/internal/raft"
+)
+
+// Handler is the receiving side of the Raft RPCs: the code that runs on a
+// node when a RequestVote or AppendEntries arrives. A raft.Node satisfies
+// it once the receiver implementations land (#3 for RequestVote, #6 for
+// AppendEntries).
+//
+// Handlers may be called concurrently from many goroutines and must not
+// block for long: the in-memory Network calls them on the sender's
+// goroutine.
+type Handler interface {
+	// HandleRequestVote runs the RequestVote receiver rules (Figure 2,
+	// §5.2, §5.4.1) and returns the reply to send back.
+	HandleRequestVote(args raft.RequestVoteArgs) raft.RequestVoteReply
+	// HandleAppendEntries runs the AppendEntries receiver rules (Figure 2,
+	// §5.3) and returns the reply to send back.
+	HandleAppendEntries(args raft.AppendEntriesArgs) raft.AppendEntriesReply
+}
+
+// Errors returned by Transport implementations in this package. They are
+// wrapped with the sender and receiver IDs; test for them with errors.Is.
+// Either one means the RPC did not complete, which Raft handles by
+// retrying later (§5.1).
+var (
+	// ErrUnreachable means the peer could not be reached: it is unknown to
+	// the network, or the link to it is partitioned.
+	ErrUnreachable = errors.New("transport: peer unreachable")
+	// ErrDropped means the network lost the request or the reply. When the
+	// reply is lost the peer has already handled the request, so its side
+	// effects (a granted vote, appended entries) have happened even though
+	// the caller sees an error.
+	ErrDropped = errors.New("transport: message dropped")
+)

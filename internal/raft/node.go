@@ -106,52 +106,57 @@ type Config struct {
 // in term 0 with an empty log and no vote cast (§5.2).
 //
 // NewNode validates cfg as documented on each Config field and returns an
-// error naming the first invalid field. A typed nil pointer wrapped in a
+// error naming the first invalid field (e.g. "Config.Transport"). A typed nil pointer wrapped in a
 // non-nil interface (for example a nil *MyTransport) is not detected.
 //
 // NewNode does not start any goroutines.
 func NewNode(cfg Config) (*Node, error) {
 	if cfg.ID == "" {
-		return nil, errors.New("raft: node id must not be empty")
+		return nil, errors.New("raft: Config.ID must not be empty")
 	}
 	seen := make(map[string]bool, len(cfg.Peers))
 	for _, p := range cfg.Peers {
 		switch {
 		case p == "":
-			return nil, errors.New("raft: peer id must not be empty")
+			return nil, errors.New("raft: Config.Peers must not contain an empty ID")
 		case p == cfg.ID:
-			return nil, fmt.Errorf("raft: peers must not include the node itself (%q)", cfg.ID)
+			return nil, fmt.Errorf("raft: Config.Peers must not include the node itself (%q)", cfg.ID)
 		case seen[p]:
-			return nil, fmt.Errorf("raft: duplicate peer %q", p)
+			return nil, fmt.Errorf("raft: Config.Peers contains %q twice", p)
 		}
 		seen[p] = true
 	}
 	if cfg.Transport == nil {
-		return nil, errors.New("raft: transport must not be nil")
+		return nil, errors.New("raft: Config.Transport must not be nil")
 	}
 	if cfg.StateMachine == nil {
-		return nil, errors.New("raft: state machine must not be nil")
+		return nil, errors.New("raft: Config.StateMachine must not be nil")
 	}
 
-	clock := cfg.Clock
-	if clock == nil {
-		clock = SystemClock{}
-	}
-	logger := cfg.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
+	cfg = cfg.withDefaults()
 
 	return &Node{
 		id:        cfg.ID,
 		peers:     append([]string(nil), cfg.Peers...),
 		transport: cfg.Transport,
 		sm:        cfg.StateMachine,
-		clock:     clock,
-		logger:    logger.With("node", cfg.ID),
+		clock:     cfg.Clock,
+		logger:    cfg.Logger.With("node", cfg.ID),
 		role:      Follower,
 		log:       []LogEntry{{Term: 0}}, // sentinel at index 0, see Node.log
 	}, nil
+}
+
+// withDefaults returns a copy of c with every unset optional field replaced
+// by its documented default. It is the only place defaults are chosen.
+func (c Config) withDefaults() Config {
+	if c.Clock == nil {
+		c.Clock = SystemClock{}
+	}
+	if c.Logger == nil {
+		c.Logger = slog.Default()
+	}
+	return c
 }
 
 // Status is a point-in-time snapshot of a node's state, for tests,

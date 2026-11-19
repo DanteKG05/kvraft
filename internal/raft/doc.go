@@ -16,4 +16,8 @@
 // next to the code that consumes it, so implementations (for example
 // internal/transport) can import raft's message types without creating an
 // import cycle (see DECISIONS.md D004).
+//
+// A node receives these dependencies, and any optional ones such as its
+// logger, through Config: it is the one place that lists what a node needs
+// and which defaults apply (see DECISIONS.md D007).
 package raft

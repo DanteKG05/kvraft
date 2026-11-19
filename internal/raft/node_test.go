@@ -28,7 +28,9 @@ type nopStateMachine struct{}
 func (nopStateMachine) Apply(int, []byte) {}
 
 // stubClock is a Clock distinct from SystemClock, so tests can tell
-// whether NewNode kept an injected clock or substituted the default.
+// whether NewNode kept an injected clock or substituted the default. It is
+// only for identity checks: After never fires, so a timer wait on it would
+// hang. Election tests (#4) need a real fake clock.
 type stubClock struct{}
 
 func (*stubClock) Now() time.Time                       { return time.Time{} }
@@ -123,15 +125,18 @@ func TestNewNodeValidatesConfig(t *testing.T) {
 		// wantErr is a substring of the expected error; "" means success.
 		wantErr string
 	}{
-		{"valid", nil, ""},
+		{"valid with only required fields", nil, ""},
+		{"valid with all optional fields", func(c *Config) {
+			c.Clock = &stubClock{}
+			c.Logger = slog.New(slog.DiscardHandler)
+		}, ""},
 		{"valid single node", func(c *Config) { c.Peers = nil }, ""},
-		{"valid without optional fields", func(c *Config) { c.Clock, c.Logger = nil, nil }, ""},
-		{"empty id", func(c *Config) { c.ID = "" }, "node id must not be empty"},
-		{"empty peer id", func(c *Config) { c.Peers = []string{"n2", ""} }, "peer id must not be empty"},
-		{"self in peers", func(c *Config) { c.Peers = []string{"n2", "n1"} }, "must not include the node itself"},
-		{"duplicate peer", func(c *Config) { c.Peers = []string{"n2", "n3", "n2"} }, "duplicate peer"},
-		{"nil transport", func(c *Config) { c.Transport = nil }, "transport must not be nil"},
-		{"nil state machine", func(c *Config) { c.StateMachine = nil }, "state machine must not be nil"},
+		{"empty id", func(c *Config) { c.ID = "" }, "Config.ID must not be empty"},
+		{"empty peer id", func(c *Config) { c.Peers = []string{"n2", ""} }, "Config.Peers must not contain an empty ID"},
+		{"self in peers", func(c *Config) { c.Peers = []string{"n2", "n1"} }, "Config.Peers must not include the node itself"},
+		{"duplicate peer", func(c *Config) { c.Peers = []string{"n2", "n3", "n2"} }, `Config.Peers contains "n2" twice`},
+		{"nil transport", func(c *Config) { c.Transport = nil }, "Config.Transport must not be nil"},
+		{"nil state machine", func(c *Config) { c.StateMachine = nil }, "Config.StateMachine must not be nil"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -156,62 +161,71 @@ func TestNewNodeValidatesConfig(t *testing.T) {
 	}
 }
 
-func TestNewNodeClock(t *testing.T) {
-	t.Run("nil defaults to SystemClock", func(t *testing.T) {
-		n := newTestNode(t, "n1", nil)
-		if _, ok := n.clock.(SystemClock); !ok {
-			t.Errorf("clock = %T, want SystemClock", n.clock)
+func TestConfigWithDefaults(t *testing.T) {
+	t.Run("unset optional fields get defaults", func(t *testing.T) {
+		got := validConfig().withDefaults()
+		if _, ok := got.Clock.(SystemClock); !ok {
+			t.Errorf("Clock = %T, want SystemClock", got.Clock)
+		}
+		if got.Logger != slog.Default() {
+			t.Errorf("Logger = %p, want slog.Default() %p", got.Logger, slog.Default())
 		}
 	})
-	t.Run("injected clock is kept", func(t *testing.T) {
-		c := &stubClock{}
+	t.Run("set optional fields are kept", func(t *testing.T) {
+		c, l := &stubClock{}, slog.New(slog.DiscardHandler)
 		cfg := validConfig()
-		cfg.Clock = c
-		n, err := NewNode(cfg)
-		if err != nil {
-			t.Fatal(err)
+		cfg.Clock, cfg.Logger = c, l
+		got := cfg.withDefaults()
+		if gotClock, ok := got.Clock.(*stubClock); !ok || gotClock != c {
+			t.Errorf("Clock = %#v, want the injected *stubClock %p", got.Clock, c)
 		}
-		if got, ok := n.clock.(*stubClock); !ok || got != c {
-			t.Errorf("clock = %#v, want the injected *stubClock %p", n.clock, c)
+		if got.Logger != l {
+			t.Errorf("Logger = %p, want the injected logger %p", got.Logger, l)
 		}
 	})
 }
 
-// bufferLogger returns a logger that writes JSON records to the returned
-// buffer, so tests can assert on what was logged.
-func bufferLogger() (*slog.Logger, *bytes.Buffer) {
+// TestNewNodeAppliesDefaults checks that NewNode goes through withDefaults
+// rather than storing nil optional fields.
+func TestNewNodeAppliesDefaults(t *testing.T) {
+	n := newTestNode(t, "n1", nil)
+	if _, ok := n.clock.(SystemClock); !ok {
+		t.Errorf("clock = %T, want SystemClock", n.clock)
+	}
+	if n.logger == nil {
+		t.Error("logger is nil, want slog.Default() with a node attribute")
+	}
+}
+
+func TestNewNodeKeepsInjectedClock(t *testing.T) {
+	c := &stubClock{}
+	cfg := validConfig()
+	cfg.Clock = c
+	n, err := NewNode(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := n.clock.(*stubClock); !ok || got != c {
+		t.Errorf("clock = %#v, want the injected *stubClock %p", n.clock, c)
+	}
+}
+
+// TestNewNodeLoggerHasNodeAttribute checks that every record the node logs
+// is tagged with its ID. It injects a logger rather than swapping
+// slog.Default, because slog.SetDefault also redirects the standard log
+// package and restoring the previous default does not undo that.
+func TestNewNodeLoggerHasNodeAttribute(t *testing.T) {
 	var buf bytes.Buffer
-	return slog.New(slog.NewJSONHandler(&buf, nil)), &buf
-}
-
-func TestNewNodeLogger(t *testing.T) {
-	t.Run("injected logger gets node attribute", func(t *testing.T) {
-		logger, buf := bufferLogger()
-		cfg := validConfig()
-		cfg.Logger = logger
-		n, err := NewNode(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		n.logger.Info("hello")
-		if got := buf.String(); !strings.Contains(got, `"node":"n1"`) || !strings.Contains(got, `"msg":"hello"`) {
-			t.Errorf("log output = %q, want a hello record with node=n1", got)
-		}
-	})
-	t.Run("nil defaults to slog.Default", func(t *testing.T) {
-		// slog.SetDefault is process-wide, so this subtest must not run
-		// in parallel with anything that logs.
-		logger, buf := bufferLogger()
-		prev := slog.Default()
-		slog.SetDefault(logger)
-		t.Cleanup(func() { slog.SetDefault(prev) })
-
-		n := newTestNode(t, "n1", nil)
-		n.logger.Info("hello")
-		if got := buf.String(); !strings.Contains(got, `"node":"n1"`) || !strings.Contains(got, `"msg":"hello"`) {
-			t.Errorf("log output = %q, want a hello record with node=n1 on the default logger", got)
-		}
-	})
+	cfg := validConfig()
+	cfg.Logger = slog.New(slog.NewJSONHandler(&buf, nil))
+	n, err := NewNode(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.logger.Info("hello")
+	if got := buf.String(); !strings.Contains(got, `"node":"n1"`) || !strings.Contains(got, `"msg":"hello"`) {
+		t.Errorf("log output = %q, want a hello record with node=n1", got)
+	}
 }
 
 // TestStatusReflectsState sets every field Status reports to a distinct

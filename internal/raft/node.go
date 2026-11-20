@@ -121,7 +121,8 @@ type Config struct {
 // error naming the first invalid field (e.g. "Config.Transport"). A typed
 // nil pointer wrapped in a non-nil interface (for example a nil
 // *MyTransport) is not detected. It also returns an error if the Persister
-// fails to load or holds a negative term.
+// fails to load or holds an impossible state (a negative term, or a vote in
+// term 0).
 //
 // NewNode does not start any goroutines.
 func NewNode(cfg Config) (*Node, error) {
@@ -158,6 +159,11 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 	if ps.CurrentTerm < 0 {
 		return nil, fmt.Errorf("raft: loaded persistent state has negative term %d", ps.CurrentTerm)
+	}
+	if ps.CurrentTerm == 0 && ps.VotedFor != "" {
+		// No election happens in term 0 (HandleRequestVote rejects it), so
+		// a vote recorded there means the stored state is corrupt.
+		return nil, fmt.Errorf("raft: loaded persistent state has a vote for %q in term 0", ps.VotedFor)
 	}
 
 	return &Node{

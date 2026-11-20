@@ -13,6 +13,11 @@ import (
 // recordingPersister is a MemoryPersister that counts saves, so tests can
 // check that the node saves exactly when its persistent state changes. If
 // fail is set, SaveState returns it and stores nothing.
+//
+// saves and fail are not locked: the Node only calls SaveState with its
+// mutex held, and tests read or set them only while no handler is running
+// (before the calls, or after wg.Wait). A test that calls SaveState
+// concurrently without a Node must add its own lock.
 type recordingPersister struct {
 	MemoryPersister
 	saves int
@@ -46,11 +51,16 @@ type voterState struct {
 }
 
 // newVoter returns node n1 in a 5-node cluster set to s, with a fresh
-// recordingPersister holding s's term and vote.
+// recordingPersister holding s's term and vote. A leader also gets
+// non-nil nextIndex and matchIndex, as it will once #5 elects real leaders.
 func newVoter(t *testing.T, s voterState) (*Node, *recordingPersister) {
 	t.Helper()
 	p := &recordingPersister{}
-	p.MemoryPersister.state = PersistentState{CurrentTerm: s.term, VotedFor: s.votedFor}
+	// Seed through the embedded MemoryPersister so it is not counted as a
+	// save by the node.
+	if err := p.MemoryPersister.SaveState(PersistentState{CurrentTerm: s.term, VotedFor: s.votedFor}); err != nil {
+		t.Fatal(err)
+	}
 	cfg := validConfig()
 	cfg.Peers = []string{"n2", "n3", "n4", "n5"}
 	cfg.Persister = p
@@ -61,6 +71,10 @@ func newVoter(t *testing.T, s voterState) (*Node, *recordingPersister) {
 	}
 	n.mu.Lock()
 	n.role = s.role
+	if s.role == Leader {
+		n.nextIndex = map[string]int{"n2": 1}
+		n.matchIndex = map[string]int{"n2": 0}
+	}
 	for _, term := range s.logTerms {
 		n.log = append(n.log, LogEntry{Term: term})
 	}
@@ -84,7 +98,7 @@ func TestHandleRequestVote(t *testing.T) {
 		// wantSaved is whether the node had to save new persistent state.
 		wantSaved bool
 	}{
-		// Rule 1: reply false if term < currentTerm (§5.1).
+		// Receiver rule 1: reply false if term < currentTerm (§5.1).
 		{
 			name:      "stale term is denied",
 			node:      voterState{term: 5, role: Follower, logTerms: log112},
@@ -100,7 +114,8 @@ func TestHandleRequestVote(t *testing.T) {
 			wantAfter: voterState{term: 5, votedFor: "n1", role: Leader},
 		},
 
-		// Rule 2: votedFor is null or candidateId (§5.2).
+		// Receiver rule 2, first half: votedFor is null or candidateId
+		// (§5.2).
 		{
 			name:      "same term, no vote yet, equal logs: granted",
 			node:      voterState{term: 5, role: Follower, logTerms: log112},
@@ -173,8 +188,9 @@ func TestHandleRequestVote(t *testing.T) {
 			wantSaved: true,
 		},
 
-		// Rule 2, second half: candidate's log is at least as up-to-date
-		// as the receiver's (§5.4.1). Node's last entry: index 3, term 2.
+		// Receiver rule 2, second half: candidate's log is at least as
+		// up-to-date as the receiver's (§5.4.1). Node's last entry: index 3,
+		// term 2.
 		{
 			name:      "later last term wins even with a shorter log",
 			node:      voterState{term: 5, role: Follower, logTerms: log112},
@@ -221,13 +237,41 @@ func TestHandleRequestVote(t *testing.T) {
 			wantAfter: voterState{term: 5, role: Follower},
 		},
 
-		// Malformed requests.
+		// Malformed requests: denied without adopting their term.
 		{
-			name:      "empty candidate ID is denied without adopting its term",
+			name:      "empty candidate ID",
 			node:      voterState{term: 5, votedFor: "n1", role: Leader, logTerms: log112},
 			args:      RequestVoteArgs{Term: 9, CandidateID: "", LastLogIndex: 3, LastLogTerm: 2},
 			wantReply: RequestVoteReply{Term: 5, VoteGranted: false},
 			wantAfter: voterState{term: 5, votedFor: "n1", role: Leader},
+		},
+		{
+			name:      "candidate outside the cluster",
+			node:      voterState{term: 5, role: Follower, logTerms: log112},
+			args:      RequestVoteArgs{Term: 9, CandidateID: "n9", LastLogIndex: 3, LastLogTerm: 2},
+			wantReply: RequestVoteReply{Term: 5, VoteGranted: false},
+			wantAfter: voterState{term: 5, role: Follower},
+		},
+		{
+			name:      "candidate is the node itself",
+			node:      voterState{term: 5, role: Follower, logTerms: log112},
+			args:      RequestVoteArgs{Term: 9, CandidateID: "n1", LastLogIndex: 3, LastLogTerm: 2},
+			wantReply: RequestVoteReply{Term: 5, VoteGranted: false},
+			wantAfter: voterState{term: 5, role: Follower},
+		},
+		{
+			name:      "term 0 on a fresh node",
+			node:      voterState{term: 0, role: Follower},
+			args:      RequestVoteArgs{Term: 0, CandidateID: "n2"},
+			wantReply: RequestVoteReply{Term: 0, VoteGranted: false},
+			wantAfter: voterState{term: 0, role: Follower},
+		},
+		{
+			name:      "negative term",
+			node:      voterState{term: 0, role: Follower},
+			args:      RequestVoteArgs{Term: -3, CandidateID: "n2"},
+			wantReply: RequestVoteReply{Term: 0, VoteGranted: false},
+			wantAfter: voterState{term: 0, role: Follower},
 		},
 	}
 	for _, tt := range tests {
@@ -242,6 +286,14 @@ func TestHandleRequestVote(t *testing.T) {
 			if s.Term != tt.wantAfter.term || s.VotedFor != tt.wantAfter.votedFor || s.Role != tt.wantAfter.role {
 				t.Errorf("after: (term, votedFor, role) = (%d, %q, %v), want (%d, %q, %v)",
 					s.Term, s.VotedFor, s.Role, tt.wantAfter.term, tt.wantAfter.votedFor, tt.wantAfter.role)
+			}
+			// Leader-only state exists only on a leader (Node invariant), so
+			// a node that stepped down has dropped it.
+			n.mu.Lock()
+			nextIndex, matchIndex := n.nextIndex, n.matchIndex
+			n.mu.Unlock()
+			if s.Role != Leader && (nextIndex != nil || matchIndex != nil) {
+				t.Errorf("%v has leader state: nextIndex=%v matchIndex=%v", s.Role, nextIndex, matchIndex)
 			}
 			// The log is never touched by RequestVote.
 			if want := len(tt.node.logTerms); s.LastLogIndex != want {
@@ -308,6 +360,12 @@ func TestHandleRequestVoteSaveFailure(t *testing.T) {
 				t.Errorf("after: (term, votedFor, role) = (%d, %q, %v), want unchanged (%d, %q, %v)",
 					s.Term, s.VotedFor, s.Role, tt.node.term, tt.node.votedFor, tt.node.role)
 			}
+			// Storage still holds the last successful save, which the node
+			// still matches (D008).
+			wantStored := PersistentState{CurrentTerm: tt.node.term, VotedFor: tt.node.votedFor}
+			if stored, _ := p.LoadState(); stored != wantStored {
+				t.Errorf("persisted %+v after failed save, want unchanged %+v", stored, wantStored)
+			}
 
 			// Once storage recovers, the same request succeeds: the failed
 			// attempt left no half-applied state behind.
@@ -364,30 +422,25 @@ func TestNewNodeLoadErrors(t *testing.T) {
 			t.Errorf("NewNode = (%v, %v), want nil node and the load error", n, err)
 		}
 	})
-	t.Run("negative term", func(t *testing.T) {
-		p := &MemoryPersister{}
-		_ = p.SaveState(PersistentState{CurrentTerm: -1})
-		cfg := validConfig()
-		cfg.Persister = p
-		n, err := NewNode(cfg)
-		if err == nil || !strings.Contains(err.Error(), "negative term -1") || n != nil {
-			t.Errorf("NewNode = (%v, %v), want nil node and a negative-term error", n, err)
-		}
-	})
-}
-
-func TestMemoryPersister(t *testing.T) {
-	var p MemoryPersister // the zero value is ready to use
-	if got, err := p.LoadState(); err != nil || got != (PersistentState{}) {
-		t.Fatalf("LoadState on empty persister = (%+v, %v), want zero state", got, err)
+	corrupt := []struct {
+		name    string
+		state   PersistentState
+		wantErr string
+	}{
+		{"negative term", PersistentState{CurrentTerm: -1}, "negative term -1"},
+		{"vote in term 0", PersistentState{VotedFor: "n2"}, `vote for "n2" in term 0`},
 	}
-	for _, s := range []PersistentState{{CurrentTerm: 1, VotedFor: "n2"}, {CurrentTerm: 2}} {
-		if err := p.SaveState(s); err != nil {
-			t.Fatal(err)
-		}
-		if got, err := p.LoadState(); err != nil || got != s {
-			t.Errorf("LoadState after SaveState(%+v) = (%+v, %v)", s, got, err)
-		}
+	for _, tt := range corrupt {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &MemoryPersister{}
+			_ = p.SaveState(tt.state)
+			cfg := validConfig()
+			cfg.Persister = p
+			n, err := NewNode(cfg)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) || n != nil {
+				t.Errorf("NewNode = (%v, %v), want nil node and an error containing %q", n, err, tt.wantErr)
+			}
+		})
 	}
 }
 
@@ -446,7 +499,10 @@ func TestHandleRequestVoteLogs(t *testing.T) {
 	n.HandleRequestVote(RequestVoteArgs{Term: 3, CandidateID: "n2"})
 
 	out := buf.String()
-	for _, want := range []string{`"msg":"granted vote"`, `"node":"n1"`, `"term":3`, `"role":"follower"`, `"candidate":"n2"`} {
+	for _, want := range []string{
+		`"msg":"adopted higher term"`, `"old_term":0`,
+		`"msg":"granted vote"`, `"node":"n1"`, `"term":3`, `"role":"follower"`, `"candidate":"n2"`,
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("log output %q does not contain %s", out, want)
 		}

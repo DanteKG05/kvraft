@@ -1,30 +1,39 @@
 package raft
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // HandleRequestVote runs the RequestVote receiver rules from Figure 2 and
-// returns the reply to send back to the candidate:
+// returns the reply to send back to the candidate. The comments in the body
+// use the same labels:
 //
-//  1. Reply false if args.Term < currentTerm (§5.1).
-//  2. If args.Term > currentTerm, adopt it, forget the vote cast in the old
-//     term, and become a follower (Figure 2, "Rules for Servers: All
+//   - Receiver rule 1: reply false if args.Term < currentTerm (§5.1).
+//   - All Servers: if args.Term > currentTerm, adopt it, forget the vote
+//     cast in the old term, and become a follower (Figure 2, "Rules for
 //     Servers"; §5.1).
-//  3. Grant the vote if this node has not voted in the current term, or has
-//     already voted for this candidate, and the candidate's log is at least
-//     as up-to-date as this node's (§5.2, §5.4.1).
+//   - Receiver rule 2: grant the vote if this node has not voted in the
+//     current term, or has already voted for this candidate, and the
+//     candidate's log is at least as up-to-date as this node's (§5.2,
+//     §5.4.1).
 //
 // A changed currentTerm or votedFor is saved through the Persister before
 // the reply is returned, as Figure 2 requires. If the save fails, the node
-// keeps its previous state and answers as if it had denied the vote: from
-// the candidate's point of view the request was lost, which Raft already
-// tolerates (§5.1). Granting a vote the node cannot remember would let it
-// vote twice in one term after a restart.
+// keeps its previous state and denies the vote. A denial is always safe:
+// the candidate does not count this vote, just as if the reply had been
+// lost (§5.1). Granting a vote the node cannot remember would let it vote
+// twice in one term after a restart.
 //
 // Asking again for a vote already granted in the same term is granted
 // again, so a candidate whose first reply was lost can retry.
 //
-// A request with an empty CandidateID is malformed (the empty string is how
-// votedFor records "no vote") and is denied without any state change.
+// Malformed requests are denied without any state change, not even
+// adopting their term: an empty CandidateID (the empty string is how
+// votedFor records "no vote"), a CandidateID that is not one of this node's
+// peers (membership is fixed, so such a vote could never help elect a
+// leader), and a Term below 1 (a candidate increments its term before
+// asking, so no election happens in term 0).
 //
 // HandleRequestVote is safe for concurrent use. It holds the node's mutex
 // for its whole duration, including the Persister call, so two candidates
@@ -35,14 +44,15 @@ func (n *Node) HandleRequestVote(args RequestVoteArgs) RequestVoteReply {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	if args.CandidateID == "" {
-		n.logger.Warn("denying RequestVote with empty candidate ID",
-			"term", n.currentTerm, "role", n.role.String(), "args_term", args.Term)
+	if reason := n.malformedRequestVote(args); reason != "" {
+		n.logger.Warn("denying malformed RequestVote: "+reason,
+			"term", n.currentTerm, "role", n.role.String(),
+			"candidate", args.CandidateID, "args_term", args.Term)
 		return RequestVoteReply{Term: n.currentTerm}
 	}
 
-	// Rule 1 (§5.1): a candidate from an older term cannot win; telling it
-	// our term lets it step down.
+	// Receiver rule 1 (§5.1): a candidate from an older term cannot win;
+	// telling it our term lets it step down.
 	if args.Term < n.currentTerm {
 		n.logger.Debug("denying vote: stale term",
 			"term", n.currentTerm, "role", n.role.String(),
@@ -50,34 +60,36 @@ func (n *Node) HandleRequestVote(args RequestVoteArgs) RequestVoteReply {
 		return RequestVoteReply{Term: n.currentTerm}
 	}
 
-	// Work out the new term, vote and role first, then persist them, and
-	// only then change the node, so a failed save changes nothing.
-	term, votedFor, role := n.currentTerm, n.votedFor, n.role
+	// Work out the new term and vote first, then persist them, and only
+	// then change the node, so a failed save changes nothing.
+	term, votedFor := n.currentTerm, n.votedFor
 
-	// Rule 2 (All Servers, §5.1): a newer term makes us a follower with no
-	// vote in that term yet.
+	// All Servers (§5.1): a newer term means no vote has been cast in it
+	// yet, and (below, after the save) that this node is a follower.
 	if args.Term > term {
-		term, votedFor, role = args.Term, "", Follower
+		term, votedFor = args.Term, ""
 	}
 
-	// Rule 3 (§5.2, §5.4.1): at most one vote per term, and only for a
-	// candidate whose log holds every entry that could be committed.
+	// Receiver rule 2 (§5.2, §5.4.1): at most one vote per term, and only
+	// for a candidate whose log holds every entry that could be committed.
 	upToDate := n.candidateUpToDate(args.LastLogIndex, args.LastLogTerm)
 	grant := (votedFor == "" || votedFor == args.CandidateID) && upToDate
 	if grant {
 		votedFor = args.CandidateID
 	}
 
+	oldTerm, oldRole := n.currentTerm, n.role
 	if err := n.setTermAndVote(term, votedFor); err != nil {
 		n.logger.Error("denying vote: could not persist term and vote",
 			"term", n.currentTerm, "role", n.role.String(),
 			"candidate", args.CandidateID, "args_term", args.Term, "err", err)
 		return RequestVoteReply{Term: n.currentTerm}
 	}
-	if role != n.role {
-		n.logger.Info("stepping down: saw higher term",
-			"term", term, "role", role.String(), "old_role", n.role.String(), "candidate", args.CandidateID)
-		n.role = role
+	if term > oldTerm {
+		n.becomeFollower()
+		n.logger.Info("adopted higher term",
+			"term", n.currentTerm, "role", n.role.String(),
+			"old_term", oldTerm, "old_role", oldRole.String(), "candidate", args.CandidateID)
 	}
 
 	if grant {
@@ -91,6 +103,21 @@ func (n *Node) HandleRequestVote(args RequestVoteArgs) RequestVoteReply {
 			"voted_for", n.votedFor, "candidate_up_to_date", upToDate)
 	}
 	return RequestVoteReply{Term: n.currentTerm, VoteGranted: grant}
+}
+
+// malformedRequestVote returns why args cannot come from a real candidate
+// in this cluster, or "" if it can. See HandleRequestVote for the rules.
+// The caller must hold n.mu.
+func (n *Node) malformedRequestVote(args RequestVoteArgs) string {
+	switch {
+	case args.CandidateID == "":
+		return "empty candidate ID"
+	case !slices.Contains(n.peers, args.CandidateID):
+		return "candidate is not a peer"
+	case args.Term < 1:
+		return "term below 1"
+	}
+	return ""
 }
 
 // candidateUpToDate reports whether a candidate whose last log entry has
@@ -112,6 +139,10 @@ func (n *Node) candidateUpToDate(lastIndex, lastTerm int) bool {
 // save fails, the node's state is left unchanged and the error is returned.
 // If neither value changes, nothing is saved.
 //
+// It changes only persistent state. A caller that raises the term must
+// call becomeFollower afterwards, and only if setTermAndVote succeeded, so
+// that a failed save leaves the role unchanged too (DECISIONS.md D008).
+//
 // term must not be lower than n.currentTerm (§5.1: terms only increase);
 // setTermAndVote panics if it is, since that is a bug in the caller. The
 // caller must hold n.mu.
@@ -127,4 +158,14 @@ func (n *Node) setTermAndVote(term int, votedFor string) error {
 	}
 	n.currentTerm, n.votedFor = term, votedFor
 	return nil
+}
+
+// becomeFollower makes the node a follower and drops the leader-only state,
+// keeping the invariant that nextIndex and matchIndex are nil unless the
+// node is leader (see Node). It does not touch the term or vote; see
+// setTermAndVote. The caller must hold n.mu.
+func (n *Node) becomeFollower() {
+	n.role = Follower
+	n.nextIndex = nil
+	n.matchIndex = nil
 }

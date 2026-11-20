@@ -6,7 +6,7 @@ A cluster of 3–5 nodes elects a leader, replicates every write to a majority b
 
 ## Status
 
-🚧 **Milestone 0 — single node.** An in-memory store served over HTTP. See the [roadmap](#roadmap) and the open issues for what's next.
+🚧 **Milestone 1 — leader election.** Nodes answer RequestVote and persist their term and vote; the candidate side and election timer are next (#4). The HTTP API still serves a single in-memory store. See the [roadmap](#roadmap) and the open issues for what's next.
 
 ## Quick start
 

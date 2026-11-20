@@ -1,16 +1,19 @@
 package raft
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"sync"
+	"time"
 )
 
 // Node is one member of a Raft cluster. It holds the state listed in
-// Figure 2 of the paper. The RequestVote receiver is in requestvote.go; the
-// AppendEntries receiver, election timer, and replication logic arrive in
-// later milestones.
+// Figure 2 of the paper. The RequestVote receiver is in requestvote.go and
+// the election timer and candidate side in election.go; the AppendEntries
+// receiver and replication logic arrive in later milestones.
 //
 // All fields below mu are guarded by mu.
 type Node struct {
@@ -27,8 +30,36 @@ type Node struct {
 	// logger already carries the "node" attribute; code that logs adds
 	// "term" and "role" (AGENTS.md).
 	logger *slog.Logger
+	// electionTimeout is the shortest election timeout; each timeout is
+	// drawn from [electionTimeout, 2*electionTimeout) (§5.2).
+	electionTimeout time.Duration
+
+	// wg counts the goroutines the node has started (one per outstanding
+	// RPC), so Stop can wait for them.
+	wg sync.WaitGroup
 
 	mu sync.Mutex
+
+	// rand draws election timeouts. *rand.Rand is not safe for concurrent
+	// use, which is why it is guarded by mu.
+	rand *rand.Rand
+
+	// Lifecycle (see Start and Stop). ctx is the parent of every RPC the
+	// node sends and is cancelled by Stop; it is nil before Start.
+	started, stopped bool
+	ctx              context.Context
+	cancel           context.CancelFunc
+
+	// Election timer (§5.2). stopElectionTimer cancels the pending timer;
+	// it is nil unless the node is running. electionTimerGen is bumped
+	// every time the timer is re-armed, so a callback from a timer that
+	// was replaced after it fired can tell it is stale.
+	stopElectionTimer func() bool
+	electionTimerGen  uint64
+
+	// election is the most recent election this node started, or nil if
+	// it never started one. It is running only while role is Candidate.
+	election *election
 
 	// role is not part of Figure 2's state table but is implied by §5.1:
 	// every node is a follower, candidate, or leader.
@@ -82,9 +113,9 @@ type Node struct {
 // must be set; optional fields have the zero-value defaults documented on
 // each field, applied by Config.withDefaults, which NewNode calls.
 //
-// Config grows with the milestones that need new dependencies (injectable
-// randomness in #4, for example); adding a field does not change NewNode's
-// signature or any existing caller. See DECISIONS.md D007.
+// Config grows with the milestones that need new dependencies; adding a
+// field does not change NewNode's signature or any existing caller. See
+// DECISIONS.md D007.
 type Config struct {
 	// ID identifies this node. Required: must be non-empty.
 	ID string
@@ -109,7 +140,24 @@ type Config struct {
 	// slog.Default(). NewNode adds a "node" attribute with ID, so callers
 	// do not need to.
 	Logger *slog.Logger
+	// ElectionTimeout is the shortest election timeout. Every time the
+	// node arms its election timer it draws a fresh timeout uniformly from
+	// [ElectionTimeout, 2*ElectionTimeout), so that nodes rarely time out
+	// together and split votes resolve quickly (§5.2). Optional: zero
+	// means DefaultElectionTimeout. Must not be negative.
+	ElectionTimeout time.Duration
+	// Rand is the source of the randomized election timeouts. Optional:
+	// nil means a generator seeded randomly. Tests set a seeded generator
+	// so that every run picks the same timeouts. The node uses it only
+	// with its mutex held, so it must not be shared with another node or
+	// used by the caller after NewNode.
+	Rand *rand.Rand
 }
+
+// DefaultElectionTimeout is the ElectionTimeout used when Config leaves it
+// zero. With it, timeouts fall in 150–300ms, the range the paper's
+// experiments recommend (§9.3).
+const DefaultElectionTimeout = 150 * time.Millisecond
 
 // NewNode returns a node that starts, like every Raft server, as a follower
 // with an empty log (§5.2). Its currentTerm and votedFor are the ones
@@ -124,7 +172,7 @@ type Config struct {
 // fails to load or holds an impossible state (a negative term, or a vote in
 // term 0).
 //
-// NewNode does not start any goroutines.
+// NewNode does not start any goroutines or timers; call Start for that.
 func NewNode(cfg Config) (*Node, error) {
 	if cfg.ID == "" {
 		return nil, errors.New("raft: Config.ID must not be empty")
@@ -150,6 +198,9 @@ func NewNode(cfg Config) (*Node, error) {
 	if cfg.Persister == nil {
 		return nil, errors.New("raft: Config.Persister must not be nil")
 	}
+	if cfg.ElectionTimeout < 0 {
+		return nil, fmt.Errorf("raft: Config.ElectionTimeout must not be negative, got %v", cfg.ElectionTimeout)
+	}
 
 	cfg = cfg.withDefaults()
 
@@ -167,17 +218,19 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 
 	return &Node{
-		id:          cfg.ID,
-		peers:       append([]string(nil), cfg.Peers...),
-		transport:   cfg.Transport,
-		sm:          cfg.StateMachine,
-		clock:       cfg.Clock,
-		persister:   cfg.Persister,
-		logger:      cfg.Logger.With("node", cfg.ID),
-		role:        Follower,
-		currentTerm: ps.CurrentTerm,
-		votedFor:    ps.VotedFor,
-		log:         []LogEntry{{Term: 0}}, // sentinel at index 0, see Node.log
+		id:              cfg.ID,
+		peers:           append([]string(nil), cfg.Peers...),
+		transport:       cfg.Transport,
+		sm:              cfg.StateMachine,
+		clock:           cfg.Clock,
+		persister:       cfg.Persister,
+		logger:          cfg.Logger.With("node", cfg.ID),
+		electionTimeout: cfg.ElectionTimeout,
+		rand:            cfg.Rand,
+		role:            Follower,
+		currentTerm:     ps.CurrentTerm,
+		votedFor:        ps.VotedFor,
+		log:             []LogEntry{{Term: 0}}, // sentinel at index 0, see Node.log
 	}, nil
 }
 
@@ -189,6 +242,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()
+	}
+	if c.ElectionTimeout == 0 {
+		c.ElectionTimeout = DefaultElectionTimeout
+	}
+	if c.Rand == nil {
+		c.Rand = rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64()))
 	}
 	return c
 }

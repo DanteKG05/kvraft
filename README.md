@@ -6,7 +6,7 @@ A cluster of 3–5 nodes elects a leader, replicates every write to a majority b
 
 ## Status
 
-🚧 **Milestone 1 — leader election.** Nodes answer RequestVote and persist their term and vote; the candidate side and election timer are next (#4). The HTTP API still serves a single in-memory store. See the [roadmap](#roadmap) and the open issues for what's next.
+🚧 **Milestone 1 — leader election.** Nodes persist their term and vote, answer RequestVote, and elect a leader: a node that hears nothing for a randomized timeout becomes a candidate and wins with a majority of votes. Leader heartbeats are next (#5). The HTTP API still serves a single in-memory store. See the [roadmap](#roadmap) and the open issues for what's next.
 
 ## Quick start
 
@@ -32,8 +32,9 @@ client ──HTTP──▶ node (leader)
 | Package | Responsibility |
 |---|---|
 | `internal/store` | Deterministic in-memory state machine (the thing being replicated) |
-| `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: Figure 2 state, RPC types, RequestVote receiver)* |
+| `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: Figure 2 state, RPC types, RequestVote receiver, election timer and candidate)* |
 | `internal/transport` | RPC between nodes: an in-memory network for tests that can partition, drop and delay messages *(a multi-process transport is planned)* |
+| `internal/fakeclock` | Manually advanced clock, so tests fire election timeouts one at a time instead of sleeping |
 | `cmd/kvraft` | Node binary + client-facing HTTP API |
 
 Design choices and the reasoning behind them are recorded in [DECISIONS.md](DECISIONS.md).

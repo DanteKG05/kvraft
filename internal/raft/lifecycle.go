@@ -1,0 +1,55 @@
+package raft
+
+import "context"
+
+// This file holds the node's lifecycle: Start arms its timers and Stop
+// disarms them and waits for its goroutines. The timers themselves live
+// with the rules that use them (the election timer in election.go).
+
+// Start arms the node's election timer. From then on, a node that is not
+// the leader and hears nothing that resets its timer for a randomized
+// election timeout starts an election (§5.2).
+//
+// Start panics if the node has already been started, even if it has since
+// been stopped. A stopped node cannot be restarted: build a new Node over
+// the same Persister instead, as a restarted process would.
+func (n *Node) Start() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.started {
+		panic("raft: Start called on a node that was already started")
+	}
+	n.started = true
+	n.ctx, n.cancel = context.WithCancel(context.Background())
+	n.armElectionTimer()
+	n.logger.Info("started", "term", n.currentTerm, "role", n.role.String())
+}
+
+// Stop stops the election timer, cancels the RPCs the node has in flight,
+// and waits for the goroutines sending them to return. After Stop the node
+// starts no more elections, but it keeps its state and still answers
+// RPCs, so a test can inspect it. Stop is idempotent and does nothing on a
+// node that was never started.
+func (n *Node) Stop() {
+	n.mu.Lock()
+	if !n.started || n.stopped {
+		n.mu.Unlock()
+		return
+	}
+	n.stopped = true
+	n.stopElectionTimer()
+	n.stopElectionTimer = nil
+	n.cancel() // also cancels every election's RPCs
+	n.logger.Info("stopped", "term", n.currentTerm, "role", n.role.String())
+	n.mu.Unlock()
+
+	// Every wg.Add happens with mu held and only while the node is not
+	// stopped, so no Add can race with this Wait.
+	n.wg.Wait()
+}
+
+// running reports whether Start has been called and Stop has not. The
+// caller must hold n.mu.
+func (n *Node) running() bool {
+	return n.started && !n.stopped
+}

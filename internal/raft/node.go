@@ -8,8 +8,9 @@ import (
 )
 
 // Node is one member of a Raft cluster. It holds the state listed in
-// Figure 2 of the paper; the RPC handlers, election timer, and replication
-// logic that change that state arrive in later milestones.
+// Figure 2 of the paper. The RequestVote receiver is in requestvote.go; the
+// AppendEntries receiver, election timer, and replication logic arrive in
+// later milestones.
 //
 // All fields below mu are guarded by mu.
 type Node struct {
@@ -22,6 +23,7 @@ type Node struct {
 	transport Transport
 	sm        StateMachine
 	clock     Clock
+	persister Persister
 	// logger already carries the "node" attribute; code that logs adds
 	// "term" and "role" (AGENTS.md).
 	logger *slog.Logger
@@ -33,8 +35,10 @@ type Node struct {
 	role Role
 
 	// Persistent state on all servers (Figure 2). The paper requires these
-	// to be on stable storage before responding to RPCs; until persistence
-	// lands (M3) they are kept in memory only.
+	// to be on stable storage before responding to RPCs. currentTerm and
+	// votedFor are saved through persister (see setTermAndVote) and only
+	// change here once the save succeeded, so they always equal the last
+	// saved PersistentState. The log is kept in memory only until M3.
 
 	// currentTerm is the latest term this node has seen, starting at 0 and
 	// increasing monotonically.
@@ -76,11 +80,11 @@ type Node struct {
 
 // Config holds everything NewNode needs to build a Node. Required fields
 // must be set; optional fields have the zero-value defaults documented on
-// each field, applied in one place by NewNode.
+// each field, applied by Config.withDefaults, which NewNode calls.
 //
-// Config grows with the milestones that need new dependencies (a Persister
-// in #3, injectable randomness in #4); adding a field does not change
-// NewNode's signature or any existing caller. See DECISIONS.md D007.
+// Config grows with the milestones that need new dependencies (injectable
+// randomness in #4, for example); adding a field does not change NewNode's
+// signature or any existing caller. See DECISIONS.md D007.
 type Config struct {
 	// ID identifies this node. Required: must be non-empty.
 	ID string
@@ -93,6 +97,11 @@ type Config struct {
 	Transport Transport
 	// StateMachine receives committed commands. Required.
 	StateMachine StateMachine
+	// Persister stores currentTerm and votedFor. Required, with no default:
+	// a node that silently fell back to memory could lose its vote in a
+	// crash and vote twice in one term (DECISIONS.md D008). Tests and
+	// single-process simulations use a *MemoryPersister.
+	Persister Persister
 	// Clock drives timeouts. Optional: nil means SystemClock{}. Tests
 	// inject a fake.
 	Clock Clock
@@ -103,11 +112,17 @@ type Config struct {
 }
 
 // NewNode returns a node that starts, like every Raft server, as a follower
-// in term 0 with an empty log and no vote cast (§5.2).
+// with an empty log (§5.2). Its currentTerm and votedFor are the ones
+// cfg.Persister last saved: term 0 and no vote for a new Persister, or the
+// state of an earlier node that used the same Persister, which is how a
+// restarted node keeps the vote it already cast (§5.2).
 //
 // NewNode validates cfg as documented on each Config field and returns an
-// error naming the first invalid field (e.g. "Config.Transport"). A typed nil pointer wrapped in a
-// non-nil interface (for example a nil *MyTransport) is not detected.
+// error naming the first invalid field (e.g. "Config.Transport"). A typed
+// nil pointer wrapped in a non-nil interface (for example a nil
+// *MyTransport) is not detected. It also returns an error if the Persister
+// fails to load or holds an impossible state (a negative term, or a vote in
+// term 0).
 //
 // NewNode does not start any goroutines.
 func NewNode(cfg Config) (*Node, error) {
@@ -132,18 +147,37 @@ func NewNode(cfg Config) (*Node, error) {
 	if cfg.StateMachine == nil {
 		return nil, errors.New("raft: Config.StateMachine must not be nil")
 	}
+	if cfg.Persister == nil {
+		return nil, errors.New("raft: Config.Persister must not be nil")
+	}
 
 	cfg = cfg.withDefaults()
 
+	ps, err := cfg.Persister.LoadState()
+	if err != nil {
+		return nil, fmt.Errorf("raft: loading persistent state: %w", err)
+	}
+	if ps.CurrentTerm < 0 {
+		return nil, fmt.Errorf("raft: loaded persistent state has negative term %d", ps.CurrentTerm)
+	}
+	if ps.CurrentTerm == 0 && ps.VotedFor != "" {
+		// No election happens in term 0 (HandleRequestVote rejects it), so
+		// a vote recorded there means the stored state is corrupt.
+		return nil, fmt.Errorf("raft: loaded persistent state has a vote for %q in term 0", ps.VotedFor)
+	}
+
 	return &Node{
-		id:        cfg.ID,
-		peers:     append([]string(nil), cfg.Peers...),
-		transport: cfg.Transport,
-		sm:        cfg.StateMachine,
-		clock:     cfg.Clock,
-		logger:    cfg.Logger.With("node", cfg.ID),
-		role:      Follower,
-		log:       []LogEntry{{Term: 0}}, // sentinel at index 0, see Node.log
+		id:          cfg.ID,
+		peers:       append([]string(nil), cfg.Peers...),
+		transport:   cfg.Transport,
+		sm:          cfg.StateMachine,
+		clock:       cfg.Clock,
+		persister:   cfg.Persister,
+		logger:      cfg.Logger.With("node", cfg.ID),
+		role:        Follower,
+		currentTerm: ps.CurrentTerm,
+		votedFor:    ps.VotedFor,
+		log:         []LogEntry{{Term: 0}}, // sentinel at index 0, see Node.log
 	}, nil
 }
 

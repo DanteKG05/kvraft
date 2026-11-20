@@ -10,12 +10,13 @@
 // consensus, so the algorithm is implemented directly rather than wrapped
 // (see DECISIONS.md D001).
 //
-// Why the interfaces live here: a Node depends on three things it does not
+// Why the interfaces live here: a Node depends on four things it does not
 // own, a Transport to reach peers, a StateMachine to apply committed
-// commands to, and a Clock for timeouts. Each is declared in this package,
-// next to the code that consumes it, so implementations (for example
-// internal/transport) can import raft's message types without creating an
-// import cycle (see DECISIONS.md D004).
+// commands to, a Clock for timeouts, and a Persister that keeps its term and
+// vote across restarts. Each is declared in this package, next to the code
+// that consumes it, so implementations (for example internal/transport) can
+// import raft's message types without creating an import cycle (see
+// DECISIONS.md D004 and, for the Persister, D008).
 //
 // A node receives these dependencies, and any optional ones such as its
 // logger, through Config: it is the one place that lists what a node needs

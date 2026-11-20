@@ -6,7 +6,7 @@ A cluster of 3–5 nodes elects a leader, replicates every write to a majority b
 
 ## Status
 
-🚧 **Milestone 0 — single node.** An in-memory store served over HTTP. See the [roadmap](#roadmap) and the open issues for what's next.
+🚧 **Milestone 1 — leader election.** Nodes answer RequestVote and persist their term and vote; the candidate side and election timer are next (#4). The HTTP API still serves a single in-memory store. See the [roadmap](#roadmap) and the open issues for what's next.
 
 ## Quick start
 
@@ -32,7 +32,7 @@ client ──HTTP──▶ node (leader)
 | Package | Responsibility |
 |---|---|
 | `internal/store` | Deterministic in-memory state machine (the thing being replicated) |
-| `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: Figure 2 state and RPC types)* |
+| `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: Figure 2 state, RPC types, RequestVote receiver)* |
 | `internal/transport` | RPC between nodes: an in-memory network for tests that can partition, drop and delay messages *(a multi-process transport is planned)* |
 | `cmd/kvraft` | Node binary + client-facing HTTP API |
 

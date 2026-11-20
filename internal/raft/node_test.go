@@ -31,7 +31,11 @@ func (nopStateMachine) Apply(int, []byte) {}
 // whether NewNode kept an injected clock or substituted the default. It is
 // only for identity checks: After never fires, so a timer wait on it would
 // hang. Election tests (#4) need a real fake clock.
-type stubClock struct{}
+//
+// It has a field so that two *stubClock values are distinct pointers: the
+// Go spec allows pointers to different zero-size variables to compare
+// equal, which would make the identity checks below meaningless.
+type stubClock struct{ _ byte }
 
 func (*stubClock) Now() time.Time                       { return time.Time{} }
 func (*stubClock) After(time.Duration) <-chan time.Time { return nil }
@@ -53,6 +57,7 @@ func validConfig() Config {
 		Peers:        []string{"n2", "n3"},
 		Transport:    nopTransport{},
 		StateMachine: nopStateMachine{},
+		Persister:    &MemoryPersister{},
 	}
 }
 
@@ -137,6 +142,7 @@ func TestNewNodeValidatesConfig(t *testing.T) {
 		{"duplicate peer", func(c *Config) { c.Peers = []string{"n2", "n3", "n2"} }, `Config.Peers contains "n2" twice`},
 		{"nil transport", func(c *Config) { c.Transport = nil }, "Config.Transport must not be nil"},
 		{"nil state machine", func(c *Config) { c.StateMachine = nil }, "Config.StateMachine must not be nil"},
+		{"nil persister", func(c *Config) { c.Persister = nil }, "Config.Persister must not be nil"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

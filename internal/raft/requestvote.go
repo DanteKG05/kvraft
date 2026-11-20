@@ -81,18 +81,11 @@ func (n *Node) HandleRequestVote(args RequestVoteArgs) RequestVoteReply {
 		votedFor = args.CandidateID
 	}
 
-	oldTerm, oldRole := n.currentTerm, n.role
-	if err := n.setTermAndVote(term, votedFor); err != nil {
+	if err := n.updateTermAndVote(term, votedFor, "candidate", args.CandidateID); err != nil {
 		n.logger.Error("denying vote: could not persist term and vote",
 			"term", n.currentTerm, "role", n.role.String(),
 			"candidate", args.CandidateID, "args_term", args.Term, "err", err)
 		return RequestVoteReply{Term: n.currentTerm}
-	}
-	if term > oldTerm {
-		n.becomeFollower()
-		n.logger.Info("adopted higher term",
-			"term", n.currentTerm, "role", n.role.String(),
-			"old_term", oldTerm, "old_role", oldRole.String(), "candidate", args.CandidateID)
 	}
 
 	if grant {
@@ -146,7 +139,8 @@ func (n *Node) candidateUpToDate(lastIndex, lastTerm int) bool {
 //
 // It changes only persistent state. A caller that raises the term must
 // call becomeFollower afterwards, and only if setTermAndVote succeeded, so
-// that a failed save leaves the role unchanged too (DECISIONS.md D008).
+// that a failed save leaves the role unchanged too (DECISIONS.md D008);
+// updateTermAndVote does both.
 //
 // term must not be lower than n.currentTerm (§5.1: terms only increase);
 // setTermAndVote panics if it is, since that is a bug in the caller. The
@@ -162,5 +156,27 @@ func (n *Node) setTermAndVote(term int, votedFor string) error {
 		return err
 	}
 	n.currentTerm, n.votedFor = term, votedFor
+	return nil
+}
+
+// updateTermAndVote saves term and votedFor through setTermAndVote and,
+// if that raised currentTerm, makes the node a follower (Figure 2, All
+// Servers: "If RPC request or response contains term T > currentTerm: set
+// currentTerm = T, convert to follower", §5.1) and logs the change. attrs
+// are extra log attributes naming who reported the term, e.g. "candidate"
+// or "peer". If the save fails, nothing changes, not even the role, and
+// the error is returned (DECISIONS.md D008). The caller must hold n.mu.
+func (n *Node) updateTermAndVote(term int, votedFor string, attrs ...any) error {
+	oldTerm, oldRole := n.currentTerm, n.role
+	if err := n.setTermAndVote(term, votedFor); err != nil {
+		return err
+	}
+	if term > oldTerm {
+		n.becomeFollower()
+		n.logger.Info("adopted higher term", append([]any{
+			"term", n.currentTerm, "role", n.role.String(),
+			"old_term", oldTerm, "old_role", oldRole.String(),
+		}, attrs...)...)
+	}
 	return nil
 }

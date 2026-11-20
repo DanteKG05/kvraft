@@ -42,6 +42,13 @@ func (s *scriptedTransport) callCount() int {
 	return len(s.calls)
 }
 
+// argsSent returns a copy of every RequestVoteArgs sent so far.
+func (s *scriptedTransport) argsSent() []RequestVoteArgs {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]RequestVoteArgs(nil), s.calls...)
+}
+
 // grantAll grants every vote in the candidate's term.
 func grantAll(_ context.Context, _ string, args RequestVoteArgs) (RequestVoteReply, error) {
 	return RequestVoteReply{Term: args.Term, VoteGranted: true}, nil
@@ -155,7 +162,7 @@ func TestFollowerWaitsForTimeoutBeforeElection(t *testing.T) {
 		t.Errorf("sent %d RequestVotes, want 2 (one per peer)", got)
 	}
 	want := RequestVoteArgs{Term: 1, CandidateID: "n1", LastLogIndex: 0, LastLogTerm: 0}
-	for _, args := range tr.calls {
+	for _, args := range tr.argsSent() {
 		if args != want {
 			t.Errorf("RequestVote args = %+v, want %+v", args, want)
 		}
@@ -219,7 +226,7 @@ func TestLeaderInitializesNextIndexFromLog(t *testing.T) {
 		t.Errorf("role %v, term %d, nextIndex %v; want leader of term 3 with nextIndex 3 for both peers",
 			n.role, n.currentTerm, n.nextIndex)
 	}
-	for _, args := range tr.calls {
+	for _, args := range tr.argsSent() {
 		if args.LastLogIndex != 2 || args.LastLogTerm != 2 {
 			t.Errorf("RequestVote args = %+v, want LastLogIndex 2 and LastLogTerm 2", args)
 		}
@@ -458,5 +465,123 @@ func TestQuorum(t *testing.T) {
 		if got := n.quorum(); got != tt.want {
 			t.Errorf("cluster of %d: quorum = %d, want %d", tt.peers+1, got, tt.want)
 		}
+	}
+}
+
+// leakyClock is a Clock whose stop never cancels anything: every callback
+// passed to AfterFunc is kept, and the test calls it whenever it likes.
+// It models SystemClock's race in which a timer has already fired, so
+// time.Timer.Stop returns false, while its callback waits for the node's
+// mutex. fakeclock cannot produce that, because its stop always wins.
+type leakyClock struct {
+	mu        sync.Mutex
+	callbacks []func()
+}
+
+func (c *leakyClock) Now() time.Time { return epoch }
+
+func (c *leakyClock) AfterFunc(_ time.Duration, f func()) (stop func() bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.callbacks = append(c.callbacks, f)
+	return func() bool { return false }
+}
+
+// callback returns the i-th callback passed to AfterFunc.
+func (c *leakyClock) callback(i int) func() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.callbacks[i]
+}
+
+func (c *leakyClock) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.callbacks)
+}
+
+// TestStaleTimerCallbackIsIgnored covers the generation check in
+// onElectionTimeout: a timer that fired before it was replaced or before
+// Stop must not start an election.
+func TestStaleTimerCallbackIsIgnored(t *testing.T) {
+	newLeakyNode := func(t *testing.T) (*Node, *leakyClock, *scriptedTransport) {
+		t.Helper()
+		clock := &leakyClock{}
+		tr := &scriptedTransport{vote: grantAll}
+		cfg := validConfig()
+		cfg.Clock = clock
+		cfg.Transport = tr
+		cfg.Logger = slog.New(slog.DiscardHandler)
+		n, err := NewNode(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.Start()
+		t.Cleanup(n.Stop)
+		return n, clock, tr
+	}
+
+	t.Run("timer replaced by a granted vote", func(t *testing.T) {
+		n, clock, tr := newLeakyNode(t)
+		if r := n.HandleRequestVote(RequestVoteArgs{Term: 1, CandidateID: "n2"}); !r.VoteGranted {
+			t.Fatalf("vote not granted: %+v", r)
+		}
+		if clock.count() != 2 {
+			t.Fatalf("%d timers armed, want 2 (Start, then the reset on the granted vote)", clock.count())
+		}
+		clock.callback(0)() // the first timer, which "fired" before the reset
+		n.WaitForRPCs()
+		if s := n.Status(); s.Role != Follower || s.Term != 1 || s.VotedFor != "n2" || tr.callCount() != 0 {
+			t.Errorf("stale callback started an election: Status = %+v, %d RequestVotes", s, tr.callCount())
+		}
+
+		clock.callback(1)() // the current timer still works
+		n.WaitForRPCs()
+		if s := n.Status(); s.Role != Leader || s.Term != 2 {
+			t.Errorf("current callback: Status = %+v, want leader of term 2", s)
+		}
+	})
+	t.Run("timer fired before Stop", func(t *testing.T) {
+		n, clock, tr := newLeakyNode(t)
+		n.Stop()
+		clock.callback(clock.count() - 1)()
+		if s := n.Status(); s.Role != Follower || s.Term != 0 || tr.callCount() != 0 {
+			t.Errorf("callback after Stop started an election: Status = %+v, %d RequestVotes", s, tr.callCount())
+		}
+	})
+}
+
+// TestVoteReplyAfterStopIsIgnored checks that a grant arriving after Stop
+// does not make the stopped node leader.
+func TestVoteReplyAfterStopIsIgnored(t *testing.T) {
+	release := make(chan struct{})
+	tr := &scriptedTransport{vote: func(_ context.Context, _ string, args RequestVoteArgs) (RequestVoteReply, error) {
+		<-release // the peer granted before Stop; the reply arrives after
+		return RequestVoteReply{Term: args.Term, VoteGranted: true}, nil
+	}}
+	n, clock := newTimedNode(t, []string{"n2", "n3"}, tr, &MemoryPersister{})
+	clock.AdvanceToNext()
+
+	stopped := make(chan struct{})
+	go func() {
+		n.Stop()
+		close(stopped)
+	}()
+	// Stop marks the node stopped before it waits for the RPC goroutines;
+	// wait for that, then let the replies through.
+	for {
+		n.mu.Lock()
+		s := n.stopped
+		n.mu.Unlock()
+		if s {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	<-stopped
+
+	if s := n.Status(); s.Role != Candidate || s.Term != 1 {
+		t.Errorf("Status = %+v, want still candidate of term 1: a stopped node must not become leader", s)
 	}
 }

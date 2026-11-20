@@ -9,4 +9,10 @@ package raft
 // advancing a fake clock, once the elections that the clock started have
 // sent all their RPCs, to know the cluster has settled before they look
 // at it.
+//
+// It is only correct with a fake clock, called between Advance calls:
+// then nothing can start a new RPC goroutine while it waits, as
+// sync.WaitGroup requires (an Add from zero must happen before Wait).
+// With SystemClock a timer could fire during the wait; poll Status
+// instead.
 func (n *Node) WaitForRPCs() { n.wg.Wait() }

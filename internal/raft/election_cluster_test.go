@@ -88,6 +88,9 @@ type cluster struct {
 	gate  *gate
 	ids   []string
 	nodes map[string]*raft.Node
+	// leaderOf records, for every term, the node seen leading it at any
+	// settle so far, so Election Safety is checked across the whole run.
+	leaderOf map[int]string
 }
 
 // newCluster starts nodes n1..n<size> with ElectionTimeout 150ms. seed
@@ -95,11 +98,12 @@ type cluster struct {
 func newCluster(t *testing.T, size int, seed uint64) *cluster {
 	t.Helper()
 	c := &cluster{
-		t:     t,
-		clock: fakeclock.New(time.Unix(1_000_000, 0)),
-		net:   transport.NewNetwork(seed),
-		gate:  &gate{},
-		nodes: make(map[string]*raft.Node, size),
+		t:        t,
+		clock:    fakeclock.New(time.Unix(1_000_000, 0)),
+		net:      transport.NewNetwork(seed),
+		gate:     &gate{},
+		nodes:    make(map[string]*raft.Node, size),
+		leaderOf: make(map[int]string),
 	}
 	for i := 1; i <= size; i++ {
 		c.ids = append(c.ids, fmt.Sprintf("n%d", i))
@@ -151,23 +155,22 @@ func (c *cluster) fireNext() {
 }
 
 // settle waits for every node's outstanding RPCs, then checks that no term
-// has two leaders (§5.2, Figure 3: "Election Safety: at most one leader
-// can be elected in a given term").
+// has had two leaders at any point in the run (§5.2, Figure 3: "Election
+// Safety: at most one leader can be elected in a given term").
 func (c *cluster) settle() {
 	c.t.Helper()
 	for _, id := range c.ids {
 		c.nodes[id].WaitForRPCs()
 	}
-	leaderOf := make(map[int]string)
 	for _, id := range c.ids {
 		s := c.nodes[id].Status()
 		if s.Role != raft.Leader {
 			continue
 		}
-		if other, ok := leaderOf[s.Term]; ok {
+		if other, ok := c.leaderOf[s.Term]; ok && other != id {
 			c.t.Fatalf("two leaders in term %d: %s and %s", s.Term, other, id)
 		}
-		leaderOf[s.Term] = id
+		c.leaderOf[s.Term] = id
 	}
 }
 
@@ -316,14 +319,14 @@ func TestClusterLeaderStepsDownWhenCandidateHasHigherTerm(t *testing.T) {
 	}
 }
 
-// TestClusterFiveNodesElectOneLeaderWithMessageLoss runs a larger cluster
+// TestClusterFiveNodesElectALeaderWithMessageLoss runs a larger cluster
 // through many timeouts with message loss. Elections may fail and terms
 // may be skipped, but no term may ever have two leaders (checked by
 // settle), and a leader must eventually emerge. Which of a candidate's
 // parallel RPCs is dropped depends on goroutine scheduling (DECISIONS.md
 // D006), so unlike the tests above this one does not replay exactly; it
 // asserts only properties that hold on every interleaving.
-func TestClusterFiveNodesElectOneLeaderWithMessageLoss(t *testing.T) {
+func TestClusterFiveNodesElectALeaderWithMessageLoss(t *testing.T) {
 	c := newCluster(t, 5, 3)
 	c.net.SetDropRate(0.3)
 	elected := false
@@ -335,5 +338,67 @@ func TestClusterFiveNodesElectOneLeaderWithMessageLoss(t *testing.T) {
 	}
 	if !elected {
 		t.Error("no leader elected in 50 timeouts with 30% message loss")
+	}
+}
+
+// TestClusterOnSystemClock runs a 3-node cluster on the real clock with
+// short timeouts, so the race detector sees the production timer path:
+// time.AfterFunc callbacks on their own goroutines racing with RPC
+// handlers and Stop. Unlike the tests above it is not step by step; it
+// polls until some node is leader, and checks Election Safety on every
+// poll.
+func TestClusterOnSystemClock(t *testing.T) {
+	net := transport.NewNetwork(1)
+	ids := []string{"n1", "n2", "n3"}
+	nodes := make([]*raft.Node, len(ids))
+	for i, id := range ids {
+		var peers []string
+		for _, p := range ids {
+			if p != id {
+				peers = append(peers, p)
+			}
+		}
+		n, err := raft.NewNode(raft.Config{
+			ID:              id,
+			Peers:           peers,
+			Transport:       net.Endpoint(id),
+			StateMachine:    nopStateMachine{},
+			Persister:       &raft.MemoryPersister{},
+			Logger:          slog.New(slog.DiscardHandler),
+			ElectionTimeout: 5 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		net.Register(id, electionHandler{n})
+		nodes[i] = n
+	}
+	for _, n := range nodes {
+		n.Start()
+	}
+	defer func() {
+		for _, n := range nodes {
+			n.Stop()
+		}
+	}()
+
+	leaderOf := make(map[int]string)
+	deadline := time.Now().Add(10 * time.Second)
+	for elected := false; !elected; {
+		if time.Now().After(deadline) {
+			t.Fatal("no leader within 10s on the real clock")
+		}
+		for _, n := range nodes {
+			s := n.Status()
+			if s.Role != raft.Leader {
+				continue
+			}
+			if other, ok := leaderOf[s.Term]; ok && other != s.ID {
+				t.Fatalf("two leaders in term %d: %s and %s", s.Term, other, s.ID)
+			}
+			leaderOf[s.Term] = s.ID
+			elected = true
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

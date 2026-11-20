@@ -29,54 +29,6 @@ type election struct {
 	cancel context.CancelFunc
 }
 
-// Start arms the node's election timer. From then on, a node that is not
-// the leader and hears nothing that resets its timer for a randomized
-// election timeout starts an election (§5.2).
-//
-// Start must be called at most once; it panics on a second call or after
-// Stop. A stopped node cannot be restarted: build a new Node over the same
-// Persister instead, as a restarted process would.
-func (n *Node) Start() {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.started {
-		panic("raft: Start called on a node that was already started")
-	}
-	n.started = true
-	n.ctx, n.cancel = context.WithCancel(context.Background())
-	n.armElectionTimer()
-	n.logger.Info("started", "term", n.currentTerm, "role", n.role.String())
-}
-
-// Stop stops the election timer, cancels the RPCs the node has in flight,
-// and waits for the goroutines sending them to return. After Stop the node
-// starts no more elections, but it keeps its state and still answers
-// RPCs, so a test can inspect it. Stop is idempotent and does nothing on a
-// node that was never started.
-func (n *Node) Stop() {
-	n.mu.Lock()
-	if !n.started || n.stopped {
-		n.mu.Unlock()
-		return
-	}
-	n.stopped = true
-	n.stopElectionTimer()
-	n.stopElectionTimer = nil
-	n.cancel() // also cancels every election's RPCs
-	n.logger.Info("stopped", "term", n.currentTerm, "role", n.role.String())
-	n.mu.Unlock()
-
-	// Every wg.Add happens with mu held and only while the node is not
-	// stopped, so no Add can race with this Wait.
-	n.wg.Wait()
-}
-
-// running reports whether Start has been called and Stop has not. The
-// caller must hold n.mu.
-func (n *Node) running() bool {
-	return n.started && !n.stopped
-}
-
 // randomElectionTimeout draws an election timeout uniformly from
 // [electionTimeout, 2*electionTimeout) (§5.2: "election timeouts are
 // chosen randomly from a fixed interval"). The caller must hold n.mu.
@@ -113,7 +65,8 @@ func (n *Node) resetElectionTimer() {
 // The timer keeps running in every role. A follower or candidate starts a
 // new election (Figure 2, Followers and Candidates rules). A leader does
 // not time out: it only re-arms the timer, so that if it later steps down
-// it is already counting towards its next election.
+// it is already counting towards its next election. Heartbeats (#5) get a
+// timer of their own and leave this one as it is.
 func (n *Node) onElectionTimeout(gen uint64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -204,22 +157,19 @@ func (n *Node) handleVoteReply(e *election, peer string, reply RequestVoteReply,
 	// All Servers (§5.1): a reply carrying a newer term means this node is
 	// out of date, whatever election the reply belongs to.
 	if reply.Term > n.currentTerm {
-		oldTerm, oldRole := n.currentTerm, n.role
-		if err := n.setTermAndVote(reply.Term, ""); err != nil {
+		if err := n.updateTermAndVote(reply.Term, "", "peer", peer); err != nil {
 			n.logger.Error("could not persist higher term from vote reply",
 				"term", n.currentTerm, "role", n.role.String(), "peer", peer, "reply_term", reply.Term, "err", err)
-			return
 		}
-		n.becomeFollower()
-		n.logger.Info("adopted higher term",
-			"term", n.currentTerm, "role", n.role.String(),
-			"old_term", oldTerm, "old_role", oldRole.String(), "peer", peer)
 		return
 	}
 
 	// A reply for an election that is over (won, lost, or replaced by a
-	// newer one) must not count towards the current one.
-	if n.role != Candidate || n.election != e || !reply.VoteGranted {
+	// newer one) must not count towards the current one. Nor may a reply
+	// that arrives after Stop: a stopped node must not become leader, since
+	// a leader starts goroutines (#5) and Stop has stopped waiting for new
+	// ones.
+	if !n.running() || n.role != Candidate || n.election != e || !reply.VoteGranted {
 		return
 	}
 	e.votes++
@@ -236,9 +186,11 @@ func (n *Node) quorum() int {
 
 // becomeFollower makes the node a follower and drops the leader-only
 // state, keeping the invariant that nextIndex and matchIndex are nil
-// unless the node is leader (see Node). An election in progress ends,
-// since its replies only count while the node is a candidate. It does not
-// touch the term or vote; see setTermAndVote. The caller must hold n.mu.
+// unless the node is leader (see Node). An election in progress stops
+// counting votes, because replies only count while the node is a
+// candidate; its RPCs still in flight are left to finish, not cancelled
+// (DECISIONS.md D009). It does not touch the term or vote; see
+// updateTermAndVote. The caller must hold n.mu.
 func (n *Node) becomeFollower() {
 	n.role = Follower
 	n.nextIndex = nil

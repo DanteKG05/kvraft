@@ -19,6 +19,12 @@
 // DECISIONS.md D004 and, for the Persister, D008).
 //
 // A node receives these dependencies, and any optional ones such as its
-// logger, through Config: it is the one place that lists what a node needs
-// and which defaults apply (see DECISIONS.md D007).
+// logger, its election timeout and its source of randomness, through
+// Config: it is the one place that lists what a node needs and which
+// defaults apply (see DECISIONS.md D007).
+//
+// Lifecycle: NewNode builds a passive node that only answers RPCs. Start
+// arms its election timer; from then on the node starts an election
+// whenever it hears nothing for a randomized timeout (§5.2). Stop disarms
+// the timer and waits for the node's outstanding RPCs (DECISIONS.md D009).
 package raft

@@ -28,6 +28,9 @@ import (
 // Asking again for a vote already granted in the same term is granted
 // again, so a candidate whose first reply was lost can retry.
 //
+// Granting a vote resets the node's election timer (Figure 2, Followers);
+// denying one does not.
+//
 // Malformed requests are denied without any state change, not even
 // adopting their term: an empty CandidateID (the empty string is how
 // votedFor records "no vote"), a CandidateID that is not one of this node's
@@ -93,8 +96,10 @@ func (n *Node) HandleRequestVote(args RequestVoteArgs) RequestVoteReply {
 	}
 
 	if grant {
-		// Figure 2 (Followers): granting a vote also resets the election
-		// timer. The timer arrives with #4.
+		// Figure 2 (Followers): granting a vote resets the election timer,
+		// so a node that just voted gives that candidate time to win
+		// before starting an election of its own. Denying a vote does not.
+		n.resetElectionTimer()
 		n.logger.Info("granted vote",
 			"term", n.currentTerm, "role", n.role.String(), "candidate", args.CandidateID)
 	} else {
@@ -158,14 +163,4 @@ func (n *Node) setTermAndVote(term int, votedFor string) error {
 	}
 	n.currentTerm, n.votedFor = term, votedFor
 	return nil
-}
-
-// becomeFollower makes the node a follower and drops the leader-only state,
-// keeping the invariant that nextIndex and matchIndex are nil unless the
-// node is leader (see Node). It does not touch the term or vote; see
-// setTermAndVote. The caller must hold n.mu.
-func (n *Node) becomeFollower() {
-	n.role = Follower
-	n.nextIndex = nil
-	n.matchIndex = nil
 }

@@ -40,16 +40,19 @@ type StateMachine interface {
 // Clock abstracts time so election and heartbeat timeouts can be driven
 // deterministically in tests instead of with real sleeps.
 //
-// This is the minimal shape needed to inject time. The election timer
-// (#4) has to be reset on every valid heartbeat, so #4 is expected to
-// replace After with a resettable timer (NewTimer returning a Timer with
-// C, Stop and Reset) that a fake clock can track; see DECISIONS.md D004.
+// Timers are callbacks (AfterFunc) rather than channels: the node resets
+// its election timer from inside RPC handlers, and a callback needs no
+// goroutine of its own waiting on a channel. A test clock can run callbacks
+// synchronously when the test advances time (see internal/fakeclock), so a
+// test knows exactly which timeouts have fired. See DECISIONS.md D009.
 type Clock interface {
 	// Now returns the current time.
 	Now() time.Time
-	// After returns a channel that receives the time once d has elapsed,
-	// like time.After.
-	After(d time.Duration) <-chan time.Time
+	// AfterFunc arranges for f to be called once d has elapsed, like
+	// time.AfterFunc. Calling stop cancels the call if it has not started
+	// and reports whether it did. f may still run after stop returns
+	// false, so callers must be prepared for a late call.
+	AfterFunc(d time.Duration, f func()) (stop func() bool)
 }
 
 // SystemClock is the Clock backed by the real wall clock, for production
@@ -59,5 +62,7 @@ type SystemClock struct{}
 // Now returns time.Now().
 func (SystemClock) Now() time.Time { return time.Now() }
 
-// After returns time.After(d).
-func (SystemClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
+// AfterFunc calls f in its own goroutine after d, using time.AfterFunc.
+func (SystemClock) AfterFunc(d time.Duration, f func()) (stop func() bool) {
+	return time.AfterFunc(d, f).Stop
+}

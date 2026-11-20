@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/DanteKG05/kvraft/internal/fakeclock"
 )
 
 // Test doubles. They do nothing yet: NewNode must not touch its
@@ -27,30 +30,23 @@ type nopStateMachine struct{}
 
 func (nopStateMachine) Apply(int, []byte) {}
 
-// stubClock is a Clock distinct from SystemClock, so tests can tell
-// whether NewNode kept an injected clock or substituted the default. It is
-// only for identity checks: After never fires, so a timer wait on it would
-// hang. Election tests (#4) need a real fake clock.
-//
-// It has a field so that two *stubClock values are distinct pointers: the
-// Go spec allows pointers to different zero-size variables to compare
-// equal, which would make the identity checks below meaningless.
-type stubClock struct{ _ byte }
-
-func (*stubClock) Now() time.Time                       { return time.Time{} }
-func (*stubClock) After(time.Duration) <-chan time.Time { return nil }
-
 // Compile-time checks that the doubles and SystemClock satisfy the
 // interfaces.
 var (
 	_ Transport    = nopTransport{}
 	_ StateMachine = nopStateMachine{}
 	_ Clock        = SystemClock{}
-	_ Clock        = (*stubClock)(nil)
+	_ Clock        = (*fakeclock.Clock)(nil)
 )
 
-// validConfig returns a Config that NewNode accepts, with only the
-// required fields set. Tests change one field at a time from here.
+// epoch is the start time of every fake clock in this package's tests.
+var epoch = time.Unix(1_000_000, 0)
+
+// validConfig returns a Config that NewNode accepts, with the required
+// fields set plus a fresh fake clock and a seeded Rand, so that no test
+// depends on the wall clock or on random timeouts by accident. Tests
+// change one field at a time from here; the tests of the defaults clear
+// Clock and Rand explicitly.
 func validConfig() Config {
 	return Config{
 		ID:           "n1",
@@ -58,6 +54,8 @@ func validConfig() Config {
 		Transport:    nopTransport{},
 		StateMachine: nopStateMachine{},
 		Persister:    &MemoryPersister{},
+		Clock:        fakeclock.New(epoch),
+		Rand:         rand.New(rand.NewPCG(1, 2)),
 	}
 }
 
@@ -130,10 +128,10 @@ func TestNewNodeValidatesConfig(t *testing.T) {
 		// wantErr is a substring of the expected error; "" means success.
 		wantErr string
 	}{
-		{"valid with only required fields", nil, ""},
+		{"valid with only required fields", func(c *Config) { c.Clock, c.Rand = nil, nil }, ""},
 		{"valid with all optional fields", func(c *Config) {
-			c.Clock = &stubClock{}
 			c.Logger = slog.New(slog.DiscardHandler)
+			c.ElectionTimeout = time.Second
 		}, ""},
 		{"valid single node", func(c *Config) { c.Peers = nil }, ""},
 		{"empty id", func(c *Config) { c.ID = "" }, "Config.ID must not be empty"},
@@ -143,6 +141,7 @@ func TestNewNodeValidatesConfig(t *testing.T) {
 		{"nil transport", func(c *Config) { c.Transport = nil }, "Config.Transport must not be nil"},
 		{"nil state machine", func(c *Config) { c.StateMachine = nil }, "Config.StateMachine must not be nil"},
 		{"nil persister", func(c *Config) { c.Persister = nil }, "Config.Persister must not be nil"},
+		{"negative election timeout", func(c *Config) { c.ElectionTimeout = -time.Millisecond }, "Config.ElectionTimeout must not be negative"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -169,24 +168,38 @@ func TestNewNodeValidatesConfig(t *testing.T) {
 
 func TestConfigWithDefaults(t *testing.T) {
 	t.Run("unset optional fields get defaults", func(t *testing.T) {
-		got := validConfig().withDefaults()
+		cfg := validConfig()
+		cfg.Clock, cfg.Rand = nil, nil // the only test that wants SystemClock
+		got := cfg.withDefaults()
 		if _, ok := got.Clock.(SystemClock); !ok {
 			t.Errorf("Clock = %T, want SystemClock", got.Clock)
 		}
 		if got.Logger != slog.Default() {
 			t.Errorf("Logger = %p, want slog.Default() %p", got.Logger, slog.Default())
 		}
+		if got.ElectionTimeout != DefaultElectionTimeout {
+			t.Errorf("ElectionTimeout = %v, want DefaultElectionTimeout (%v)", got.ElectionTimeout, DefaultElectionTimeout)
+		}
+		if got.Rand == nil {
+			t.Error("Rand = nil, want a randomly seeded generator")
+		}
 	})
 	t.Run("set optional fields are kept", func(t *testing.T) {
-		c, l := &stubClock{}, slog.New(slog.DiscardHandler)
+		c, l, r := fakeclock.New(epoch), slog.New(slog.DiscardHandler), rand.New(rand.NewPCG(3, 4))
 		cfg := validConfig()
-		cfg.Clock, cfg.Logger = c, l
+		cfg.Clock, cfg.Logger, cfg.Rand, cfg.ElectionTimeout = c, l, r, time.Second
 		got := cfg.withDefaults()
-		if gotClock, ok := got.Clock.(*stubClock); !ok || gotClock != c {
-			t.Errorf("Clock = %#v, want the injected *stubClock %p", got.Clock, c)
+		if gotClock, ok := got.Clock.(*fakeclock.Clock); !ok || gotClock != c {
+			t.Errorf("Clock = %#v, want the injected *fakeclock.Clock %p", got.Clock, c)
 		}
 		if got.Logger != l {
 			t.Errorf("Logger = %p, want the injected logger %p", got.Logger, l)
+		}
+		if got.Rand != r {
+			t.Errorf("Rand = %p, want the injected generator %p", got.Rand, r)
+		}
+		if got.ElectionTimeout != time.Second {
+			t.Errorf("ElectionTimeout = %v, want 1s", got.ElectionTimeout)
 		}
 	})
 }
@@ -194,25 +207,36 @@ func TestConfigWithDefaults(t *testing.T) {
 // TestNewNodeAppliesDefaults checks that NewNode goes through withDefaults
 // rather than storing nil optional fields.
 func TestNewNodeAppliesDefaults(t *testing.T) {
-	n := newTestNode(t, "n1", nil)
+	cfg := validConfig()
+	cfg.Clock, cfg.Rand = nil, nil
+	n, err := NewNode(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := n.clock.(SystemClock); !ok {
 		t.Errorf("clock = %T, want SystemClock", n.clock)
 	}
 	if n.logger == nil {
 		t.Error("logger is nil, want slog.Default() with a node attribute")
 	}
+	if n.electionTimeout != DefaultElectionTimeout {
+		t.Errorf("electionTimeout = %v, want %v", n.electionTimeout, DefaultElectionTimeout)
+	}
+	if n.rand == nil {
+		t.Error("rand is nil, want a randomly seeded generator")
+	}
 }
 
 func TestNewNodeKeepsInjectedClock(t *testing.T) {
-	c := &stubClock{}
+	c := fakeclock.New(epoch)
 	cfg := validConfig()
 	cfg.Clock = c
 	n, err := NewNode(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := n.clock.(*stubClock); !ok || got != c {
-		t.Errorf("clock = %#v, want the injected *stubClock %p", n.clock, c)
+	if got, ok := n.clock.(*fakeclock.Clock); !ok || got != c {
+		t.Errorf("clock = %#v, want the injected *fakeclock.Clock %p", n.clock, c)
 	}
 }
 
@@ -351,9 +375,16 @@ func TestSystemClock(t *testing.T) {
 	if now := c.Now(); now.Before(before) {
 		t.Errorf("Now() = %v, earlier than %v", now, before)
 	}
+	fired := make(chan struct{})
+	c.AfterFunc(time.Millisecond, func() { close(fired) })
 	select {
-	case <-c.After(time.Millisecond):
+	case <-fired:
 	case <-time.After(5 * time.Second):
-		t.Fatal("After(1ms) did not fire within 5s")
+		t.Fatal("AfterFunc(1ms) did not fire within 5s")
+	}
+	ran := false
+	stop := c.AfterFunc(time.Hour, func() { ran = true })
+	if !stop() || ran {
+		t.Errorf("stop() of a pending AfterFunc = false or the callback ran")
 	}
 }

@@ -65,8 +65,8 @@ func (n *Node) resetElectionTimer() {
 // The timer keeps running in every role. A follower or candidate starts a
 // new election (Figure 2, Followers and Candidates rules). A leader does
 // not time out: it only re-arms the timer, so that if it later steps down
-// it is already counting towards its next election. Heartbeats (#5) get a
-// timer of their own and leave this one as it is.
+// it is already counting towards its next election. Heartbeats have a
+// timer of their own (heartbeat.go) and leave this one as it is.
 func (n *Node) onElectionTimeout(gen uint64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -167,8 +167,8 @@ func (n *Node) handleVoteReply(e *election, peer string, reply RequestVoteReply,
 	// A reply for an election that is over (won, lost, or replaced by a
 	// newer one) must not count towards the current one. Nor may a reply
 	// that arrives after Stop: a stopped node must not become leader, since
-	// a leader starts goroutines (#5) and Stop has stopped waiting for new
-	// ones.
+	// a leader starts heartbeat goroutines and Stop has stopped waiting for
+	// new ones.
 	if !n.running() || n.role != Candidate || n.election != e || !reply.VoteGranted {
 		return
 	}
@@ -186,12 +186,14 @@ func (n *Node) quorum() int {
 
 // becomeFollower makes the node a follower and drops the leader-only
 // state, keeping the invariant that nextIndex and matchIndex are nil
-// unless the node is leader (see Node). An election in progress stops
+// unless the node is leader (see Node). A leader stops sending heartbeats
+// and cancels the ones in flight. An election in progress stops
 // counting votes, because replies only count while the node is a
 // candidate; its RPCs still in flight are left to finish, not cancelled
 // (DECISIONS.md D009). It does not touch the term or vote; see
 // updateTermAndVote. The caller must hold n.mu.
 func (n *Node) becomeFollower() {
+	n.stopHeartbeats()
 	n.role = Follower
 	n.nextIndex = nil
 	n.matchIndex = nil
@@ -200,10 +202,9 @@ func (n *Node) becomeFollower() {
 // becomeLeader makes the candidate the leader of its current term after it
 // won a majority of votes (§5.2), and initializes the leader state of
 // Figure 2: nextIndex to the leader's last log index + 1 and matchIndex to
-// 0 for every peer. The caller must hold n.mu.
-//
-// Figure 2 (Leaders) also says to send an initial empty AppendEntries to
-// every peer so they learn of the new leader; heartbeats arrive with #5.
+// 0 for every peer, then starts sending heartbeats, the first round
+// immediately (Figure 2, Leaders). The caller must hold n.mu and the node
+// must be running.
 func (n *Node) becomeLeader() {
 	n.role = Leader
 	n.nextIndex = make(map[string]int, len(n.peers))
@@ -213,4 +214,5 @@ func (n *Node) becomeLeader() {
 		n.matchIndex[p] = 0
 	}
 	n.logger.Info("won election", "term", n.currentTerm, "role", n.role.String(), "votes", n.election.votes)
+	n.startHeartbeats()
 }

@@ -21,9 +21,9 @@ import (
 )
 
 // Handler is the receiving side of the Raft RPCs: the code that runs on a
-// node when a RequestVote or AppendEntries arrives. A raft.Node satisfies
-// it once the receiver implementations land (#3 for RequestVote, #6 for
-// AppendEntries).
+// node when a RequestVote or AppendEntries arrives. *raft.Node satisfies
+// it; its AppendEntries receiver handles heartbeats so far, and log
+// replication is added to it in #6.
 //
 // Handlers may be called concurrently from many goroutines and must not
 // block for long: the in-memory Network calls them on the sender's

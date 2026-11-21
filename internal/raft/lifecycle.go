@@ -4,7 +4,8 @@ import "context"
 
 // This file holds the node's lifecycle: Start arms its timers and Stop
 // disarms them and waits for its goroutines. The timers themselves live
-// with the rules that use them (the election timer in election.go).
+// with the rules that use them (the election timer in election.go, the
+// leader's heartbeat timer in heartbeat.go).
 
 // Start arms the node's election timer. From then on, a node that is not
 // the leader and hears nothing that resets its timer for a randomized
@@ -25,10 +26,11 @@ func (n *Node) Start() {
 	n.logger.Info("started", "term", n.currentTerm, "role", n.role.String())
 }
 
-// Stop stops the election timer, cancels the RPCs the node has in flight,
-// and waits for the goroutines sending them to return. After Stop the node
-// starts no more elections, but it keeps its state and still answers
-// RPCs, so a test can inspect it. Stop is idempotent and does nothing on a
+// Stop stops the election and heartbeat timers, cancels the RPCs the node
+// has in flight, and waits for the goroutines sending them to return.
+// After Stop the node starts no more elections and sends no more
+// heartbeats, but it keeps its state (a leader keeps its role) and still
+// answers RPCs, so a test can inspect it. Stop is idempotent and does nothing on a
 // node that was never started.
 func (n *Node) Stop() {
 	n.mu.Lock()
@@ -39,7 +41,8 @@ func (n *Node) Stop() {
 	n.stopped = true
 	n.stopElectionTimer()
 	n.stopElectionTimer = nil
-	n.cancel() // also cancels every election's RPCs
+	n.stopHeartbeats()
+	n.cancel() // also cancels every election's RPCs and every heartbeat
 	n.logger.Info("stopped", "term", n.currentTerm, "role", n.role.String())
 	n.mu.Unlock()
 

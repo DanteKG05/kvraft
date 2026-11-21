@@ -1,30 +1,72 @@
 // Command kvraft runs a kvraft node.
 //
-// Milestone 0: a single node serving the store over HTTP. Later milestones
-// replace direct writes with Raft log replication across a cluster.
+// Milestone 1: a single node serving the store over HTTP, plus a Raft node
+// whose state GET /status reports. With no peers the Raft node elects
+// itself leader at its first election timeout. Until writes go through the
+// Raft log (#8), the HTTP handlers still read and write the store
+// directly; later milestones replicate them across a cluster.
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"io"
 	"log"
 	"net/http"
 
+	"github.com/DanteKG05/kvraft/internal/raft"
 	"github.com/DanteKG05/kvraft/internal/store"
+	"github.com/DanteKG05/kvraft/internal/transport"
 )
 
 func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address")
+	id := flag.String("id", "n1", "Raft node ID")
 	flag.Parse()
 
+	node, err := newSingleNode(*id, raft.SystemClock{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	node.Start()
+
 	s := store.New()
-	log.Printf("kvraft listening on %s", *addr)
-	log.Fatal(http.ListenAndServe(*addr, newHandler(s)))
+	log.Printf("kvraft node %s listening on %s", *id, *addr)
+	log.Fatal(http.ListenAndServe(*addr, newHandler(s, node)))
 }
 
-// newHandler serves GET/PUT/DELETE on /kv/{key}.
-func newHandler(s *store.Store) http.Handler {
+// newSingleNode builds a one-node Raft cluster on clock. Its own vote is a
+// majority, so once started it becomes leader at its first election
+// timeout. It has no peers, so its transport is never used; an in-memory
+// network endpoint stands in until the multi-process transport (#14).
+// Nothing is committed through Raft yet, so its state machine discards
+// commands until the store implements raft.StateMachine (#18).
+func newSingleNode(id string, clock raft.Clock) (*raft.Node, error) {
+	return raft.NewNode(raft.Config{
+		ID:           id,
+		Transport:    transport.NewNetwork(0).Endpoint(id),
+		StateMachine: discardCommands{},
+		Persister:    &raft.MemoryPersister{},
+		Clock:        clock,
+	})
+}
+
+// discardCommands is a raft.StateMachine that ignores every command.
+type discardCommands struct{}
+
+// Apply does nothing.
+func (discardCommands) Apply(int, []byte) {}
+
+// statusReporter is the part of a raft.Node the HTTP API needs, so tests
+// can serve a fixed Status.
+type statusReporter interface {
+	Status() raft.Status
+}
+
+// newHandler serves GET/PUT/DELETE on /kv/{key} from s, and GET /status
+// with node's raft.Status as JSON.
+func newHandler(s *store.Store, node statusReporter) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /kv/{key}", func(w http.ResponseWriter, r *http.Request) {
 		v, err := s.Get(r.PathValue("key"))
@@ -46,6 +88,17 @@ func newHandler(s *store.Store) http.Handler {
 	mux.HandleFunc("DELETE /kv/{key}", func(w http.ResponseWriter, r *http.Request) {
 		s.Delete(r.PathValue("key"))
 		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
+		// Marshal before writing, so an encoding error can still become a
+		// 500 instead of a truncated 200.
+		body, err := json.Marshal(node.Status())
+		if err != nil {
+			http.Error(w, "cannot encode status: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(append(body, '\n'))
 	})
 	return mux
 }

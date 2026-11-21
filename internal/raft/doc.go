@@ -25,6 +25,10 @@
 //
 // Lifecycle: NewNode builds a passive node that only answers RPCs. Start
 // arms its election timer; from then on the node starts an election
-// whenever it hears nothing for a randomized timeout (§5.2). Stop disarms
-// the timer and waits for the node's outstanding RPCs (DECISIONS.md D009).
+// whenever it hears nothing for a randomized timeout (§5.2). A node that
+// wins an election sends heartbeats (empty AppendEntries) to every peer at
+// a fixed interval shorter than that timeout, which keeps the followers
+// from starting elections of their own while it is alive (§5.2). Stop
+// disarms the timers and waits for the node's outstanding RPCs
+// (DECISIONS.md D009, D010).
 package raft

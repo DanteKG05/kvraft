@@ -42,12 +42,14 @@ func (loadFailPersister) LoadState() (PersistentState, error) {
 
 var _ Persister = (*recordingPersister)(nil)
 
-// voterState is the part of a node a RequestVote can read or change.
+// voterState is the part of a node a RequestVote or AppendEntries can
+// read or change.
 type voterState struct {
-	term     int
-	votedFor string
-	role     Role
-	logTerms []int // terms of the entries after the sentinel
+	term        int
+	votedFor    string
+	role        Role
+	logTerms    []int // terms of the entries after the sentinel
+	commitIndex int   // at most len(logTerms)
 }
 
 // newVoter returns node n1 in a 5-node cluster set to s, with a fresh
@@ -78,6 +80,7 @@ func newVoter(t *testing.T, s voterState) (*Node, *recordingPersister) {
 	for _, term := range s.logTerms {
 		n.log = append(n.log, LogEntry{Term: term})
 	}
+	n.commitIndex = s.commitIndex
 	n.mu.Unlock()
 	return n, p
 }

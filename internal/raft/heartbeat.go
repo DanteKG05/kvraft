@@ -82,7 +82,7 @@ func (n *Node) sendHeartbeats() {
 			Term:         n.currentTerm,
 			LeaderID:     n.id,
 			PrevLogIndex: prev,
-			PrevLogTerm:  n.log[prev].Term,
+			PrevLogTerm:  n.termAt(prev),
 			LeaderCommit: n.commitIndex,
 		}
 		ctx := n.leaderCtx

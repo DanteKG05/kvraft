@@ -20,6 +20,7 @@ curl localhost:8080/kv/greeting          # hello
 curl -X DELETE localhost:8080/kv/greeting
 
 curl localhost:8080/status
+# once the first election timeout (150–300ms) has passed:
 # {"id":"n1","role":"leader","term":1,"voted_for":"n1","commit_index":0,...}
 ```
 

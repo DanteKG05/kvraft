@@ -99,10 +99,13 @@ func (n *Node) sendHeartbeats() {
 // handleHeartbeatReply processes the result of a heartbeat sent with args.
 // It acquires n.mu itself.
 //
-// The only thing a leader learns from a heartbeat reply today is a newer
-// term, which means it has been deposed and must step down (All Servers,
-// §5.1). Success matters once the leader replicates entries (#7). A failed
-// RPC is not retried: the next heartbeat goes out after
+// A newer term in any reply means this node has been deposed and must
+// step down (All Servers, §5.1). Anything else in a reply is only about
+// the leadership that sent the heartbeat, so it is ignored once that
+// leadership is over (the node stepped down, possibly to be elected again
+// in a later term). Today nothing else is read; Success matters once the
+// leader replicates entries (#7), and that code goes below the guard. A
+// failed RPC is not retried: the next heartbeat goes out after
 // heartbeatInterval anyway.
 func (n *Node) handleHeartbeatReply(peer string, args AppendEntriesArgs, reply AppendEntriesReply, err error) {
 	n.mu.Lock()
@@ -117,5 +120,11 @@ func (n *Node) handleHeartbeatReply(peer string, args AppendEntriesArgs, reply A
 			n.logger.Error("could not persist higher term from heartbeat reply",
 				"term", n.currentTerm, "role", n.role.String(), "peer", peer, "reply_term", reply.Term, "err", err)
 		}
+		return
 	}
+	if n.role != Leader || args.Term != n.currentTerm {
+		// A reply for an earlier leadership carries nothing more.
+		return
+	}
+	// Replication (#7) reads Success here, below the guard.
 }

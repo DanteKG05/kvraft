@@ -30,8 +30,8 @@ func (n *Node) Start() {
 // has in flight, and waits for the goroutines sending them to return.
 // After Stop the node starts no more elections and sends no more
 // heartbeats, but it keeps its state (a leader keeps its role) and still
-// answers RPCs, so a test can inspect it. Stop is idempotent and does nothing on a
-// node that was never started.
+// answers RPCs, so a test can inspect it. Stop is idempotent and does
+// nothing on a node that was never started.
 func (n *Node) Stop() {
 	n.mu.Lock()
 	if !n.started || n.stopped {

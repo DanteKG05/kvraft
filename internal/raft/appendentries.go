@@ -122,8 +122,8 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 func (n *Node) malformedAppendEntries(args AppendEntriesArgs) string {
 	switch {
 	case args.LeaderID == "":
-		// Also caught by the next case, since peers are never empty; kept
-		// for the clearer log reason.
+		// Also caught by the next case, since NewNode rejects an empty
+		// peer ID; kept for the clearer log reason.
 		return "empty leader ID"
 	case !slices.Contains(n.peers, args.LeaderID):
 		return "leader is not a peer"

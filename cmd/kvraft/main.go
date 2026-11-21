@@ -8,6 +8,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -17,7 +18,6 @@ import (
 
 	"github.com/DanteKG05/kvraft/internal/raft"
 	"github.com/DanteKG05/kvraft/internal/store"
-	"github.com/DanteKG05/kvraft/internal/transport"
 )
 
 func main() {
@@ -38,18 +38,40 @@ func main() {
 
 // newSingleNode builds a one-node Raft cluster on clock. Its own vote is a
 // majority, so once started it becomes leader at its first election
-// timeout. It has no peers, so its transport is never used; an in-memory
-// network endpoint stands in until the multi-process transport (#14).
-// Nothing is committed through Raft yet, so its state machine discards
-// commands until the store implements raft.StateMachine (#18).
+// timeout. It has no peers, so it never sends an RPC (noPeers) until the
+// multi-process transport (#14). Nothing is committed through Raft yet, so
+// its state machine discards commands until the store implements
+// raft.StateMachine (#18).
+//
+// Its term and vote are kept in memory on purpose: Config.Persister is
+// required with no default (DECISIONS.md D008), and until the durable
+// Persister lands in M3 a node with no peers has no vote that another
+// node could rely on.
 func newSingleNode(id string, clock raft.Clock) (*raft.Node, error) {
 	return raft.NewNode(raft.Config{
 		ID:           id,
-		Transport:    transport.NewNetwork(0).Endpoint(id),
+		Transport:    noPeers{},
 		StateMachine: discardCommands{},
 		Persister:    &raft.MemoryPersister{},
 		Clock:        clock,
 	})
+}
+
+// errNoPeers is what noPeers returns for every RPC.
+var errNoPeers = errors.New("kvraft: single-node cluster has no peers")
+
+// noPeers is the raft.Transport of a single-node cluster. A node with no
+// peers never sends an RPC, so every call is a bug and fails loudly.
+type noPeers struct{}
+
+// RequestVote returns errNoPeers.
+func (noPeers) RequestVote(context.Context, string, raft.RequestVoteArgs) (raft.RequestVoteReply, error) {
+	return raft.RequestVoteReply{}, errNoPeers
+}
+
+// AppendEntries returns errNoPeers.
+func (noPeers) AppendEntries(context.Context, string, raft.AppendEntriesArgs) (raft.AppendEntriesReply, error) {
+	return raft.AppendEntriesReply{}, errNoPeers
 }
 
 // discardCommands is a raft.StateMachine that ignores every command.

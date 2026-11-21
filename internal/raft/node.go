@@ -70,8 +70,10 @@ type Node struct {
 	// heartbeat.go. stopHeartbeatTimer and heartbeatTimerGen work like
 	// their election timer counterparts. leaderCtx is the parent context
 	// of the heartbeats sent in the current leadership and leaderCancel
-	// cancels them when the node steps down; all three are nil unless the
-	// node is a leader that won an election while running.
+	// cancels them when the node steps down. stopHeartbeatTimer, leaderCtx
+	// and leaderCancel are non-nil exactly while the node is a running
+	// leader: becomeLeader sets them, and becomeFollower and Stop clear
+	// them (a stopped leader keeps its role but not these).
 	stopHeartbeatTimer func() bool
 	heartbeatTimerGen  uint64
 	leaderCtx          context.Context
@@ -297,7 +299,10 @@ func (c Config) withDefaults() Config {
 type Status struct {
 	// ID is the node's ID.
 	ID string `json:"id"`
-	// Role is the node's current role.
+	// Role is the node's current role, as the node itself sees it. A
+	// leader cut off from the majority keeps reporting Leader for its old
+	// term until it hears a higher one (DECISIONS.md D010), so Leader is
+	// not proof that the node currently leads the cluster.
 	Role Role `json:"role"`
 	// Term is the node's currentTerm.
 	Term int `json:"term"`

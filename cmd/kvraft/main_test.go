@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,16 @@ import (
 	"github.com/DanteKG05/kvraft/internal/raft"
 	"github.com/DanteKG05/kvraft/internal/store"
 )
+
+func TestNoPeersFailsEveryRPC(t *testing.T) {
+	var tr raft.Transport = noPeers{}
+	if _, err := tr.RequestVote(context.Background(), "n2", raft.RequestVoteArgs{}); !errors.Is(err, errNoPeers) {
+		t.Errorf("RequestVote error = %v, want errNoPeers", err)
+	}
+	if _, err := tr.AppendEntries(context.Background(), "n2", raft.AppendEntriesArgs{}); !errors.Is(err, errNoPeers) {
+		t.Errorf("AppendEntries error = %v, want errNoPeers", err)
+	}
+}
 
 // fixedStatus is a statusReporter that always reports s.
 type fixedStatus raft.Status

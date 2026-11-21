@@ -92,7 +92,8 @@ type cluster struct {
 
 // newCluster starts nodes n1..n<size> on a shared fake clock, with
 // ElectionTimeout 150ms and so the default heartbeat interval of 50ms.
-// seed fixes every node's random timeouts (node i uses seed+i).
+// seed fixes every node's random timeouts (n1 uses seed, n2 seed+1, and
+// so on).
 func newCluster(t *testing.T, size int, seed uint64) *cluster {
 	t.Helper()
 	c := &cluster{
@@ -120,8 +121,8 @@ type nodeOptions struct {
 	clock raft.Clock
 	// electionTimeout is every node's ElectionTimeout.
 	electionTimeout time.Duration
-	// seed, if set, seeds node i's Rand with *seed+i; nil leaves Rand to
-	// its random default.
+	// seed, if set, seeds the Rand of the node at ids[i] with *seed+i; nil
+	// leaves Rand to its random default.
 	seed *uint64
 	// wrap, if set, wraps each node's network endpoint.
 	wrap func(raft.Transport) raft.Transport
@@ -155,7 +156,7 @@ func startNodes(t *testing.T, net *transport.Network, ids []string, o nodeOption
 			ElectionTimeout: o.electionTimeout,
 		}
 		if o.seed != nil {
-			cfg.Rand = rand.New(rand.NewPCG(*o.seed+uint64(i+1), 0))
+			cfg.Rand = rand.New(rand.NewPCG(*o.seed+uint64(i), 0))
 		}
 		n, err := raft.NewNode(cfg)
 		if err != nil {

@@ -172,10 +172,12 @@ func TestStopStopsHeartbeats(t *testing.T) {
 	}
 }
 
-// TestStaleHeartbeatTimerCallbackIsIgnored covers the generation and role
-// check in onHeartbeatTimeout, with a clock whose stop never wins (see
-// leakyClock): a heartbeat timer that fired just before its leader stepped
-// down must not send heartbeats for the old term.
+// TestStaleHeartbeatTimerCallbackIsIgnored covers the role and generation
+// checks in onHeartbeatTimeout, with a clock whose stop never wins (see
+// leakyClock). A heartbeat timer that fired just before its leader stepped
+// down must not send heartbeats: not while the node is a follower (the
+// role check), and not after it has been elected again (the generation
+// check), when it would otherwise run two heartbeat timers at once.
 func TestStaleHeartbeatTimerCallbackIsIgnored(t *testing.T) {
 	clock := &leakyClock{}
 	tr := &scriptedTransport{vote: grantAll}
@@ -207,5 +209,19 @@ func TestStaleHeartbeatTimerCallbackIsIgnored(t *testing.T) {
 	n.WaitForRPCs()
 	if got := len(tr.heartbeatsSent()); got != sent {
 		t.Errorf("stale heartbeat timer sent %d heartbeats after the node stepped down", got-sent)
+	}
+
+	// The election timer the term 2 heartbeat reset is the last one armed.
+	// Firing it makes the node leader again, of term 3.
+	clock.callback(clock.count() - 1)()
+	n.WaitForRPCs()
+	if s := n.Status(); s.Role != Leader || s.Term != 3 {
+		t.Fatalf("Status = %+v, want leader of term 3", s)
+	}
+	sent = len(tr.heartbeatsSent())
+	heartbeatTimer() // term 1's timer, firing late
+	n.WaitForRPCs()
+	if got := len(tr.heartbeatsSent()); got != sent {
+		t.Errorf("term 1's heartbeat timer sent %d heartbeats for the term 3 leader, want 0", got-sent)
 	}
 }

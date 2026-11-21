@@ -16,13 +16,17 @@ import (
 // multi-node elections over transport.Network are in
 // election_cluster_test.go.
 
-// scriptedTransport answers RequestVote with a function the test sets, and
-// counts the calls. AppendEntries is not used before #5.
+// scriptedTransport answers RequestVote and AppendEntries with functions
+// the test sets, and records the calls. If appendEntries is nil, every
+// AppendEntries fails, as if the peers were unreachable, which leaves a
+// leader's state alone.
 type scriptedTransport struct {
-	vote func(ctx context.Context, peer string, args RequestVoteArgs) (RequestVoteReply, error)
+	vote          func(ctx context.Context, peer string, args RequestVoteArgs) (RequestVoteReply, error)
+	appendEntries func(ctx context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error)
 
-	mu    sync.Mutex
-	calls []RequestVoteArgs
+	mu        sync.Mutex
+	calls     []RequestVoteArgs
+	heartbeat []AppendEntriesArgs
 }
 
 func (s *scriptedTransport) RequestVote(ctx context.Context, peer string, args RequestVoteArgs) (RequestVoteReply, error) {
@@ -32,8 +36,21 @@ func (s *scriptedTransport) RequestVote(ctx context.Context, peer string, args R
 	return s.vote(ctx, peer, args)
 }
 
-func (*scriptedTransport) AppendEntries(context.Context, string, AppendEntriesArgs) (AppendEntriesReply, error) {
-	return AppendEntriesReply{}, errors.New("AppendEntries is not used by election tests")
+func (s *scriptedTransport) AppendEntries(ctx context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error) {
+	s.mu.Lock()
+	s.heartbeat = append(s.heartbeat, args)
+	s.mu.Unlock()
+	if s.appendEntries == nil {
+		return AppendEntriesReply{}, errors.New("unreachable")
+	}
+	return s.appendEntries(ctx, peer, args)
+}
+
+// heartbeatsSent returns a copy of every AppendEntriesArgs sent so far.
+func (s *scriptedTransport) heartbeatsSent() []AppendEntriesArgs {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]AppendEntriesArgs(nil), s.heartbeat...)
 }
 
 func (s *scriptedTransport) callCount() int {

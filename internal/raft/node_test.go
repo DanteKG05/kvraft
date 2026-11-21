@@ -3,6 +3,7 @@ package raft
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"math/rand/v2"
 	"strings"
@@ -132,6 +133,10 @@ func TestNewNodeValidatesConfig(t *testing.T) {
 		{"valid with all optional fields", func(c *Config) {
 			c.Logger = slog.New(slog.DiscardHandler)
 			c.ElectionTimeout = time.Second
+			c.HeartbeatInterval = 100 * time.Millisecond
+		}, ""},
+		{"heartbeat interval just below election timeout", func(c *Config) {
+			c.ElectionTimeout, c.HeartbeatInterval = time.Second, time.Second-time.Nanosecond
 		}, ""},
 		{"valid single node", func(c *Config) { c.Peers = nil }, ""},
 		{"empty id", func(c *Config) { c.ID = "" }, "Config.ID must not be empty"},
@@ -142,6 +147,16 @@ func TestNewNodeValidatesConfig(t *testing.T) {
 		{"nil state machine", func(c *Config) { c.StateMachine = nil }, "Config.StateMachine must not be nil"},
 		{"nil persister", func(c *Config) { c.Persister = nil }, "Config.Persister must not be nil"},
 		{"negative election timeout", func(c *Config) { c.ElectionTimeout = -time.Millisecond }, "Config.ElectionTimeout must not be negative"},
+		{"negative heartbeat interval", func(c *Config) { c.HeartbeatInterval = -time.Millisecond }, "Config.HeartbeatInterval must not be negative"},
+		{"heartbeat interval equal to election timeout", func(c *Config) {
+			c.ElectionTimeout, c.HeartbeatInterval = time.Second, time.Second
+		}, "must be positive and less than ElectionTimeout"},
+		{"heartbeat interval above the default election timeout", func(c *Config) {
+			c.HeartbeatInterval = DefaultElectionTimeout + time.Millisecond
+		}, "must be positive and less than ElectionTimeout"},
+		{"election timeout too short for a default heartbeat interval", func(c *Config) {
+			c.ElectionTimeout = 2 * time.Nanosecond
+		}, "must be positive and less than ElectionTimeout"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -180,6 +195,9 @@ func TestConfigWithDefaults(t *testing.T) {
 		if got.ElectionTimeout != DefaultElectionTimeout {
 			t.Errorf("ElectionTimeout = %v, want DefaultElectionTimeout (%v)", got.ElectionTimeout, DefaultElectionTimeout)
 		}
+		if got.HeartbeatInterval != 50*time.Millisecond {
+			t.Errorf("HeartbeatInterval = %v, want 50ms (DefaultElectionTimeout / 3)", got.HeartbeatInterval)
+		}
 		if got.Rand == nil {
 			t.Error("Rand = nil, want a randomly seeded generator")
 		}
@@ -202,6 +220,20 @@ func TestConfigWithDefaults(t *testing.T) {
 			t.Errorf("ElectionTimeout = %v, want 1s", got.ElectionTimeout)
 		}
 	})
+	t.Run("heartbeat interval follows a set election timeout", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.ElectionTimeout = 300 * time.Millisecond
+		if got := cfg.withDefaults().HeartbeatInterval; got != 100*time.Millisecond {
+			t.Errorf("HeartbeatInterval = %v, want 100ms (ElectionTimeout / 3)", got)
+		}
+	})
+	t.Run("set heartbeat interval is kept", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.HeartbeatInterval = 10 * time.Millisecond
+		if got := cfg.withDefaults().HeartbeatInterval; got != 10*time.Millisecond {
+			t.Errorf("HeartbeatInterval = %v, want the configured 10ms", got)
+		}
+	})
 }
 
 // TestNewNodeAppliesDefaults checks that NewNode goes through withDefaults
@@ -221,6 +253,9 @@ func TestNewNodeAppliesDefaults(t *testing.T) {
 	}
 	if n.electionTimeout != DefaultElectionTimeout {
 		t.Errorf("electionTimeout = %v, want %v", n.electionTimeout, DefaultElectionTimeout)
+	}
+	if n.heartbeatInterval != DefaultElectionTimeout/3 {
+		t.Errorf("heartbeatInterval = %v, want %v", n.heartbeatInterval, DefaultElectionTimeout/3)
 	}
 	if n.rand == nil {
 		t.Error("rand is nil, want a randomly seeded generator")
@@ -359,6 +394,56 @@ func TestRoleString(t *testing.T) {
 		if got := tt.role.String(); got != tt.want {
 			t.Errorf("Role(%d).String() = %q, want %q", int(tt.role), got, tt.want)
 		}
+	}
+}
+
+func TestRoleText(t *testing.T) {
+	for _, r := range []Role{Follower, Candidate, Leader} {
+		text, err := r.MarshalText()
+		if err != nil || string(text) != r.String() {
+			t.Errorf("%v.MarshalText() = (%q, %v), want (%q, nil)", r, text, err, r.String())
+		}
+		var back Role
+		if err := back.UnmarshalText(text); err != nil || back != r {
+			t.Errorf("UnmarshalText(%q) = (%v, %v), want (%v, nil)", text, back, err, r)
+		}
+	}
+	if _, err := Role(7).MarshalText(); err == nil {
+		t.Error("Role(7).MarshalText() succeeded, want an error for an unknown role")
+	}
+	for _, bad := range []string{"", "Leader", "Role(7)", "2"} {
+		r := Candidate
+		if err := r.UnmarshalText([]byte(bad)); err == nil {
+			t.Errorf("UnmarshalText(%q) succeeded with %v, want an error", bad, r)
+		}
+		if r != Candidate {
+			t.Errorf("UnmarshalText(%q) changed the role to %v on error", bad, r)
+		}
+	}
+}
+
+// TestStatusJSON pins the JSON shape the HTTP status API serves: snake_case
+// field names and the role by name.
+func TestStatusJSON(t *testing.T) {
+	s := Status{
+		ID: "n2", Role: Leader, Term: 3, VotedFor: "n2",
+		CommitIndex: 4, LastApplied: 2, LastLogIndex: 5, LastLogTerm: 3,
+	}
+	got, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"id":"n2","role":"leader","term":3,"voted_for":"n2","commit_index":4,` +
+		`"last_applied":2,"last_log_index":5,"last_log_term":3}`
+	if string(got) != want {
+		t.Errorf("json.Marshal(Status) =\n%s\nwant\n%s", got, want)
+	}
+	var back Status
+	if err := json.Unmarshal(got, &back); err != nil || back != s {
+		t.Errorf("round trip = (%+v, %v), want (%+v, nil)", back, err, s)
+	}
+	if _, err := json.Marshal(Status{Role: Role(7)}); err == nil {
+		t.Error("encoding a Status with an unknown role succeeded, want an error")
 	}
 }
 

@@ -36,6 +36,30 @@ func (r Role) String() string {
 	}
 }
 
+// MarshalText encodes r as its name, so that JSON (for example the HTTP
+// status API) shows "leader" rather than 2. It returns an error for a
+// value that is not one of the three roles.
+func (r Role) MarshalText() ([]byte, error) {
+	switch r {
+	case Follower, Candidate, Leader:
+		return []byte(r.String()), nil
+	default:
+		return nil, fmt.Errorf("raft: cannot encode unknown %v", r)
+	}
+}
+
+// UnmarshalText decodes a role name written by MarshalText, so a client
+// of the status API can decode a Status back.
+func (r *Role) UnmarshalText(text []byte) error {
+	for _, role := range []Role{Follower, Candidate, Leader} {
+		if string(text) == role.String() {
+			*r = role
+			return nil
+		}
+	}
+	return fmt.Errorf("raft: unknown role %q", text)
+}
+
 // LogEntry is one slot of the replicated log (Figure 2, "log[]"): a command
 // for the state machine plus the term in which the leader received it.
 //

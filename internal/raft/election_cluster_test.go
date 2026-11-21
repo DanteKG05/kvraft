@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -14,20 +15,16 @@ import (
 	"github.com/DanteKG05/kvraft/internal/transport"
 )
 
-// Multi-node election tests. They run whole clusters over the in-memory
-// transport.Network, so they live in the external raft_test package
-// (DECISIONS.md D006). All nodes share one fake clock: the test fires one
-// election timeout at a time and waits for the RPCs it caused, so every
-// run follows the same sequence of events.
+// Multi-node election tests, and the cluster harness that the heartbeat
+// tests in heartbeat_cluster_test.go share. They run whole clusters over
+// the in-memory transport.Network, so they live in the external raft_test
+// package (DECISIONS.md D006). All nodes share one fake clock: the test
+// fires one timer (an election timeout or a leader's heartbeat) at a time
+// and waits for the RPCs it caused, so every run follows the same sequence
+// of events.
 
-// electionHandler adapts a raft.Node to transport.Handler until the node
-// implements the AppendEntries receiver (#6). Nothing sends AppendEntries
-// before leaders send heartbeats (#5).
-type electionHandler struct{ *raft.Node }
-
-func (electionHandler) HandleAppendEntries(raft.AppendEntriesArgs) raft.AppendEntriesReply {
-	panic("AppendEntries sent before the receiver exists (#6)")
-}
+// *raft.Node is what transport.Network delivers RPCs to.
+var _ transport.Handler = (*raft.Node)(nil)
 
 type nopStateMachine struct{}
 
@@ -93,8 +90,10 @@ type cluster struct {
 	leaderOf map[int]string
 }
 
-// newCluster starts nodes n1..n<size> with ElectionTimeout 150ms. seed
-// fixes every node's random timeouts (node i uses seed+i).
+// newCluster starts nodes n1..n<size> on a shared fake clock, with
+// ElectionTimeout 150ms and so the default heartbeat interval of 50ms.
+// seed fixes every node's random timeouts (n1 uses seed, n2 seed+1, and
+// so on).
 func newCluster(t *testing.T, size int, seed uint64) *cluster {
 	t.Helper()
 	c := &cluster{
@@ -102,50 +101,84 @@ func newCluster(t *testing.T, size int, seed uint64) *cluster {
 		clock:    fakeclock.New(time.Unix(1_000_000, 0)),
 		net:      transport.NewNetwork(seed),
 		gate:     &gate{},
-		nodes:    make(map[string]*raft.Node, size),
 		leaderOf: make(map[int]string),
 	}
 	for i := 1; i <= size; i++ {
 		c.ids = append(c.ids, fmt.Sprintf("n%d", i))
 	}
-	for i, id := range c.ids {
-		var peers []string
-		for _, p := range c.ids {
-			if p != id {
-				peers = append(peers, p)
-			}
-		}
-		n, err := raft.NewNode(raft.Config{
-			ID:              id,
-			Peers:           peers,
-			Transport:       gatedTransport{c.net.Endpoint(id), c.gate},
-			StateMachine:    nopStateMachine{},
-			Persister:       &raft.MemoryPersister{},
-			Clock:           c.clock,
-			Logger:          slog.New(slog.DiscardHandler),
-			ElectionTimeout: 150 * time.Millisecond,
-			Rand:            rand.New(rand.NewPCG(seed+uint64(i), 0)),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		c.net.Register(id, electionHandler{n})
-		c.nodes[id] = n
-	}
-	for _, id := range c.ids {
-		c.nodes[id].Start()
-	}
-	t.Cleanup(func() {
-		for _, id := range c.ids {
-			c.nodes[id].Stop()
-		}
+	c.nodes = startNodes(t, c.net, c.ids, nodeOptions{
+		clock:           c.clock,
+		electionTimeout: 150 * time.Millisecond,
+		seed:            &seed,
+		wrap:            func(tr raft.Transport) raft.Transport { return gatedTransport{tr, c.gate} },
 	})
 	return c
 }
 
-// fireNext advances the clock to the next election timeout, runs it, and
-// waits until every RPC it caused has been answered. It then checks the
-// election safety property.
+// nodeOptions are the settings startNodes varies between tests.
+type nodeOptions struct {
+	// clock is shared by every node; nil means raft.SystemClock.
+	clock raft.Clock
+	// electionTimeout is every node's ElectionTimeout.
+	electionTimeout time.Duration
+	// seed, if set, seeds the Rand of the node at ids[i] with *seed+i; nil
+	// leaves Rand to its random default.
+	seed *uint64
+	// wrap, if set, wraps each node's network endpoint.
+	wrap func(raft.Transport) raft.Transport
+}
+
+// startNodes builds one node per ID, each with every other ID as a peer,
+// registers it on net, starts them all, and stops them when the test
+// ends.
+func startNodes(t *testing.T, net *transport.Network, ids []string, o nodeOptions) map[string]*raft.Node {
+	t.Helper()
+	nodes := make(map[string]*raft.Node, len(ids))
+	for i, id := range ids {
+		var peers []string
+		for _, p := range ids {
+			if p != id {
+				peers = append(peers, p)
+			}
+		}
+		var tr raft.Transport = net.Endpoint(id)
+		if o.wrap != nil {
+			tr = o.wrap(tr)
+		}
+		cfg := raft.Config{
+			ID:              id,
+			Peers:           peers,
+			Transport:       tr,
+			StateMachine:    nopStateMachine{},
+			Persister:       &raft.MemoryPersister{},
+			Clock:           o.clock,
+			Logger:          slog.New(slog.DiscardHandler),
+			ElectionTimeout: o.electionTimeout,
+		}
+		if o.seed != nil {
+			cfg.Rand = rand.New(rand.NewPCG(*o.seed+uint64(i), 0))
+		}
+		n, err := raft.NewNode(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		net.Register(id, n)
+		nodes[id] = n
+	}
+	for _, id := range ids {
+		nodes[id].Start()
+	}
+	t.Cleanup(func() {
+		for _, id := range ids {
+			nodes[id].Stop()
+		}
+	})
+	return nodes
+}
+
+// fireNext advances the clock to the next timer (an election timeout or a
+// heartbeat), runs it, and waits until every RPC it caused has been
+// answered. It then checks the election safety property.
 func (c *cluster) fireNext() {
 	c.t.Helper()
 	if !c.clock.AdvanceToNext() {
@@ -291,9 +324,12 @@ func TestClusterIsolatedNodeCannotWin(t *testing.T) {
 }
 
 // TestClusterLeaderStepsDownWhenCandidateHasHigherTerm checks the "step
-// down on higher term" rule end to end. Without heartbeats (#5), a
-// follower eventually times out, and the old leader, seeing its higher
-// term, becomes a follower and votes for it.
+// down on higher term" rule end to end. A follower cut off from the leader
+// stops hearing heartbeats, times out and raises its term. Once it can
+// reach the leader again, its RequestVote (or its reply to the leader's
+// next heartbeat) carries that higher term, and the leader steps down.
+// Without Pre-Vote (Ongaro's PhD thesis, §9.6; out of scope) this is
+// expected: the rejoining node forces a new election.
 func TestClusterLeaderStepsDownWhenCandidateHasHigherTerm(t *testing.T) {
 	c := newCluster(t, 3, 7)
 	c.fireNext()
@@ -301,22 +337,47 @@ func TestClusterLeaderStepsDownWhenCandidateHasHigherTerm(t *testing.T) {
 	if len(first) != 1 {
 		t.Fatalf("leaders = %+v, want one", first)
 	}
+	leader := first[0].ID
+	var cutOff string
+	for _, id := range c.ids {
+		if id != leader {
+			cutOff = id
+			break
+		}
+	}
 
-	// Leaders do not time out; the leader's own timer may fire first and
-	// only re-arm, so fire until some node reaches term 2.
-	for i := 0; c.nodes[first[0].ID].Status().Term == 1; i++ {
-		if i == 10 {
-			t.Fatal("no node started an election in term 2 after 10 timeouts")
+	c.net.Partition([]string{cutOff}, otherIDs(c.ids, cutOff))
+	for i := 0; c.nodes[cutOff].Status().Term < 3; i++ {
+		if i == 50 {
+			t.Fatalf("cut-off %s did not reach term 3 in 50 timers", cutOff)
 		}
 		c.fireNext()
 	}
-	second := c.leaders()
-	if len(second) != 1 || second[0].Term != 2 || second[0].ID == first[0].ID {
-		t.Fatalf("leaders after a follower timed out = %+v, want one new leader in term 2", second)
+	if s := c.nodes[leader].Status(); s.Role != raft.Leader || s.Term != 1 {
+		t.Fatalf("leader %s: Status = %+v, want still leader of term 1 while the majority holds", leader, s)
 	}
-	if s := c.nodes[first[0].ID].Status(); s.Role != raft.Follower || s.Term != 2 || s.VotedFor != second[0].ID {
-		t.Errorf("old leader %s: Status = %+v, want a follower in term 2 that voted for %s", first[0].ID, s, second[0].ID)
+
+	c.net.Heal()
+	for i := 0; c.nodes[leader].Status().Term == 1; i++ {
+		if i == 10 {
+			t.Fatalf("leader %s still in term 1 after 10 timers with %s back", leader, cutOff)
+		}
+		c.fireNext()
 	}
+	if s := c.nodes[leader].Status(); s.Role == raft.Leader {
+		t.Errorf("leader %s: Status = %+v, want it to have stepped down to the higher term", leader, s)
+	}
+}
+
+// otherIDs returns ids without the given ones.
+func otherIDs(ids []string, without ...string) []string {
+	var out []string
+	for _, id := range ids {
+		if !slices.Contains(without, id) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // TestClusterFiveNodesElectALeaderWithMessageLoss runs a larger cluster
@@ -343,44 +404,13 @@ func TestClusterFiveNodesElectALeaderWithMessageLoss(t *testing.T) {
 
 // TestClusterOnSystemClock runs a 3-node cluster on the real clock with
 // short timeouts, so the race detector sees the production timer path:
-// time.AfterFunc callbacks on their own goroutines racing with RPC
-// handlers and Stop. Unlike the tests above it is not step by step; it
-// polls until some node is leader, and checks Election Safety on every
-// poll.
+// time.AfterFunc callbacks for elections and heartbeats on their own
+// goroutines, racing with RPC handlers and Stop. Unlike the tests above it
+// is not step by step; it polls until some node is leader, and checks
+// Election Safety on every poll.
 func TestClusterOnSystemClock(t *testing.T) {
-	net := transport.NewNetwork(1)
 	ids := []string{"n1", "n2", "n3"}
-	nodes := make([]*raft.Node, len(ids))
-	for i, id := range ids {
-		var peers []string
-		for _, p := range ids {
-			if p != id {
-				peers = append(peers, p)
-			}
-		}
-		n, err := raft.NewNode(raft.Config{
-			ID:              id,
-			Peers:           peers,
-			Transport:       net.Endpoint(id),
-			StateMachine:    nopStateMachine{},
-			Persister:       &raft.MemoryPersister{},
-			Logger:          slog.New(slog.DiscardHandler),
-			ElectionTimeout: 5 * time.Millisecond,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		net.Register(id, electionHandler{n})
-		nodes[i] = n
-	}
-	for _, n := range nodes {
-		n.Start()
-	}
-	defer func() {
-		for _, n := range nodes {
-			n.Stop()
-		}
-	}()
+	nodes := startNodes(t, transport.NewNetwork(1), ids, nodeOptions{electionTimeout: 5 * time.Millisecond})
 
 	leaderOf := make(map[int]string)
 	deadline := time.Now().Add(10 * time.Second)

@@ -11,9 +11,10 @@ import (
 )
 
 // Node is one member of a Raft cluster. It holds the state listed in
-// Figure 2 of the paper. The RequestVote receiver is in requestvote.go and
-// the election timer and candidate side in election.go; the AppendEntries
-// receiver and replication logic arrive in later milestones.
+// Figure 2 of the paper. The RequestVote receiver is in requestvote.go,
+// the election timer and candidate side in election.go, the AppendEntries
+// receiver in appendentries.go, and the leader's heartbeats in
+// heartbeat.go; log replication arrives in later milestones.
 //
 // All fields below mu are guarded by mu.
 type Node struct {
@@ -33,6 +34,10 @@ type Node struct {
 	// electionTimeout is the shortest election timeout; each timeout is
 	// drawn from [electionTimeout, 2*electionTimeout) (§5.2).
 	electionTimeout time.Duration
+	// heartbeatInterval is how often a leader sends heartbeats. It is
+	// below electionTimeout, so followers hear from a live leader before
+	// they time out (§5.2, §5.6).
+	heartbeatInterval time.Duration
 
 	// wg counts the goroutines the node has started (one per outstanding
 	// RPC), so Stop can wait for them.
@@ -60,6 +65,19 @@ type Node struct {
 	// election is the most recent election this node started, or nil if
 	// it never started one. It is running only while role is Candidate.
 	election *election
+
+	// Heartbeats (§5.2), running only while role is Leader; see
+	// heartbeat.go. stopHeartbeatTimer and heartbeatTimerGen work like
+	// their election timer counterparts. leaderCtx is the parent context
+	// of the heartbeats sent in the current leadership and leaderCancel
+	// cancels them when the node steps down. stopHeartbeatTimer, leaderCtx
+	// and leaderCancel are non-nil exactly while the node is a running
+	// leader: becomeLeader sets them, and becomeFollower and Stop clear
+	// them (a stopped leader keeps its role but not these).
+	stopHeartbeatTimer func() bool
+	heartbeatTimerGen  uint64
+	leaderCtx          context.Context
+	leaderCancel       context.CancelFunc
 
 	// role is not part of Figure 2's state table but is implied by §5.1:
 	// every node is a follower, candidate, or leader.
@@ -146,6 +164,15 @@ type Config struct {
 	// together and split votes resolve quickly (§5.2). Optional: zero
 	// means DefaultElectionTimeout. Must not be negative.
 	ElectionTimeout time.Duration
+	// HeartbeatInterval is how often a leader sends heartbeats to its
+	// followers (§5.2). It must be less than ElectionTimeout, otherwise
+	// followers would time out between two heartbeats of a live leader;
+	// the paper asks for the time to reach every peer to be an order of
+	// magnitude below the election timeout (§5.6). Optional: zero means
+	// ElectionTimeout / 3 (50ms with the default ElectionTimeout), so
+	// changing ElectionTimeout alone keeps the two consistent. Must not be
+	// negative.
+	HeartbeatInterval time.Duration
 	// Rand is the source of the randomized election timeouts. Optional:
 	// nil means a generator seeded randomly. Tests set a seeded generator
 	// so that every run picks the same timeouts. The node uses it only
@@ -201,8 +228,17 @@ func NewNode(cfg Config) (*Node, error) {
 	if cfg.ElectionTimeout < 0 {
 		return nil, fmt.Errorf("raft: Config.ElectionTimeout must not be negative, got %v", cfg.ElectionTimeout)
 	}
+	if cfg.HeartbeatInterval < 0 {
+		return nil, fmt.Errorf("raft: Config.HeartbeatInterval must not be negative, got %v", cfg.HeartbeatInterval)
+	}
 
 	cfg = cfg.withDefaults()
+	// Checked after the defaults, since either side may be a default. A
+	// zero interval can only come from an ElectionTimeout under 3ns.
+	if cfg.HeartbeatInterval <= 0 || cfg.HeartbeatInterval >= cfg.ElectionTimeout {
+		return nil, fmt.Errorf("raft: Config.HeartbeatInterval (%v) must be positive and less than ElectionTimeout (%v)",
+			cfg.HeartbeatInterval, cfg.ElectionTimeout)
+	}
 
 	ps, err := cfg.Persister.LoadState()
 	if err != nil {
@@ -218,19 +254,20 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 
 	return &Node{
-		id:              cfg.ID,
-		peers:           append([]string(nil), cfg.Peers...),
-		transport:       cfg.Transport,
-		sm:              cfg.StateMachine,
-		clock:           cfg.Clock,
-		persister:       cfg.Persister,
-		logger:          cfg.Logger.With("node", cfg.ID),
-		electionTimeout: cfg.ElectionTimeout,
-		rand:            cfg.Rand,
-		role:            Follower,
-		currentTerm:     ps.CurrentTerm,
-		votedFor:        ps.VotedFor,
-		log:             []LogEntry{{Term: 0}}, // sentinel at index 0, see Node.log
+		id:                cfg.ID,
+		peers:             append([]string(nil), cfg.Peers...),
+		transport:         cfg.Transport,
+		sm:                cfg.StateMachine,
+		clock:             cfg.Clock,
+		persister:         cfg.Persister,
+		logger:            cfg.Logger.With("node", cfg.ID),
+		electionTimeout:   cfg.ElectionTimeout,
+		heartbeatInterval: cfg.HeartbeatInterval,
+		rand:              cfg.Rand,
+		role:              Follower,
+		currentTerm:       ps.CurrentTerm,
+		votedFor:          ps.VotedFor,
+		log:               []LogEntry{{Term: 0}}, // sentinel at index 0, see Node.log
 	}, nil
 }
 
@@ -246,6 +283,9 @@ func (c Config) withDefaults() Config {
 	if c.ElectionTimeout == 0 {
 		c.ElectionTimeout = DefaultElectionTimeout
 	}
+	if c.HeartbeatInterval == 0 {
+		c.HeartbeatInterval = c.ElectionTimeout / 3
+	}
 	if c.Rand == nil {
 		c.Rand = rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64()))
 	}
@@ -253,27 +293,32 @@ func (c Config) withDefaults() Config {
 }
 
 // Status is a point-in-time snapshot of a node's state, for tests,
-// logging, and the HTTP status API.
+// logging, and the HTTP status API (GET /status). Its JSON form uses
+// snake_case field names and encodes Role as its name, for example
+// {"id":"n1","role":"leader","term":3,...}.
 type Status struct {
 	// ID is the node's ID.
-	ID string
-	// Role is the node's current role.
-	Role Role
+	ID string `json:"id"`
+	// Role is the node's current role, as the node itself sees it. A
+	// leader cut off from the majority keeps reporting Leader for its old
+	// term until it hears a higher one (DECISIONS.md D010), so Leader is
+	// not proof that the node currently leads the cluster.
+	Role Role `json:"role"`
 	// Term is the node's currentTerm.
-	Term int
+	Term int `json:"term"`
 	// VotedFor is the candidate this node voted for in Term, or "" if it
 	// has not voted in Term.
-	VotedFor string
+	VotedFor string `json:"voted_for"`
 	// CommitIndex is the highest log index known to be committed.
-	CommitIndex int
+	CommitIndex int `json:"commit_index"`
 	// LastApplied is the highest log index applied to the state machine.
-	LastApplied int
+	LastApplied int `json:"last_applied"`
 	// LastLogIndex is the index of the last log entry; 0 if the log holds
 	// only the sentinel.
-	LastLogIndex int
+	LastLogIndex int `json:"last_log_index"`
 	// LastLogTerm is the term of the last log entry; 0 if the log holds
 	// only the sentinel.
-	LastLogTerm int
+	LastLogTerm int `json:"last_log_term"`
 }
 
 // Status returns a consistent snapshot of the node's state.

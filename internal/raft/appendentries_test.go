@@ -197,6 +197,30 @@ func TestHandleAppendEntries(t *testing.T) {
 			wantRole:     Candidate,
 		},
 		{
+			name:         "malformed: negative prev log term",
+			node:         voterState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
+			args:         AppendEntriesArgs{Term: 9, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: -1},
+			want:         AppendEntriesReply{Term: 5},
+			wantVotedFor: "n3",
+			wantRole:     Candidate,
+		},
+		{
+			name:         "malformed: prev log term above the leader's term",
+			node:         voterState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
+			args:         AppendEntriesArgs{Term: 9, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 10},
+			want:         AppendEntriesReply{Term: 5},
+			wantVotedFor: "n3",
+			wantRole:     Candidate,
+		},
+		{
+			name:         "malformed: non-zero prev log term for the sentinel",
+			node:         voterState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
+			args:         AppendEntriesArgs{Term: 9, LeaderID: "n2", PrevLogIndex: 0, PrevLogTerm: 1},
+			want:         AppendEntriesReply{Term: 5},
+			wantVotedFor: "n3",
+			wantRole:     Candidate,
+		},
+		{
 			name: "malformed: entry term 0",
 			node: voterState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
 			args: AppendEntriesArgs{Term: 9, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 2,
@@ -503,6 +527,15 @@ func TestAppendEntriesLogRules(t *testing.T) {
 			wantLog:     own(1, 1, 2),
 			wantCommit:  3,
 		},
+		{
+			name:        "conflict below commitIndex: nothing appended, rule 5 not run",
+			logTerms:    []int{1, 1, 2, 2},
+			commitIndex: 4,
+			args:        AppendEntriesArgs{PrevLogIndex: 1, PrevLogTerm: 1, Entries: fromLeader(1, 3, 3, 3), LeaderCommit: 5},
+			wantSuccess: false,
+			wantLog:     own(1, 1, 2, 2),
+			wantCommit:  4,
+		},
 
 		// Rule 5: commitIndex = min(leaderCommit, index of last new entry).
 		{
@@ -625,19 +658,63 @@ func formatLog(entries []LogEntry) string {
 }
 
 // TestAppendEntriesCopiesEntries checks that the node keeps its own copy
-// of the entries: a caller that reuses args.Entries after the call, as a
-// leader replicating from its own log may, does not change the
-// follower's log.
+// of the entries, both when it appends and when it truncates a conflicting
+// suffix first: a caller that reuses args.Entries after the call, as a
+// leader replicating from its own log may, does not change the follower's
+// log.
 func TestAppendEntriesCopiesEntries(t *testing.T) {
+	tests := []struct {
+		name     string
+		logTerms []int
+		prev     int // PrevLogIndex; PrevLogTerm is the follower's term there
+		wantLog  []int
+	}{
+		{"append to an empty log", nil, 0, []int{1, 2}},
+		{"truncate a conflicting suffix, then append", []int{1, 1, 1, 1}, 1, []int{1, 1, 2}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n, _ := newVoter(t, voterState{term: 5, role: Follower, logTerms: tt.logTerms})
+			prevTerm := 0
+			if tt.prev > 0 {
+				prevTerm = tt.logTerms[tt.prev-1]
+			}
+			entries := fromLeader(1, 2)
+			args := AppendEntriesArgs{Term: 5, LeaderID: "n2", PrevLogIndex: tt.prev, PrevLogTerm: prevTerm, Entries: entries}
+			if r := n.HandleAppendEntries(args); !r.Success {
+				t.Fatalf("reply = %+v, want success", r)
+			}
+			entries[0] = LogEntry{Term: 4, Command: []byte("changed")}
+			entries[1].Term = 4
+			if got := logTerms(n); !slices.Equal(got, tt.wantLog) {
+				t.Errorf("log terms after the caller changed its slice = %v, want %v", got, tt.wantLog)
+			}
+		})
+	}
+}
+
+// TestAppendEntriesTruncationKeepsOldSlices checks that deleting a
+// conflicting suffix does not overwrite the deleted entries in place. A
+// node that was leader may still have an AppendEntries in flight whose
+// Entries are a slice of its old log (#7); a new leader's request that
+// truncates that log must not change what the old request carries.
+func TestAppendEntriesTruncationKeepsOldSlices(t *testing.T) {
 	n, _ := newVoter(t, voterState{term: 5, role: Follower})
-	entries := fromLeader(1, 2)
-	if r := n.HandleAppendEntries(AppendEntriesArgs{Term: 5, LeaderID: "n2", Entries: entries}); !r.Success {
+	n.mu.Lock()
+	n.log = make([]LogEntry, 1, 8) // spare capacity, so an in-place write is possible
+	n.log = append(n.log, own(1, 2, 2)...)
+	held := n.log[2:4] // what an in-flight request from this node might carry
+	n.mu.Unlock()
+
+	args := AppendEntriesArgs{Term: 5, LeaderID: "n2", PrevLogIndex: 1, PrevLogTerm: 1, Entries: fromLeader(3, 3)}
+	if r := n.HandleAppendEntries(args); !r.Success {
 		t.Fatalf("reply = %+v, want success", r)
 	}
-	entries[0] = LogEntry{Term: 4, Command: []byte("changed")}
-	entries[1].Term = 4
-	if got, want := logTerms(n), []int{1, 2}; !slices.Equal(got, want) {
-		t.Errorf("log terms after the caller changed its slice = %v, want %v", got, want)
+	if got, want := logTerms(n), []int{1, 3, 3}; !slices.Equal(got, want) {
+		t.Fatalf("log terms = %v, want %v", got, want)
+	}
+	if held[0].Term != 2 || held[1].Term != 2 {
+		t.Errorf("a slice of the old log changed to %s, want the deleted entries [2 2]", formatLog(held))
 	}
 }
 

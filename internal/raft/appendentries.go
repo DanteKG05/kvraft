@@ -25,39 +25,35 @@ import (
 //   - Receiver rule 5: if args.LeaderCommit > commitIndex, set commitIndex
 //     to min(args.LeaderCommit, index of the last new entry).
 //
-// Rules 3 and 4 only ever remove entries that conflict with the leader's.
-// Entries that match are kept, and so is anything after them: a delayed or
-// duplicated request carrying a prefix of what the follower already has
-// must not cut off entries a later request appended (§5.3, "the follower
-// ... removes any conflicting entries"). For the same reason rule 5 uses
-// the index of the last entry the request carried (args.PrevLogIndex +
-// len(args.Entries)), not the end of the follower's log: entries past that
-// point have not been checked against the leader's log in this request and
-// may be left over from a deposed leader. commitIndex never decreases.
+// Three invariants follow from these rules; DECISIONS.md D011 gives the
+// reasoning for each:
+//
+//   - Only conflicting entries are deleted. A delayed or duplicated request
+//     whose entries the log already has changes nothing, so it cannot cut
+//     off entries a later request appended.
+//   - commitIndex only covers what this request checked: rule 5's "last
+//     new entry" is args.PrevLogIndex + len(args.Entries), not the end of
+//     the log, which may hold entries left over from a deposed leader.
+//     commitIndex never decreases.
+//   - A committed entry is never deleted. A request that conflicts with one
+//     is refused with Success false and logged as an error; Leader
+//     Completeness (§5.4) rules it out, so it means a bug elsewhere.
 //
 // The entries are copied into the node's log, so the caller may reuse
-// args.Entries; their Command bytes are shared, not copied, since commands
-// are never modified once created. Nothing is applied to the state machine
-// yet: lastApplied stays where it is until the apply loop (#8).
-//
-// A request whose entries conflict with an entry this node already knows
-// is committed is refused with Success false and logged as an error, and
-// the log is left as it is. Leader Completeness (§5.4) rules that out, so
-// it means a bug elsewhere; deleting a committed entry could let the state
-// machine apply a different command at that index (DECISIONS.md D011).
+// args.Entries (Command bytes are shared; commands are never modified).
+// Nothing is applied to the state machine until the apply loop (#8).
 //
 // A raised currentTerm is saved through the Persister before the reply is
 // returned, as for RequestVote (DECISIONS.md D008). If the save fails the
 // node changes nothing, does not reset its election timer, and replies
 // with its old term and Success false; the leader ignores a reply with a
-// lower term. The log itself is kept in memory only until M3, so a change
-// to it is not yet on stable storage when the reply goes out (D011).
+// lower term. The log itself is kept in memory only until M3 (D011).
 //
 // Malformed requests are rejected without any state change, not even
 // adopting their term: an empty LeaderID, a LeaderID that is not one of
 // this node's peers, a Term below 1 (no leader is elected in term 0), a
-// negative PrevLogIndex or LeaderCommit, and entries whose terms could not
-// come from the leader's log (see malformedAppendEntries).
+// negative PrevLogIndex or LeaderCommit, and a PrevLogTerm or entry terms
+// that could not come from the leader's log (see malformedAppendEntries).
 //
 // HandleAppendEntries is safe for concurrent use. It holds the node's
 // mutex for its whole duration, including the Persister call.
@@ -135,8 +131,7 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 	if err := n.mergeEntries(args.PrevLogIndex, args.Entries); err != nil {
 		n.logger.Error("rejecting AppendEntries: entries conflict with a committed entry",
 			"term", n.currentTerm, "role", n.role.String(), "leader", args.LeaderID,
-			"prev_log_index", args.PrevLogIndex, "entries", len(args.Entries),
-			"commit_index", n.commitIndex, "err", err)
+			"prev_log_index", args.PrevLogIndex, "entries", len(args.Entries), "err", err)
 		return AppendEntriesReply{Term: n.currentTerm}
 	}
 
@@ -151,40 +146,54 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 }
 
 // mergeEntries stores entries, which follow on from the entry at
-// prevIndex, in the log (receiver rules 3 and 4, §5.3). Walking the
-// entries in order, it skips each one the log already has with the same
-// term; at the first that is missing or conflicts, it deletes that index
-// and everything after it and appends the rest of entries. A log that
-// already holds every entry is left unchanged, including any entries after
-// them.
+// prevIndex, in the log (receiver rules 3 and 4, §5.3). It skips the
+// entries the log already has with the same term; at the first one that is
+// missing or conflicts, it deletes that index and everything after it and
+// appends the rest. A log that already holds every entry is left
+// unchanged, including any entries after them.
 //
 // If the first conflict is at or below commitIndex, mergeEntries changes
 // nothing and returns an error: a committed entry is never deleted. The
 // caller must have checked that the log matches at prevIndex (receiver
 // rule 2) and must hold n.mu.
 func (n *Node) mergeEntries(prevIndex int, entries []LogEntry) error {
-	for i, e := range entries {
+	// Find the first entry the log does not already have.
+	i := 0
+	for ; i < len(entries); i++ {
 		index := prevIndex + 1 + i
-		if index <= n.lastLogIndex() && n.termAt(index) == e.Term {
-			continue // already in the log
+		if index > n.lastLogIndex() || n.termAt(index) != entries[i].Term {
+			break
 		}
-		if index <= n.lastLogIndex() {
-			// Rule 3: a conflict. By the Log Matching Property (§5.3) the
-			// entry and everything after it differ from the leader's log.
-			if index <= n.commitIndex {
-				return fmt.Errorf("entry %d has term %d, leader sent term %d, but commitIndex is %d",
-					index, n.termAt(index), e.Term, n.commitIndex)
-			}
-			n.logger.Info("deleting conflicting log entries",
-				"term", n.currentTerm, "role", n.role.String(),
-				"from_index", index, "last_log_index", n.lastLogIndex())
-		}
-		// Rule 4. Slicing to index works because log[i] is the entry at
-		// index i (DECISIONS.md D005). append copies the entries into
-		// n.log's own array, so n.log never aliases the caller's slice.
-		n.log = append(n.log[:index], entries[i:]...)
-		return nil
 	}
+	if i == len(entries) {
+		return nil // every entry is already in the log
+	}
+
+	// Slicing at index works because log[i] is the entry at index i
+	// (DECISIONS.md D005).
+	index := prevIndex + 1 + i
+	kept := n.log[:index]
+	if index <= n.lastLogIndex() {
+		// Rule 3: a conflict. By the Log Matching Property (§5.3) this
+		// entry and everything after it differ from the leader's log.
+		if index <= n.commitIndex {
+			return fmt.Errorf("entry %d has term %d but the leader sent term %d, and commitIndex is %d",
+				index, n.termAt(index), entries[i].Term, n.commitIndex)
+		}
+		n.logger.Info("deleting conflicting log entries",
+			"term", n.currentTerm, "role", n.role.String(),
+			"from_index", index, "last_log_index", n.lastLogIndex(),
+			"old_term", n.termAt(index), "new_term", entries[i].Term)
+		// Truncating into a new array (the capacity limit makes append
+		// reallocate) means the deleted entries are never overwritten in
+		// place, so a slice of the old log still held elsewhere, such as
+		// the Entries of an AppendEntries a deposed leader has in flight
+		// (#7), keeps its contents.
+		kept = kept[:index:index]
+	}
+	// Rule 4. append copies the entries into n.log's own array, so n.log
+	// never aliases the caller's slice.
+	n.log = append(kept, entries[i:]...)
 	return nil
 }
 
@@ -205,6 +214,12 @@ func (n *Node) malformedAppendEntries(args AppendEntriesArgs) string {
 		return "negative prev log index"
 	case args.LeaderCommit < 0:
 		return "negative leader commit"
+	case args.PrevLogTerm < 0 || args.PrevLogTerm > args.Term:
+		// Every term in a leader's log is at most its own term.
+		return "prev log term out of range"
+	case args.PrevLogIndex == 0 && args.PrevLogTerm != 0:
+		// Index 0 is the sentinel, whose term is 0 (D005).
+		return "prev log term for index 0 is not 0"
 	}
 	// A leader's log has non-decreasing terms, none above the leader's
 	// own (it appends entries in its current term, §5.3, after a prefix

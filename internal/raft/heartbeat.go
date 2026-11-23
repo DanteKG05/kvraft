@@ -14,8 +14,9 @@ import "context"
 
 // startHeartbeats sends the first round of heartbeats of a new leadership
 // and arms the heartbeat timer. It creates leaderCtx, the parent context of
-// every heartbeat of this leadership, so stepping down can cancel the ones
-// still in flight. The caller must hold n.mu, the node must be running,
+// every AppendEntries of this leadership (heartbeats, replication and
+// back-off retries alike), so stepping down can cancel the ones still in
+// flight. The caller must hold n.mu, the node must be running,
 // and it must have just become leader.
 func (n *Node) startHeartbeats() {
 	n.leaderCtx, n.leaderCancel = context.WithCancel(n.ctx)
@@ -27,8 +28,8 @@ func (n *Node) startHeartbeats() {
 	n.armHeartbeatTimer()
 }
 
-// stopHeartbeats disarms the heartbeat timer and cancels the heartbeats
-// still in flight. It is a no-op if heartbeats are not running (for
+// stopHeartbeats disarms the heartbeat timer and cancels every
+// AppendEntries of this leadership still in flight. It is a no-op if heartbeats are not running (for
 // example on a node made leader by a test without an election). The
 // caller must hold n.mu.
 func (n *Node) stopHeartbeats() {

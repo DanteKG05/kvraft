@@ -22,10 +22,12 @@ import (
 //
 // ok true does not mean the command will be committed: the leader may be
 // deposed before a majority stores the entry, and a later leader may then
-// overwrite it (§5.4.2). The caller learns that an entry committed when
-// the node's commitIndex reaches index while the entry at index still has
-// term, which the apply loop (#8) will report. In a single-node cluster
-// the entry is committed before Propose returns.
+// overwrite it (§5.4.2). The entry committed if commitIndex reaches index
+// while the entry at index still has term. No exported method checks the
+// second half yet: Status reports only CommitIndex, so until the apply
+// loop (#8) reports applied entries with their index and term, a caller
+// cannot tell its own committed entry from one that replaced it. In a
+// single-node cluster the entry is committed before Propose returns.
 //
 // Propose copies command, so the caller may reuse it. The log is kept in
 // memory only until M3 (DECISIONS.md D011). Propose is safe for

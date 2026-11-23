@@ -24,9 +24,9 @@ type scriptedTransport struct {
 	vote          func(ctx context.Context, peer string, args RequestVoteArgs) (RequestVoteReply, error)
 	appendEntries func(ctx context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error)
 
-	mu        sync.Mutex
-	calls     []RequestVoteArgs
-	heartbeat []AppendEntriesArgs
+	mu      sync.Mutex
+	calls   []RequestVoteArgs
+	appends []AppendEntriesArgs
 }
 
 func (s *scriptedTransport) RequestVote(ctx context.Context, peer string, args RequestVoteArgs) (RequestVoteReply, error) {
@@ -38,7 +38,7 @@ func (s *scriptedTransport) RequestVote(ctx context.Context, peer string, args R
 
 func (s *scriptedTransport) AppendEntries(ctx context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error) {
 	s.mu.Lock()
-	s.heartbeat = append(s.heartbeat, args)
+	s.appends = append(s.appends, args)
 	s.mu.Unlock()
 	if s.appendEntries == nil {
 		return AppendEntriesReply{}, errors.New("unreachable")
@@ -46,11 +46,12 @@ func (s *scriptedTransport) AppendEntries(ctx context.Context, peer string, args
 	return s.appendEntries(ctx, peer, args)
 }
 
-// heartbeatsSent returns a copy of every AppendEntriesArgs sent so far.
-func (s *scriptedTransport) heartbeatsSent() []AppendEntriesArgs {
+// appendEntriesSent returns a copy of every AppendEntriesArgs sent so far:
+// heartbeats, replication and back-off retries alike.
+func (s *scriptedTransport) appendEntriesSent() []AppendEntriesArgs {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]AppendEntriesArgs(nil), s.heartbeat...)
+	return append([]AppendEntriesArgs(nil), s.appends...)
 }
 
 func (s *scriptedTransport) callCount() int {

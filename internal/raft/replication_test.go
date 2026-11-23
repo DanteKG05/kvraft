@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"testing"
@@ -89,26 +90,17 @@ type leaderState struct {
 	commitIndex int
 }
 
+// leaderStateForTest returns copies of n's nextIndex and matchIndex and its
+// commitIndex, read under n.mu.
 func (n *Node) leaderStateForTest() leaderState {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return leaderState{next: maps(n.nextIndex), match: maps(n.matchIndex), commitIndex: n.commitIndex}
+	return leaderState{next: maps.Clone(n.nextIndex), match: maps.Clone(n.matchIndex), commitIndex: n.commitIndex}
 }
 
 // otherThan returns ids without id.
 func otherThan(ids []string, id string) []string {
 	return slices.DeleteFunc(slices.Clone(ids), func(x string) bool { return x == id })
-}
-
-func maps(m map[string]int) map[string]int {
-	if m == nil {
-		return nil
-	}
-	out := make(map[string]int, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
 }
 
 // TestHandleAppendEntriesReply covers each way a reply moves the leader's
@@ -308,14 +300,14 @@ func TestProposeOnlyOnRunningLeader(t *testing.T) {
 	t.Run("stopped leader", func(t *testing.T) {
 		n, tr, _, _ := newLeader(t, acceptAll)
 		n.Stop()
-		sent := len(tr.heartbeatsSent())
+		sent := len(tr.appendEntriesSent())
 		if _, _, ok := n.Propose([]byte("x")); ok {
 			t.Error("a stopped leader accepted a proposal")
 		}
 		if s := n.Status(); s.LastLogIndex != 0 {
 			t.Errorf("LastLogIndex = %d, want 0", s.LastLogIndex)
 		}
-		if got := len(tr.heartbeatsSent()); got != sent {
+		if got := len(tr.appendEntriesSent()); got != sent {
 			t.Errorf("a stopped leader sent %d AppendEntries", got-sent)
 		}
 	})
@@ -511,7 +503,7 @@ func TestLateReplyFromEarlierLeadershipIsIgnored(t *testing.T) {
 		t.Fatal("Propose refused on the leader")
 	}
 	n.WaitForRPCs()
-	term1Request := tr.heartbeatsSent()[len(tr.heartbeatsSent())-1]
+	term1Request := tr.appendEntriesSent()[len(tr.appendEntriesSent())-1]
 	if term1Request.Term != 1 || len(term1Request.Entries) != 1 {
 		t.Fatalf("last request = %+v, want term 1 carrying the entry", term1Request)
 	}
@@ -576,5 +568,31 @@ func TestEntriesSentAreCappedSlices(t *testing.T) {
 	}
 	if slices.Max(lens) != 3 {
 		t.Errorf("longest Entries = %d, want the 3 proposed entries", slices.Max(lens))
+	}
+}
+
+// TestStoppedLeaderDoesNotRetry: after Stop a leader keeps its role (for
+// inspection) but has no leaderCtx, and Stop no longer waits for new RPC
+// goroutines. A failure reply that arrives after Stop, as the in-memory
+// transport can deliver (it does not re-check ctx once the receiver has
+// answered), may step nextIndex back but must not send a retry.
+func TestStoppedLeaderDoesNotRetry(t *testing.T) {
+	tr := &scriptedTransport{vote: grantAll, appendEntries: func(ctx context.Context, _ string, _ AppendEntriesArgs) (AppendEntriesReply, error) {
+		if err := ctx.Err(); err != nil {
+			return AppendEntriesReply{}, err
+		}
+		return AppendEntriesReply{}, errors.New("unreachable") // keep nextIndex where it is
+	}}
+	n, _ := startLeaderWithLog(t, []string{"n2", "n3"}, tr, 2, 0, 1) // nextIndex[n2] = 2
+	n.Stop()
+	sent := len(tr.appendEntriesSent())
+
+	n.handleAppendEntriesReply("n2", AppendEntriesArgs{Term: 2, LeaderID: "n1", PrevLogIndex: 1, PrevLogTerm: 1}, AppendEntriesReply{Term: 2}, nil)
+	n.WaitForRPCs()
+	if got := len(tr.appendEntriesSent()); got != sent {
+		t.Errorf("a stopped leader sent %d AppendEntries after a late failure reply, want 0", got-sent)
+	}
+	if got := n.leaderStateForTest().next["n2"]; got != 1 {
+		t.Errorf("nextIndex[n2] = %d, want 1 (the step back itself is harmless)", got)
 	}
 }

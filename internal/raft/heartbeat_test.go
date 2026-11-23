@@ -36,7 +36,7 @@ func acceptAll(_ context.Context, _ string, args AppendEntriesArgs) (AppendEntri
 
 func TestLeaderSendsHeartbeatsOnElection(t *testing.T) {
 	_, tr, _, _ := newLeader(t, acceptAll)
-	sent := tr.heartbeatsSent()
+	sent := tr.appendEntriesSent()
 	if len(sent) != 2 {
 		t.Fatalf("sent %d AppendEntries on winning, want 2 (one per peer, Figure 2 Leaders)", len(sent))
 	}
@@ -58,12 +58,12 @@ func TestLeaderSendsHeartbeatEveryInterval(t *testing.T) {
 	for round := 2; round <= 6; round++ {
 		clock.Advance(interval - time.Nanosecond)
 		n.WaitForRPCs()
-		if got, want := len(tr.heartbeatsSent()), 2*(round-1); got != want {
+		if got, want := len(tr.appendEntriesSent()), 2*(round-1); got != want {
 			t.Fatalf("1ns before round %d: %d heartbeats sent, want %d", round, got, want)
 		}
 		clock.Advance(time.Nanosecond)
 		n.WaitForRPCs()
-		if got, want := len(tr.heartbeatsSent()), 2*round; got != want {
+		if got, want := len(tr.appendEntriesSent()), 2*round; got != want {
 			t.Fatalf("at round %d: %d heartbeats sent, want %d", round, got, want)
 		}
 	}
@@ -84,7 +84,7 @@ func TestHeartbeatDescribesEntryBeforeNextIndex(t *testing.T) {
 	n.mu.Unlock()
 	fire(t, n, clock) // leader of term 3, nextIndex 3 for both peers
 
-	for _, args := range tr.heartbeatsSent() {
+	for _, args := range tr.appendEntriesSent() {
 		if args.Term != 3 || args.PrevLogIndex != 2 || args.PrevLogTerm != 2 || args.LeaderCommit != 1 {
 			t.Errorf("heartbeat = %+v, want Term 3, PrevLogIndex 2, PrevLogTerm 2, LeaderCommit 1", args)
 		}
@@ -116,12 +116,12 @@ func TestLeaderStepsDownOnHigherTermInHeartbeatReply(t *testing.T) {
 
 	// The heartbeat timer is gone: the next timer is the election timeout,
 	// which starts an election in term 5 without sending any heartbeat.
-	sent := len(tr.heartbeatsSent())
+	sent := len(tr.appendEntriesSent())
 	fire(t, n, clock)
 	if s := n.Status(); s.Term != 5 || s.Role != Leader {
 		t.Errorf("Status = %+v, want a new election won in term 5", s)
 	}
-	for _, args := range tr.heartbeatsSent()[sent:] {
+	for _, args := range tr.appendEntriesSent()[sent:] {
 		if args.Term != 5 {
 			t.Errorf("heartbeat for term %d sent after stepping down, want only term 5's", args.Term)
 		}
@@ -162,9 +162,9 @@ func TestStopStopsHeartbeats(t *testing.T) {
 	if _, ok := clock.Next(); ok {
 		t.Error("a timer is still pending after Stop")
 	}
-	sent := len(tr.heartbeatsSent())
+	sent := len(tr.appendEntriesSent())
 	clock.Advance(time.Second)
-	if got := len(tr.heartbeatsSent()); got != sent {
+	if got := len(tr.appendEntriesSent()); got != sent {
 		t.Errorf("%d heartbeats sent after Stop", got-sent)
 	}
 	if s := n.Status(); s.Role != Leader {
@@ -204,10 +204,10 @@ func TestStaleHeartbeatTimerCallbackIsIgnored(t *testing.T) {
 	if r := n.HandleAppendEntries(AppendEntriesArgs{Term: 2, LeaderID: "n2"}); !r.Success {
 		t.Fatalf("heartbeat from the term 2 leader rejected: %+v", r)
 	}
-	sent := len(tr.heartbeatsSent())
+	sent := len(tr.appendEntriesSent())
 	heartbeatTimer()
 	n.WaitForRPCs()
-	if got := len(tr.heartbeatsSent()); got != sent {
+	if got := len(tr.appendEntriesSent()); got != sent {
 		t.Errorf("stale heartbeat timer sent %d heartbeats after the node stepped down", got-sent)
 	}
 
@@ -218,10 +218,10 @@ func TestStaleHeartbeatTimerCallbackIsIgnored(t *testing.T) {
 	if s := n.Status(); s.Role != Leader || s.Term != 3 {
 		t.Fatalf("Status = %+v, want leader of term 3", s)
 	}
-	sent = len(tr.heartbeatsSent())
+	sent = len(tr.appendEntriesSent())
 	heartbeatTimer() // term 1's timer, firing late
 	n.WaitForRPCs()
-	if got := len(tr.heartbeatsSent()); got != sent {
+	if got := len(tr.appendEntriesSent()); got != sent {
 		t.Errorf("term 1's heartbeat timer sent %d heartbeats for the term 3 leader, want 0", got-sent)
 	}
 }

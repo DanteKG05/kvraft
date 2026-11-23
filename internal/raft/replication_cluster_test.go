@@ -243,15 +243,19 @@ func figure8(t *testing.T, c *cluster) (aTerm int, s5 string, w raft.Status) {
 // not commit it; then s5 rejoins while w is cut off, which is Figure 8
 // (d). If s5 wins (its last entry has the highest term, so it can), it
 // replaces "a" with "b" everywhere, which would break State Machine
-// Safety had "a" been committed. Across the seeds, s5 wins in some runs
-// and loses in others; settle checks safety either way, and the test
-// requires at least one run where "a" is overwritten.
+// Safety had "a" been committed. Whether s5 or one of the others wins
+// depends on the seed and, for some seeds, on the order in which
+// concurrent RPCs are scheduled; settle checks safety either way. Several
+// seeds reproduce the overwrite on every run, and when all seeds run the
+// test requires at least one of them to.
 func TestClusterFigure8(t *testing.T) {
-	overwritten := 0
-	for seed := range uint64(10) {
+	const seeds = 10
+	ran, overwritten := 0, 0
+	for seed := range uint64(seeds) {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			ran++
 			c := newCluster(t, 5, seed)
-			_, s5, w := figure8(t, c)
+			_, _, w := figure8(t, c)
 
 			for range 10 {
 				c.fireNext()
@@ -265,26 +269,24 @@ func TestClusterFigure8(t *testing.T) {
 			// (d): w is lost and s5 rejoins.
 			c.net.Heal()
 			c.net.Partition([]string{w.ID}, otherIDs(c.ids, w.ID))
-			var next raft.Status
 			c.fireUntil(50, "a new leader without "+w.ID, func() bool {
-				var ok bool
-				next, ok = c.leaderAmong(otherIDs(c.ids, w.ID), w.Term)
+				_, ok := c.leaderAmong(otherIDs(c.ids, w.ID), w.Term)
 				return ok
 			})
 			c.net.Heal()
-			final := c.converge()
-			if next.ID == s5 {
-				overwritten++
-				if got := commands(final)[0]; got != "b" {
-					t.Errorf("s5 (%s) won, but index 1 holds %q, want its own \"b\"", s5, got)
-				}
-			} else if got := commands(final)[0]; got != "a" {
-				t.Errorf("%s won, but index 1 holds %q, want \"a\"", next.ID, got)
+			switch got := commands(c.converge())[0]; got {
+			case "b":
+				overwritten++ // s5 won and replaced "a" everywhere
+			case "a":
+			default:
+				t.Errorf("index 1 holds %q, want \"a\" or \"b\"", got)
 			}
 		})
 	}
-	if overwritten == 0 {
-		t.Error("s5 never won, so no run reproduced Figure 8 (d); change the seeds")
+	// Only when every seed ran, so that running one seed alone with -run
+	// does not fail here.
+	if ran == seeds && overwritten == 0 {
+		t.Error("no seed reproduced Figure 8 (d): s5 never won; change the seeds")
 	}
 }
 
@@ -320,15 +322,21 @@ func TestClusterFigure8CommitThroughCurrentTerm(t *testing.T) {
 	}
 }
 
-// TestClusterDeposedLeaderEntriesInFlight runs the interleaving that the
-// capped slices in sendAppendEntriesTo and mergeEntries exist for (D011,
-// D012), with real delays under the race detector. A leader cut off from
-// the majority proposes entries nobody else gets, while the majority
-// elects a new leader that commits entries of its own. After the heal,
-// one Advance fires both leaders' heartbeat timers: the deposed leader's
-// requests, whose Entries are slices of its log, are still in flight
-// (delayed in real time) when the new leader's requests truncate that
-// log.
+// TestClusterDeposedLeaderEntriesInFlight runs, end to end and with real
+// delays, the interleaving #30 asked for: a leader cut off from the
+// majority proposes entries nobody else gets, while the majority elects a
+// new leader that commits entries of its own. After the heal, one Advance
+// fires both leaders' heartbeat timers, so the deposed leader's requests,
+// whose Entries are slices of its log, are sent concurrently with the new
+// leader's requests that truncate that log.
+//
+// The in-memory transport copies Entries before it delays a request
+// (D006), so the old slices are only read in the short window before that
+// copy, and the race detector catches a truncation that overwrote them in
+// place only some of the time. TestAppendEntriesTruncationKeepsOldSlices
+// is the deterministic guard for that; this test checks that the cluster
+// converges on the new leader's entries. The capped slices matter most
+// for a network transport (#14) that encodes a request as it sends it.
 func TestClusterDeposedLeaderEntriesInFlight(t *testing.T) {
 	for seed := range uint64(5) {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {

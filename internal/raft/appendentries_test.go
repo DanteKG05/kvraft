@@ -19,7 +19,7 @@ func TestHandleAppendEntries(t *testing.T) {
 	log112 := []int{1, 1, 2}
 	tests := []struct {
 		name string
-		node voterState
+		node nodeState
 		args AppendEntriesArgs
 
 		want         AppendEntriesReply
@@ -29,7 +29,7 @@ func TestHandleAppendEntries(t *testing.T) {
 	}{
 		{
 			name:         "rule 1: stale term is rejected, nothing changes",
-			node:         voterState{term: 5, votedFor: "n3", role: Follower, logTerms: log112},
+			node:         nodeState{term: 5, votedFor: "n3", role: Follower, logTerms: log112},
 			args:         AppendEntriesArgs{Term: 4, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 2},
 			want:         AppendEntriesReply{Term: 5},
 			wantVotedFor: "n3",
@@ -37,14 +37,14 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name:     "rule 1: a stale leader does not depose the current one",
-			node:     voterState{term: 5, votedFor: "n1", role: Leader, logTerms: log112},
+			node:     nodeState{term: 5, votedFor: "n1", role: Leader, logTerms: log112},
 			args:     AppendEntriesArgs{Term: 4, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 2},
 			want:     AppendEntriesReply{Term: 5},
 			wantRole: Leader, wantVotedFor: "n1",
 		},
 		{
 			name:         "same term heartbeat from the leader succeeds and keeps the vote",
-			node:         voterState{term: 5, votedFor: "n2", role: Follower, logTerms: log112},
+			node:         nodeState{term: 5, votedFor: "n2", role: Follower, logTerms: log112},
 			args:         AppendEntriesArgs{Term: 5, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 2},
 			want:         AppendEntriesReply{Term: 5, Success: true},
 			wantVotedFor: "n2",
@@ -52,7 +52,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name:         "same term: a vote for another candidate is kept too",
-			node:         voterState{term: 5, votedFor: "n3", role: Follower, logTerms: log112},
+			node:         nodeState{term: 5, votedFor: "n3", role: Follower, logTerms: log112},
 			args:         AppendEntriesArgs{Term: 5, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 2},
 			want:         AppendEntriesReply{Term: 5, Success: true},
 			wantVotedFor: "n3",
@@ -60,7 +60,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name:      "higher term is adopted with no vote",
-			node:      voterState{term: 5, votedFor: "n3", role: Follower, logTerms: log112},
+			node:      nodeState{term: 5, votedFor: "n3", role: Follower, logTerms: log112},
 			args:      AppendEntriesArgs{Term: 7, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 2},
 			want:      AppendEntriesReply{Term: 7, Success: true},
 			wantRole:  Follower,
@@ -68,7 +68,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name:         "candidate: the leader of its own term wins, candidate steps down",
-			node:         voterState{term: 5, votedFor: "n1", role: Candidate, logTerms: log112},
+			node:         nodeState{term: 5, votedFor: "n1", role: Candidate, logTerms: log112},
 			args:         AppendEntriesArgs{Term: 5, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 2},
 			want:         AppendEntriesReply{Term: 5, Success: true},
 			wantVotedFor: "n1",
@@ -76,7 +76,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name:      "candidate: a leader of a higher term",
-			node:      voterState{term: 5, votedFor: "n1", role: Candidate, logTerms: log112},
+			node:      nodeState{term: 5, votedFor: "n1", role: Candidate, logTerms: log112},
 			args:      AppendEntriesArgs{Term: 6, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 2},
 			want:      AppendEntriesReply{Term: 6, Success: true},
 			wantRole:  Follower,
@@ -84,7 +84,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name:      "leader: a leader of a higher term deposes it",
-			node:      voterState{term: 5, votedFor: "n1", role: Leader, logTerms: log112},
+			node:      nodeState{term: 5, votedFor: "n1", role: Leader, logTerms: log112},
 			args:      AppendEntriesArgs{Term: 6, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 2},
 			want:      AppendEntriesReply{Term: 6, Success: true},
 			wantRole:  Follower,
@@ -92,7 +92,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name:         "leader: a second leader of the same term is refused",
-			node:         voterState{term: 5, votedFor: "n1", role: Leader, logTerms: log112},
+			node:         nodeState{term: 5, votedFor: "n1", role: Leader, logTerms: log112},
 			args:         AppendEntriesArgs{Term: 5, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 2},
 			want:         AppendEntriesReply{Term: 5},
 			wantVotedFor: "n1",
@@ -100,42 +100,42 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name:     "rule 2: prev log index 0 matches the sentinel of an empty log",
-			node:     voterState{term: 1, role: Follower},
+			node:     nodeState{term: 1, role: Follower},
 			args:     AppendEntriesArgs{Term: 1, LeaderID: "n2", PrevLogIndex: 0, PrevLogTerm: 0},
 			want:     AppendEntriesReply{Term: 1, Success: true},
 			wantRole: Follower,
 		},
 		{
 			name:     "rule 2: prev log index 0 matches the sentinel of a longer log",
-			node:     voterState{term: 5, role: Follower, logTerms: log112},
+			node:     nodeState{term: 5, role: Follower, logTerms: log112},
 			args:     AppendEntriesArgs{Term: 5, LeaderID: "n2", PrevLogIndex: 0, PrevLogTerm: 0},
 			want:     AppendEntriesReply{Term: 5, Success: true},
 			wantRole: Follower,
 		},
 		{
 			name:     "rule 2: a match before the last entry",
-			node:     voterState{term: 5, role: Follower, logTerms: log112},
+			node:     nodeState{term: 5, role: Follower, logTerms: log112},
 			args:     AppendEntriesArgs{Term: 5, LeaderID: "n2", PrevLogIndex: 2, PrevLogTerm: 1},
 			want:     AppendEntriesReply{Term: 5, Success: true},
 			wantRole: Follower,
 		},
 		{
 			name:     "rule 2: prev log index past the end of the log",
-			node:     voterState{term: 5, role: Follower, logTerms: log112},
+			node:     nodeState{term: 5, role: Follower, logTerms: log112},
 			args:     AppendEntriesArgs{Term: 5, LeaderID: "n2", PrevLogIndex: 4, PrevLogTerm: 2},
 			want:     AppendEntriesReply{Term: 5},
 			wantRole: Follower,
 		},
 		{
 			name:     "rule 2: prev log term differs",
-			node:     voterState{term: 5, role: Follower, logTerms: log112},
+			node:     nodeState{term: 5, role: Follower, logTerms: log112},
 			args:     AppendEntriesArgs{Term: 5, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 3},
 			want:     AppendEntriesReply{Term: 5},
 			wantRole: Follower,
 		},
 		{
 			name:      "rule 2: a mismatch still adopts the higher term",
-			node:      voterState{term: 5, votedFor: "n1", role: Candidate, logTerms: log112},
+			node:      nodeState{term: 5, votedFor: "n1", role: Candidate, logTerms: log112},
 			args:      AppendEntriesArgs{Term: 6, LeaderID: "n2", PrevLogIndex: 9, PrevLogTerm: 6},
 			want:      AppendEntriesReply{Term: 6},
 			wantRole:  Follower,
@@ -143,7 +143,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name: "rule 2: a mismatch appends none of the entries",
-			node: voterState{term: 5, role: Follower, logTerms: log112},
+			node: nodeState{term: 5, role: Follower, logTerms: log112},
 			args: AppendEntriesArgs{Term: 5, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 3,
 				Entries: []LogEntry{{Term: 5, Command: []byte("x")}}, LeaderCommit: 4},
 			want:     AppendEntriesReply{Term: 5},
@@ -151,7 +151,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name:         "malformed: empty leader ID, higher term not adopted",
-			node:         voterState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
+			node:         nodeState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
 			args:         AppendEntriesArgs{Term: 9, LeaderID: ""},
 			want:         AppendEntriesReply{Term: 5},
 			wantVotedFor: "n3",
@@ -159,7 +159,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name:         "malformed: leader is not a peer",
-			node:         voterState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
+			node:         nodeState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
 			args:         AppendEntriesArgs{Term: 9, LeaderID: "n9"},
 			want:         AppendEntriesReply{Term: 5},
 			wantVotedFor: "n3",
@@ -167,7 +167,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name:         "malformed: leader is this node",
-			node:         voterState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
+			node:         nodeState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
 			args:         AppendEntriesArgs{Term: 9, LeaderID: "n1"},
 			want:         AppendEntriesReply{Term: 5},
 			wantVotedFor: "n3",
@@ -175,14 +175,14 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name:     "malformed: term 0",
-			node:     voterState{role: Follower},
+			node:     nodeState{role: Follower},
 			args:     AppendEntriesArgs{Term: 0, LeaderID: "n2"},
 			want:     AppendEntriesReply{Term: 0},
 			wantRole: Follower,
 		},
 		{
 			name:         "malformed: negative prev log index",
-			node:         voterState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
+			node:         nodeState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
 			args:         AppendEntriesArgs{Term: 9, LeaderID: "n2", PrevLogIndex: -1},
 			want:         AppendEntriesReply{Term: 5},
 			wantVotedFor: "n3",
@@ -190,7 +190,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name:         "malformed: negative leader commit",
-			node:         voterState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
+			node:         nodeState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
 			args:         AppendEntriesArgs{Term: 9, LeaderID: "n2", LeaderCommit: -1},
 			want:         AppendEntriesReply{Term: 5},
 			wantVotedFor: "n3",
@@ -198,7 +198,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name:         "malformed: negative prev log term",
-			node:         voterState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
+			node:         nodeState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
 			args:         AppendEntriesArgs{Term: 9, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: -1},
 			want:         AppendEntriesReply{Term: 5},
 			wantVotedFor: "n3",
@@ -206,7 +206,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name:         "malformed: prev log term above the leader's term",
-			node:         voterState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
+			node:         nodeState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
 			args:         AppendEntriesArgs{Term: 9, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 10},
 			want:         AppendEntriesReply{Term: 5},
 			wantVotedFor: "n3",
@@ -214,7 +214,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name:         "malformed: non-zero prev log term for the sentinel",
-			node:         voterState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
+			node:         nodeState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
 			args:         AppendEntriesArgs{Term: 9, LeaderID: "n2", PrevLogIndex: 0, PrevLogTerm: 1},
 			want:         AppendEntriesReply{Term: 5},
 			wantVotedFor: "n3",
@@ -222,7 +222,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name: "malformed: entry term 0",
-			node: voterState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
+			node: nodeState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
 			args: AppendEntriesArgs{Term: 9, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 2,
 				Entries: []LogEntry{{Term: 0}}},
 			want:         AppendEntriesReply{Term: 5},
@@ -231,7 +231,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name: "malformed: entry term above the leader's term",
-			node: voterState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
+			node: nodeState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
 			args: AppendEntriesArgs{Term: 9, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 2,
 				Entries: []LogEntry{{Term: 9}, {Term: 10}}},
 			want:         AppendEntriesReply{Term: 5},
@@ -240,7 +240,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name: "malformed: entry terms decrease",
-			node: voterState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
+			node: nodeState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
 			args: AppendEntriesArgs{Term: 9, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 2,
 				Entries: []LogEntry{{Term: 8}, {Term: 7}}},
 			want:         AppendEntriesReply{Term: 5},
@@ -249,7 +249,7 @@ func TestHandleAppendEntries(t *testing.T) {
 		},
 		{
 			name: "malformed: first entry term below prev log term",
-			node: voterState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
+			node: nodeState{term: 5, votedFor: "n3", role: Candidate, logTerms: log112},
 			args: AppendEntriesArgs{Term: 9, LeaderID: "n2", PrevLogIndex: 3, PrevLogTerm: 2,
 				Entries: []LogEntry{{Term: 1}}},
 			want:         AppendEntriesReply{Term: 5},
@@ -259,7 +259,7 @@ func TestHandleAppendEntries(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			n, p := newVoter(t, tt.node)
+			n, p := newNodeWithState(t, tt.node)
 			if got := n.HandleAppendEntries(tt.args); got != tt.want {
 				t.Errorf("reply = %+v, want %+v", got, tt.want)
 			}
@@ -302,7 +302,7 @@ func TestHandleAppendEntries(t *testing.T) {
 func TestHandleAppendEntriesSaveFailure(t *testing.T) {
 	for _, role := range []Role{Follower, Candidate, Leader} {
 		t.Run(role.String(), func(t *testing.T) {
-			n, p := newVoter(t, voterState{term: 5, votedFor: "n1", role: role})
+			n, p := newNodeWithState(t, nodeState{term: 5, votedFor: "n1", role: role})
 			p.fail = errors.New("disk full")
 			args := AppendEntriesArgs{Term: 6, LeaderID: "n2"}
 
@@ -396,7 +396,7 @@ func TestAppendEntriesMakesCandidateFollowLeader(t *testing.T) {
 }
 
 // logTerms returns the terms of n's log entries after the sentinel, in the
-// form voterState.logTerms uses.
+// form nodeState.logTerms uses.
 func logTerms(n *Node) []int {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -409,7 +409,7 @@ func logTerms(n *Node) []int {
 
 // fromLeader returns entries with the given terms whose commands name the
 // leader and their position, e.g. "L1" for the first one, so a test can
-// tell the leader's entries from the follower's own (which newVoter gives
+// tell the leader's entries from the follower's own (which newNodeWithState gives
 // nil commands).
 func fromLeader(terms ...int) []LogEntry {
 	entries := make([]LogEntry, len(terms))
@@ -420,7 +420,7 @@ func fromLeader(terms ...int) []LogEntry {
 }
 
 // own returns entries with the given terms and nil commands, matching the
-// follower's own entries built by newVoter.
+// follower's own entries built by newNodeWithState.
 func own(terms ...int) []LogEntry {
 	entries := make([]LogEntry, len(terms))
 	for i, term := range terms {
@@ -603,7 +603,7 @@ func TestAppendEntriesLogRules(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			n, p := newVoter(t, voterState{term: 5, votedFor: "n2", role: Follower,
+			n, p := newNodeWithState(t, nodeState{term: 5, votedFor: "n2", role: Follower,
 				logTerms: tt.logTerms, commitIndex: tt.commitIndex})
 			args := tt.args
 			args.Term, args.LeaderID = 5, "n2"
@@ -674,7 +674,7 @@ func TestAppendEntriesCopiesEntries(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			n, _ := newVoter(t, voterState{term: 5, role: Follower, logTerms: tt.logTerms})
+			n, _ := newNodeWithState(t, nodeState{term: 5, role: Follower, logTerms: tt.logTerms})
 			prevTerm := 0
 			if tt.prev > 0 {
 				prevTerm = tt.logTerms[tt.prev-1]
@@ -699,7 +699,7 @@ func TestAppendEntriesCopiesEntries(t *testing.T) {
 // Entries are a slice of its old log (#7); a new leader's request that
 // truncates that log must not change what the old request carries.
 func TestAppendEntriesTruncationKeepsOldSlices(t *testing.T) {
-	n, _ := newVoter(t, voterState{term: 5, role: Follower})
+	n, _ := newNodeWithState(t, nodeState{term: 5, role: Follower})
 	n.mu.Lock()
 	n.log = make([]LogEntry, 1, 8) // spare capacity, so an in-place write is possible
 	n.log = append(n.log, own(1, 2, 2)...)
@@ -728,7 +728,7 @@ func TestAppendEntriesRepairsDivergentFollower(t *testing.T) {
 	// The leader's log is [1 1 1 4 4 5]; the follower's diverged after
 	// index 3 with entries of terms 2 and 3 that were never committed.
 	leaderLog := append([]LogEntry{{}}, fromLeader(1, 1, 1, 4, 4, 5)...)
-	n, _ := newVoter(t, voterState{term: 5, votedFor: "n2", role: Follower,
+	n, _ := newNodeWithState(t, nodeState{term: 5, votedFor: "n2", role: Follower,
 		logTerms: []int{1, 1, 1, 2, 2, 3, 3, 3}, commitIndex: 3})
 
 	// The leader starts at its last index and backs off one entry at a

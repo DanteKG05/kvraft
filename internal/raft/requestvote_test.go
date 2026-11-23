@@ -42,18 +42,20 @@ func (loadFailPersister) LoadState() (PersistentState, error) {
 
 var _ Persister = (*recordingPersister)(nil)
 
-// voterState is the part of a node a RequestVote can read or change.
-type voterState struct {
-	term     int
-	votedFor string
-	role     Role
-	logTerms []int // terms of the entries after the sentinel
+// nodeState is the part of a node a RequestVote or AppendEntries can
+// read or change.
+type nodeState struct {
+	term        int
+	votedFor    string
+	role        Role
+	logTerms    []int // terms of the entries after the sentinel
+	commitIndex int   // at most len(logTerms)
 }
 
-// newVoter returns node n1 in a 5-node cluster set to s, with a fresh
+// newNodeWithState returns node n1 in a 5-node cluster set to s, with a fresh
 // recordingPersister holding s's term and vote. A leader also gets
 // non-nil nextIndex and matchIndex, as it will once #5 elects real leaders.
-func newVoter(t *testing.T, s voterState) (*Node, *recordingPersister) {
+func newNodeWithState(t *testing.T, s nodeState) (*Node, *recordingPersister) {
 	t.Helper()
 	p := &recordingPersister{}
 	// Seed through the embedded MemoryPersister so it is not counted as a
@@ -78,6 +80,7 @@ func newVoter(t *testing.T, s voterState) (*Node, *recordingPersister) {
 	for _, term := range s.logTerms {
 		n.log = append(n.log, LogEntry{Term: term})
 	}
+	n.commitIndex = s.commitIndex
 	n.mu.Unlock()
 	return n, p
 }
@@ -90,101 +93,101 @@ func TestHandleRequestVote(t *testing.T) {
 	log112 := []int{1, 1, 2}
 	tests := []struct {
 		name      string
-		node      voterState
+		node      nodeState
 		args      RequestVoteArgs
 		wantReply RequestVoteReply
 		// wantAfter is the node's term, vote and role after the call.
-		wantAfter voterState
+		wantAfter nodeState
 		// wantSaved is whether the node had to save new persistent state.
 		wantSaved bool
 	}{
 		// Receiver rule 1: reply false if term < currentTerm (§5.1).
 		{
 			name:      "stale term is denied",
-			node:      voterState{term: 5, role: Follower, logTerms: log112},
+			node:      nodeState{term: 5, role: Follower, logTerms: log112},
 			args:      RequestVoteArgs{Term: 4, CandidateID: "n2", LastLogIndex: 9, LastLogTerm: 4},
 			wantReply: RequestVoteReply{Term: 5, VoteGranted: false},
-			wantAfter: voterState{term: 5, role: Follower},
+			wantAfter: nodeState{term: 5, role: Follower},
 		},
 		{
 			name:      "stale term does not disturb a leader",
-			node:      voterState{term: 5, votedFor: "n1", role: Leader, logTerms: log112},
+			node:      nodeState{term: 5, votedFor: "n1", role: Leader, logTerms: log112},
 			args:      RequestVoteArgs{Term: 3, CandidateID: "n2", LastLogIndex: 3, LastLogTerm: 2},
 			wantReply: RequestVoteReply{Term: 5, VoteGranted: false},
-			wantAfter: voterState{term: 5, votedFor: "n1", role: Leader},
+			wantAfter: nodeState{term: 5, votedFor: "n1", role: Leader},
 		},
 
 		// Receiver rule 2, first half: votedFor is null or candidateId
 		// (§5.2).
 		{
 			name:      "same term, no vote yet, equal logs: granted",
-			node:      voterState{term: 5, role: Follower, logTerms: log112},
+			node:      nodeState{term: 5, role: Follower, logTerms: log112},
 			args:      RequestVoteArgs{Term: 5, CandidateID: "n2", LastLogIndex: 3, LastLogTerm: 2},
 			wantReply: RequestVoteReply{Term: 5, VoteGranted: true},
-			wantAfter: voterState{term: 5, votedFor: "n2", role: Follower},
+			wantAfter: nodeState{term: 5, votedFor: "n2", role: Follower},
 			wantSaved: true,
 		},
 		{
 			name:      "same term, already voted for this candidate: granted again without a save",
-			node:      voterState{term: 5, votedFor: "n2", role: Follower, logTerms: log112},
+			node:      nodeState{term: 5, votedFor: "n2", role: Follower, logTerms: log112},
 			args:      RequestVoteArgs{Term: 5, CandidateID: "n2", LastLogIndex: 3, LastLogTerm: 2},
 			wantReply: RequestVoteReply{Term: 5, VoteGranted: true},
-			wantAfter: voterState{term: 5, votedFor: "n2", role: Follower},
+			wantAfter: nodeState{term: 5, votedFor: "n2", role: Follower},
 		},
 		{
 			name:      "same term, already voted for another candidate: denied",
-			node:      voterState{term: 5, votedFor: "n3", role: Follower, logTerms: log112},
+			node:      nodeState{term: 5, votedFor: "n3", role: Follower, logTerms: log112},
 			args:      RequestVoteArgs{Term: 5, CandidateID: "n2", LastLogIndex: 9, LastLogTerm: 4},
 			wantReply: RequestVoteReply{Term: 5, VoteGranted: false},
-			wantAfter: voterState{term: 5, votedFor: "n3", role: Follower},
+			wantAfter: nodeState{term: 5, votedFor: "n3", role: Follower},
 		},
 		{
 			name:      "same term, candidate has voted for itself: denied and stays candidate",
-			node:      voterState{term: 5, votedFor: "n1", role: Candidate, logTerms: log112},
+			node:      nodeState{term: 5, votedFor: "n1", role: Candidate, logTerms: log112},
 			args:      RequestVoteArgs{Term: 5, CandidateID: "n2", LastLogIndex: 3, LastLogTerm: 2},
 			wantReply: RequestVoteReply{Term: 5, VoteGranted: false},
-			wantAfter: voterState{term: 5, votedFor: "n1", role: Candidate},
+			wantAfter: nodeState{term: 5, votedFor: "n1", role: Candidate},
 		},
 		{
 			name:      "same term, leader: denied and stays leader",
-			node:      voterState{term: 5, votedFor: "n1", role: Leader, logTerms: log112},
+			node:      nodeState{term: 5, votedFor: "n1", role: Leader, logTerms: log112},
 			args:      RequestVoteArgs{Term: 5, CandidateID: "n2", LastLogIndex: 3, LastLogTerm: 2},
 			wantReply: RequestVoteReply{Term: 5, VoteGranted: false},
-			wantAfter: voterState{term: 5, votedFor: "n1", role: Leader},
+			wantAfter: nodeState{term: 5, votedFor: "n1", role: Leader},
 		},
 
 		// All Servers: if RPC term T > currentTerm, set currentTerm = T and
 		// convert to follower (§5.1). The vote from the old term is gone.
 		{
 			name:      "higher term clears the old vote and grants",
-			node:      voterState{term: 5, votedFor: "n3", role: Follower, logTerms: log112},
+			node:      nodeState{term: 5, votedFor: "n3", role: Follower, logTerms: log112},
 			args:      RequestVoteArgs{Term: 6, CandidateID: "n2", LastLogIndex: 3, LastLogTerm: 2},
 			wantReply: RequestVoteReply{Term: 6, VoteGranted: true},
-			wantAfter: voterState{term: 6, votedFor: "n2", role: Follower},
+			wantAfter: nodeState{term: 6, votedFor: "n2", role: Follower},
 			wantSaved: true,
 		},
 		{
 			name:      "higher term with a stale log: term adopted, vote denied",
-			node:      voterState{term: 5, votedFor: "n3", role: Follower, logTerms: log112},
+			node:      nodeState{term: 5, votedFor: "n3", role: Follower, logTerms: log112},
 			args:      RequestVoteArgs{Term: 7, CandidateID: "n2", LastLogIndex: 3, LastLogTerm: 1},
 			wantReply: RequestVoteReply{Term: 7, VoteGranted: false},
-			wantAfter: voterState{term: 7, votedFor: "", role: Follower},
+			wantAfter: nodeState{term: 7, votedFor: "", role: Follower},
 			wantSaved: true,
 		},
 		{
 			name:      "higher term makes a leader step down",
-			node:      voterState{term: 5, votedFor: "n1", role: Leader, logTerms: log112},
+			node:      nodeState{term: 5, votedFor: "n1", role: Leader, logTerms: log112},
 			args:      RequestVoteArgs{Term: 6, CandidateID: "n2", LastLogIndex: 3, LastLogTerm: 2},
 			wantReply: RequestVoteReply{Term: 6, VoteGranted: true},
-			wantAfter: voterState{term: 6, votedFor: "n2", role: Follower},
+			wantAfter: nodeState{term: 6, votedFor: "n2", role: Follower},
 			wantSaved: true,
 		},
 		{
 			name:      "higher term makes a candidate step down even if the vote is denied",
-			node:      voterState{term: 5, votedFor: "n1", role: Candidate, logTerms: log112},
+			node:      nodeState{term: 5, votedFor: "n1", role: Candidate, logTerms: log112},
 			args:      RequestVoteArgs{Term: 6, CandidateID: "n2", LastLogIndex: 2, LastLogTerm: 1},
 			wantReply: RequestVoteReply{Term: 6, VoteGranted: false},
-			wantAfter: voterState{term: 6, votedFor: "", role: Follower},
+			wantAfter: nodeState{term: 6, votedFor: "", role: Follower},
 			wantSaved: true,
 		},
 
@@ -193,90 +196,90 @@ func TestHandleRequestVote(t *testing.T) {
 		// term 2.
 		{
 			name:      "later last term wins even with a shorter log",
-			node:      voterState{term: 5, role: Follower, logTerms: log112},
+			node:      nodeState{term: 5, role: Follower, logTerms: log112},
 			args:      RequestVoteArgs{Term: 5, CandidateID: "n2", LastLogIndex: 1, LastLogTerm: 3},
 			wantReply: RequestVoteReply{Term: 5, VoteGranted: true},
-			wantAfter: voterState{term: 5, votedFor: "n2", role: Follower},
+			wantAfter: nodeState{term: 5, votedFor: "n2", role: Follower},
 			wantSaved: true,
 		},
 		{
 			name:      "earlier last term loses even with a longer log",
-			node:      voterState{term: 5, role: Follower, logTerms: log112},
+			node:      nodeState{term: 5, role: Follower, logTerms: log112},
 			args:      RequestVoteArgs{Term: 5, CandidateID: "n2", LastLogIndex: 10, LastLogTerm: 1},
 			wantReply: RequestVoteReply{Term: 5, VoteGranted: false},
-			wantAfter: voterState{term: 5, role: Follower},
+			wantAfter: nodeState{term: 5, role: Follower},
 		},
 		{
 			name:      "same last term, shorter log: denied",
-			node:      voterState{term: 5, role: Follower, logTerms: log112},
+			node:      nodeState{term: 5, role: Follower, logTerms: log112},
 			args:      RequestVoteArgs{Term: 5, CandidateID: "n2", LastLogIndex: 2, LastLogTerm: 2},
 			wantReply: RequestVoteReply{Term: 5, VoteGranted: false},
-			wantAfter: voterState{term: 5, role: Follower},
+			wantAfter: nodeState{term: 5, role: Follower},
 		},
 		{
 			name:      "same last term, longer log: granted",
-			node:      voterState{term: 5, role: Follower, logTerms: log112},
+			node:      nodeState{term: 5, role: Follower, logTerms: log112},
 			args:      RequestVoteArgs{Term: 5, CandidateID: "n2", LastLogIndex: 4, LastLogTerm: 2},
 			wantReply: RequestVoteReply{Term: 5, VoteGranted: true},
-			wantAfter: voterState{term: 5, votedFor: "n2", role: Follower},
+			wantAfter: nodeState{term: 5, votedFor: "n2", role: Follower},
 			wantSaved: true,
 		},
 		{
 			name:      "both logs hold only the sentinel: granted",
-			node:      voterState{term: 0, role: Follower},
+			node:      nodeState{term: 0, role: Follower},
 			args:      RequestVoteArgs{Term: 1, CandidateID: "n2", LastLogIndex: 0, LastLogTerm: 0},
 			wantReply: RequestVoteReply{Term: 1, VoteGranted: true},
-			wantAfter: voterState{term: 1, votedFor: "n2", role: Follower},
+			wantAfter: nodeState{term: 1, votedFor: "n2", role: Follower},
 			wantSaved: true,
 		},
 		{
 			name:      "candidate with an empty log against a non-empty one: denied",
-			node:      voterState{term: 5, role: Follower, logTerms: []int{1}},
+			node:      nodeState{term: 5, role: Follower, logTerms: []int{1}},
 			args:      RequestVoteArgs{Term: 5, CandidateID: "n2", LastLogIndex: 0, LastLogTerm: 0},
 			wantReply: RequestVoteReply{Term: 5, VoteGranted: false},
-			wantAfter: voterState{term: 5, role: Follower},
+			wantAfter: nodeState{term: 5, role: Follower},
 		},
 
 		// Malformed requests: denied without adopting their term.
 		{
 			name:      "empty candidate ID",
-			node:      voterState{term: 5, votedFor: "n1", role: Leader, logTerms: log112},
+			node:      nodeState{term: 5, votedFor: "n1", role: Leader, logTerms: log112},
 			args:      RequestVoteArgs{Term: 9, CandidateID: "", LastLogIndex: 3, LastLogTerm: 2},
 			wantReply: RequestVoteReply{Term: 5, VoteGranted: false},
-			wantAfter: voterState{term: 5, votedFor: "n1", role: Leader},
+			wantAfter: nodeState{term: 5, votedFor: "n1", role: Leader},
 		},
 		{
 			name:      "candidate outside the cluster",
-			node:      voterState{term: 5, role: Follower, logTerms: log112},
+			node:      nodeState{term: 5, role: Follower, logTerms: log112},
 			args:      RequestVoteArgs{Term: 9, CandidateID: "n9", LastLogIndex: 3, LastLogTerm: 2},
 			wantReply: RequestVoteReply{Term: 5, VoteGranted: false},
-			wantAfter: voterState{term: 5, role: Follower},
+			wantAfter: nodeState{term: 5, role: Follower},
 		},
 		{
 			name:      "candidate is the node itself",
-			node:      voterState{term: 5, role: Follower, logTerms: log112},
+			node:      nodeState{term: 5, role: Follower, logTerms: log112},
 			args:      RequestVoteArgs{Term: 9, CandidateID: "n1", LastLogIndex: 3, LastLogTerm: 2},
 			wantReply: RequestVoteReply{Term: 5, VoteGranted: false},
-			wantAfter: voterState{term: 5, role: Follower},
+			wantAfter: nodeState{term: 5, role: Follower},
 		},
 		{
 			name:      "term 0 on a fresh node",
-			node:      voterState{term: 0, role: Follower},
+			node:      nodeState{term: 0, role: Follower},
 			args:      RequestVoteArgs{Term: 0, CandidateID: "n2"},
 			wantReply: RequestVoteReply{Term: 0, VoteGranted: false},
-			wantAfter: voterState{term: 0, role: Follower},
+			wantAfter: nodeState{term: 0, role: Follower},
 		},
 		{
 			name:      "negative term",
-			node:      voterState{term: 0, role: Follower},
+			node:      nodeState{term: 0, role: Follower},
 			args:      RequestVoteArgs{Term: -3, CandidateID: "n2"},
 			wantReply: RequestVoteReply{Term: 0, VoteGranted: false},
-			wantAfter: voterState{term: 0, role: Follower},
+			wantAfter: nodeState{term: 0, role: Follower},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			n, p := newVoter(t, tt.node)
+			n, p := newNodeWithState(t, tt.node)
 
 			if got := n.HandleRequestVote(tt.args); got != tt.wantReply {
 				t.Errorf("reply = %+v, want %+v", got, tt.wantReply)
@@ -322,33 +325,33 @@ func TestHandleRequestVote(t *testing.T) {
 func TestHandleRequestVoteSaveFailure(t *testing.T) {
 	tests := []struct {
 		name string
-		node voterState
+		node nodeState
 		args RequestVoteArgs
 		// wantRetry is the reply once storage works again.
 		wantRetry RequestVoteReply
 	}{
 		{
 			name:      "grant in the current term",
-			node:      voterState{term: 5, role: Follower},
+			node:      nodeState{term: 5, role: Follower},
 			args:      RequestVoteArgs{Term: 5, CandidateID: "n2"},
 			wantRetry: RequestVoteReply{Term: 5, VoteGranted: true},
 		},
 		{
 			name:      "higher term, grant",
-			node:      voterState{term: 5, votedFor: "n1", role: Leader},
+			node:      nodeState{term: 5, votedFor: "n1", role: Leader},
 			args:      RequestVoteArgs{Term: 6, CandidateID: "n2"},
 			wantRetry: RequestVoteReply{Term: 6, VoteGranted: true},
 		},
 		{
 			name:      "higher term, stale log",
-			node:      voterState{term: 5, votedFor: "n1", role: Candidate, logTerms: []int{5}},
+			node:      nodeState{term: 5, votedFor: "n1", role: Candidate, logTerms: []int{5}},
 			args:      RequestVoteArgs{Term: 6, CandidateID: "n2"},
 			wantRetry: RequestVoteReply{Term: 6, VoteGranted: false},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			n, p := newVoter(t, tt.node)
+			n, p := newNodeWithState(t, tt.node)
 			p.fail = errors.New("disk full")
 
 			want := RequestVoteReply{Term: tt.node.term, VoteGranted: false}
@@ -450,7 +453,7 @@ func TestNewNodeLoadErrors(t *testing.T) {
 func TestHandleRequestVoteConcurrent(t *testing.T) {
 	candidates := []string{"n2", "n3", "n4", "n5"}
 	for round := 0; round < 50; round++ {
-		n, p := newVoter(t, voterState{term: 1, role: Follower})
+		n, p := newNodeWithState(t, nodeState{term: 1, role: Follower})
 		term := 2 + round
 		var (
 			wg      sync.WaitGroup
@@ -512,7 +515,7 @@ func TestHandleRequestVoteLogs(t *testing.T) {
 // TestSetTermAndVotePanicsOnLowerTerm checks the guard against a caller
 // moving currentTerm backwards (§5.1: terms only increase).
 func TestSetTermAndVotePanicsOnLowerTerm(t *testing.T) {
-	n, _ := newVoter(t, voterState{term: 5})
+	n, _ := newNodeWithState(t, nodeState{term: 5})
 	defer func() {
 		if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "would lower currentTerm 5") {
 			t.Errorf("recover() = %v, want a panic about lowering currentTerm", r)

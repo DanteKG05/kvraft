@@ -123,6 +123,6 @@ type AppendEntriesReply struct {
 	// if it is behind.
 	Term int
 	// Success is true if the follower contained an entry matching
-	// PrevLogIndex and PrevLogTerm.
+	// PrevLogIndex and PrevLogTerm, and so now holds Entries after it.
 	Success bool
 }

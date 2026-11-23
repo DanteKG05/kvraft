@@ -13,8 +13,10 @@ import (
 // Node is one member of a Raft cluster. It holds the state listed in
 // Figure 2 of the paper. The RequestVote receiver is in requestvote.go,
 // the election timer and candidate side in election.go, the AppendEntries
-// receiver in appendentries.go, and the leader's heartbeats in
-// heartbeat.go; log replication arrives in later milestones.
+// receiver (including its log rules) in appendentries.go, and the leader's
+// heartbeats in heartbeat.go; the leader side of log replication arrives
+// with #7. The helpers that change term and vote are at the end of this
+// file.
 //
 // All fields below mu are guarded by mu.
 type Node struct {
@@ -73,7 +75,8 @@ type Node struct {
 	// cancels them when the node steps down. stopHeartbeatTimer, leaderCtx
 	// and leaderCancel are non-nil exactly while the node is a running
 	// leader: becomeLeader sets them, and becomeFollower and Stop clear
-	// them (a stopped leader keeps its role but not these).
+	// them (a stopped leader keeps its role but not these, and a leader
+	// set up directly by a test has none).
 	stopHeartbeatTimer func() bool
 	heartbeatTimerGen  uint64
 	leaderCtx          context.Context
@@ -347,5 +350,64 @@ func (n *Node) lastLogIndex() int {
 // log holds only the sentinel. Used by the election restriction (§5.4.1).
 // The caller must hold n.mu.
 func (n *Node) lastLogTerm() int {
-	return n.log[len(n.log)-1].Term
+	return n.termAt(n.lastLogIndex())
+}
+
+// termAt returns the term of the entry at index, which must be between 0
+// (the sentinel, term 0) and lastLogIndex. Together with lastLogIndex it is
+// where a log index is mapped to a position in n.log for reading, so that
+// snapshots (M5) only need to add their offset here (DECISIONS.md D005).
+// The caller must hold n.mu.
+func (n *Node) termAt(index int) int {
+	return n.log[index].Term
+}
+
+// setTermAndVote makes term and votedFor the node's currentTerm and
+// votedFor, saving them through the Persister first (Figure 2: persistent
+// state is updated on stable storage before responding to RPCs). If the
+// save fails, the node's state is left unchanged and the error is returned.
+// If neither value changes, nothing is saved.
+//
+// It changes only persistent state. A caller that raises the term must
+// call becomeFollower afterwards, and only if setTermAndVote succeeded, so
+// that a failed save leaves the role unchanged too (DECISIONS.md D008);
+// updateTermAndVote does both.
+//
+// term must not be lower than n.currentTerm (§5.1: terms only increase);
+// setTermAndVote panics if it is, since that is a bug in the caller. The
+// caller must hold n.mu.
+func (n *Node) setTermAndVote(term int, votedFor string) error {
+	if term < n.currentTerm {
+		panic(fmt.Sprintf("raft: setTermAndVote(%d) would lower currentTerm %d", term, n.currentTerm))
+	}
+	if term == n.currentTerm && votedFor == n.votedFor {
+		return nil
+	}
+	if err := n.persister.SaveState(PersistentState{CurrentTerm: term, VotedFor: votedFor}); err != nil {
+		return err
+	}
+	n.currentTerm, n.votedFor = term, votedFor
+	return nil
+}
+
+// updateTermAndVote saves term and votedFor through setTermAndVote and,
+// if that raised currentTerm, makes the node a follower (Figure 2, All
+// Servers: "If RPC request or response contains term T > currentTerm: set
+// currentTerm = T, convert to follower", §5.1) and logs the change. attrs
+// are extra log attributes naming who reported the term, e.g. "candidate"
+// or "peer". If the save fails, nothing changes, not even the role, and
+// the error is returned (DECISIONS.md D008). The caller must hold n.mu.
+func (n *Node) updateTermAndVote(term int, votedFor string, attrs ...any) error {
+	oldTerm, oldRole := n.currentTerm, n.role
+	if err := n.setTermAndVote(term, votedFor); err != nil {
+		return err
+	}
+	if term > oldTerm {
+		n.becomeFollower()
+		n.logger.Info("adopted higher term", append([]any{
+			"term", n.currentTerm, "role", n.role.String(),
+			"old_term", oldTerm, "old_role", oldRole.String(),
+		}, attrs...)...)
+	}
+	return nil
 }

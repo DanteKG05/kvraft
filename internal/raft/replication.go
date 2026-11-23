@@ -1,0 +1,211 @@
+package raft
+
+import (
+	"bytes"
+	"slices"
+)
+
+// This file holds the leader side of log replication (§5.3, §5.4.2):
+// Propose appends a client command to the leader's log, every
+// AppendEntries the leader sends carries the entries a peer is missing,
+// and the replies move nextIndex and matchIndex and, through them,
+// commitIndex. The timer that sends a round to every peer is in
+// heartbeat.go. See DECISIONS.md D012.
+
+// Propose appends command to the log if this node is the running leader,
+// and starts replicating it to every peer at once rather than at the next
+// heartbeat (Figure 2, Leaders: "If command received from client: append
+// entry to local log"). It returns the index and term the entry was
+// given, and ok true. On a node that is not the running leader (a
+// follower, a candidate, or a stopped node) it changes nothing and
+// returns ok false.
+//
+// ok true does not mean the command will be committed: the leader may be
+// deposed before a majority stores the entry, and a later leader may then
+// overwrite it (§5.4.2). The caller learns that an entry committed when
+// the node's commitIndex reaches index while the entry at index still has
+// term, which the apply loop (#8) will report. In a single-node cluster
+// the entry is committed before Propose returns.
+//
+// Propose copies command, so the caller may reuse it. The log is kept in
+// memory only until M3 (DECISIONS.md D011). Propose is safe for
+// concurrent use.
+func (n *Node) Propose(command []byte) (index, term int, ok bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.running() || n.role != Leader {
+		return 0, 0, false
+	}
+	n.log = append(n.log, LogEntry{Term: n.currentTerm, Command: bytes.Clone(command)})
+	index, term = n.lastLogIndex(), n.currentTerm
+	n.logger.Debug("proposed entry", "term", n.currentTerm, "role", n.role.String(), "index", index)
+	// The leader's own copy counts towards a majority, so in a single-node
+	// cluster this commits the entry.
+	n.advanceCommitIndex()
+	n.sendAppendEntries()
+	return index, term, true
+}
+
+// sendAppendEntries sends one AppendEntries to every peer. The heartbeat
+// timer calls it every heartbeatInterval and Propose calls it for every
+// new entry. The caller must hold n.mu and the node must be the running
+// leader.
+func (n *Node) sendAppendEntries() {
+	for _, peer := range n.peers {
+		n.sendAppendEntriesTo(peer)
+	}
+}
+
+// sendAppendEntriesTo sends peer the entries from nextIndex[peer] to the
+// end of the log, after the entry at nextIndex[peer]-1 (Figure 2,
+// Leaders: "If last log index >= nextIndex for a follower: send
+// AppendEntries RPC with log entries starting at nextIndex"). A peer that
+// is up to date gets no entries, which makes the request a heartbeat
+// (§5.2). The RPC runs on its own goroutine, counted in n.wg, under
+// leaderCtx, and handleAppendEntriesReply processes the reply. The caller
+// must hold n.mu and the node must be the running leader.
+//
+// Entries is a slice of the leader's own log, not a copy: the transport
+// copies it (see Transport), and the slice stays valid because a leader
+// only appends to its log, and appending never writes inside the slice,
+// whose capacity is capped at its length. If the node steps down and a
+// new leader later truncates its log, the truncation reallocates
+// (mergeEntries), so the request still carries what it was built with
+// (DECISIONS.md D011).
+func (n *Node) sendAppendEntriesTo(peer string) {
+	next := n.nextIndex[peer]
+	args := AppendEntriesArgs{
+		Term:         n.currentTerm,
+		LeaderID:     n.id,
+		PrevLogIndex: next - 1,
+		PrevLogTerm:  n.termAt(next - 1),
+		LeaderCommit: n.commitIndex,
+	}
+	if last := n.lastLogIndex(); next <= last {
+		// Slicing at next works because log[i] is the entry at index i
+		// (DECISIONS.md D005).
+		args.Entries = n.log[next : last+1 : last+1]
+	}
+	ctx := n.leaderCtx
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		// As for RequestVote, the RPC runs without n.mu.
+		reply, err := n.transport.AppendEntries(ctx, peer, args)
+		n.handleAppendEntriesReply(peer, args, reply, err)
+	}()
+}
+
+// handleAppendEntriesReply processes the result of an AppendEntries sent
+// with args. It acquires n.mu itself.
+//
+// A newer term in any reply means this node has been deposed and must
+// step down (All Servers, §5.1). Anything else in a reply is only about
+// the leadership that sent the request, so it is ignored once that
+// leadership is over (the node stepped down, possibly to be elected again
+// in a later term), and so is a reply with a lower term, which a follower
+// sends when it could not save the leader's term (HandleAppendEntries).
+//
+// Replies can arrive late and out of order, because every heartbeat and
+// every Propose sends a request without waiting for the previous one. So
+// a success only ever raises matchIndex and nextIndex, and a failure only
+// counts if it answers a request sent at the peer's current nextIndex:
+//
+//   - Success: the peer holds the leader's log up to PrevLogIndex +
+//     len(Entries) (D011), which becomes its matchIndex if that is higher,
+//     with nextIndex just after it. commitIndex may then advance.
+//   - Failure: the peer's log does not contain the entry at PrevLogIndex
+//     (receiver rule 2), so nextIndex steps back by one (Figure 2,
+//     Leaders: "If AppendEntries fails because of log inconsistency:
+//     decrement nextIndex and retry"), never to or below matchIndex. The
+//     retry goes out at once, so a peer that is k entries behind catches
+//     up in k round trips instead of k heartbeat intervals.
+//
+// A failed RPC is not retried here: the next heartbeat or Propose sends
+// the same entries again.
+func (n *Node) handleAppendEntriesReply(peer string, args AppendEntriesArgs, reply AppendEntriesReply, err error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if err != nil {
+		n.logger.Debug("AppendEntries failed",
+			"term", n.currentTerm, "role", n.role.String(), "peer", peer, "args_term", args.Term, "err", err)
+		return
+	}
+	if reply.Term > n.currentTerm {
+		if err := n.updateTermAndVote(reply.Term, "", "peer", peer); err != nil {
+			n.logger.Error("could not persist higher term from AppendEntries reply",
+				"term", n.currentTerm, "role", n.role.String(), "peer", peer, "reply_term", reply.Term, "err", err)
+		}
+		return
+	}
+	if n.role != Leader || args.Term != n.currentTerm || reply.Term != n.currentTerm {
+		// A reply for an earlier leadership, or from a follower that could
+		// not adopt this term, carries nothing more.
+		return
+	}
+
+	if reply.Success {
+		match := args.PrevLogIndex + len(args.Entries)
+		if match > n.matchIndex[peer] {
+			n.matchIndex[peer] = match
+		}
+		if match+1 > n.nextIndex[peer] {
+			n.nextIndex[peer] = match + 1
+		}
+		n.advanceCommitIndex()
+		return
+	}
+
+	if args.PrevLogIndex+1 != n.nextIndex[peer] {
+		// nextIndex has moved since this request was sent: an earlier
+		// reply already stepped it back, or a success moved it on.
+		return
+	}
+	// The floor matters only for a follower that refuses to delete a
+	// committed entry (D011), which a correct cluster never reaches; it
+	// stops the leader from probing below what the peer already holds.
+	next := max(args.PrevLogIndex, n.matchIndex[peer]+1)
+	if next == n.nextIndex[peer] {
+		return
+	}
+	n.nextIndex[peer] = next
+	n.logger.Debug("AppendEntries rejected: log does not match, stepping back",
+		"term", n.currentTerm, "role", n.role.String(), "peer", peer, "next_index", next)
+	if n.running() {
+		n.sendAppendEntriesTo(peer)
+	}
+}
+
+// advanceCommitIndex sets commitIndex to the highest index stored on a
+// majority of the cluster, counting the leader itself, if the entry there
+// is from the leader's current term (Figure 2, Leaders: "If there exists
+// an N such that N > commitIndex, a majority of matchIndex[i] >= N, and
+// log[N].term == currentTerm: set commitIndex = N", §5.3, §5.4.2).
+//
+// The term check is what Figure 8 of the paper is about: an entry from an
+// earlier term can be on a majority and still be overwritten by a later
+// leader, so a leader never commits one by counting replicas. It becomes
+// committed only indirectly, once an entry of the current term after it
+// is on a majority (Log Matching, §5.3). Looking only at the majority
+// index is enough: every entry below it has a term at most its term, so
+// if that entry is from an earlier term, none below it is from the
+// current one. The caller must hold n.mu and the node must be leader.
+func (n *Node) advanceCommitIndex() {
+	// The leader holds its whole log, so its own match is its last index.
+	matches := make([]int, 0, len(n.peers)+1)
+	matches = append(matches, n.lastLogIndex())
+	for _, p := range n.peers {
+		matches = append(matches, n.matchIndex[p])
+	}
+	// After sorting in descending order, the quorum-th value is the
+	// highest index that at least a quorum of nodes hold.
+	slices.Sort(matches)
+	slices.Reverse(matches)
+	majority := matches[n.quorum()-1]
+	if majority <= n.commitIndex || n.termAt(majority) != n.currentTerm {
+		return
+	}
+	n.commitIndex = majority
+	n.logger.Debug("advanced commit index",
+		"term", n.currentTerm, "role", n.role.String(), "commit_index", n.commitIndex)
+}

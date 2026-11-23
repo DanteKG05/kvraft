@@ -1,6 +1,7 @@
 package raft_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -16,7 +17,8 @@ import (
 )
 
 // Multi-node election tests, and the cluster harness that the heartbeat
-// tests in heartbeat_cluster_test.go share. They run whole clusters over
+// and replication tests (heartbeat_cluster_test.go,
+// replication_cluster_test.go) share. They run whole clusters over
 // the in-memory transport.Network, so they live in the external raft_test
 // package (DECISIONS.md D006). All nodes share one fake clock: the test
 // fires one timer (an election timeout or a leader's heartbeat) at a time
@@ -88,6 +90,10 @@ type cluster struct {
 	// leaderOf records, for every term, the node seen leading it at any
 	// settle so far, so Election Safety is checked across the whole run.
 	leaderOf map[int]string
+	// committed records, for every index, the first entry any node was
+	// seen to have committed there, so State Machine Safety is checked
+	// across the whole run too.
+	committed map[int]raft.LogEntry
 }
 
 // newCluster starts nodes n1..n<size> on a shared fake clock, with
@@ -97,11 +103,12 @@ type cluster struct {
 func newCluster(t *testing.T, size int, seed uint64) *cluster {
 	t.Helper()
 	c := &cluster{
-		t:        t,
-		clock:    fakeclock.New(time.Unix(1_000_000, 0)),
-		net:      transport.NewNetwork(seed),
-		gate:     &gate{},
-		leaderOf: make(map[int]string),
+		t:         t,
+		clock:     fakeclock.New(time.Unix(1_000_000, 0)),
+		net:       transport.NewNetwork(seed),
+		gate:      &gate{},
+		leaderOf:  make(map[int]string),
+		committed: make(map[int]raft.LogEntry),
 	}
 	for i := 1; i <= size; i++ {
 		c.ids = append(c.ids, fmt.Sprintf("n%d", i))
@@ -187,9 +194,15 @@ func (c *cluster) fireNext() {
 	c.settle()
 }
 
-// settle waits for every node's outstanding RPCs, then checks that no term
-// has had two leaders at any point in the run (§5.2, Figure 3: "Election
-// Safety: at most one leader can be elected in a given term").
+// settle waits for every node's outstanding RPCs, then checks two of the
+// properties of Figure 3 across the whole run so far:
+//
+//   - Election Safety: at most one leader can be elected in a given term
+//     (§5.2).
+//   - State Machine Safety: once any node has committed an entry at an
+//     index, no node ever commits a different entry there (§5.4.3). Nothing
+//     is applied until #8, so this is checked on the committed prefix of
+//     every log.
 func (c *cluster) settle() {
 	c.t.Helper()
 	for _, id := range c.ids {
@@ -197,6 +210,19 @@ func (c *cluster) settle() {
 	}
 	for _, id := range c.ids {
 		s := c.nodes[id].Status()
+		log := c.nodes[id].Log()
+		for i := 1; i <= s.CommitIndex; i++ {
+			e := log[i-1]
+			first, ok := c.committed[i]
+			if !ok {
+				c.committed[i] = e
+				continue
+			}
+			if e.Term != first.Term || !bytes.Equal(e.Command, first.Command) {
+				c.t.Fatalf("%s committed {term %d %q} at index %d, where {term %d %q} was committed before",
+					id, e.Term, e.Command, i, first.Term, first.Command)
+			}
+		}
 		if s.Role != raft.Leader {
 			continue
 		}

@@ -2,14 +2,15 @@ package raft
 
 import "context"
 
-// This file holds the leader's heartbeats (§5.2): empty AppendEntries RPCs
-// sent to every peer as soon as the node wins an election and then every
-// heartbeatInterval, so followers keep resetting their election timers
-// and do not start elections while the leader is alive. See DECISIONS.md
-// D010.
+// This file holds the leader's heartbeat timer (§5.2): a round of
+// AppendEntries RPCs goes to every peer as soon as the node wins an
+// election and then every heartbeatInterval, so followers keep resetting
+// their election timers and do not start elections while the leader is
+// alive. See DECISIONS.md D010.
 //
-// Log replication (#7) will send entries in these same RPCs; until then
-// every AppendEntries a leader sends is empty.
+// A round is built by sendAppendEntries (replication.go): a peer that is
+// up to date gets an empty request, a heartbeat in the paper's sense, and
+// a peer that is behind gets the entries it is missing (D012).
 
 // startHeartbeats sends the first round of heartbeats of a new leadership
 // and arms the heartbeat timer. It creates leaderCtx, the parent context of
@@ -20,8 +21,9 @@ func (n *Node) startHeartbeats() {
 	n.leaderCtx, n.leaderCancel = context.WithCancel(n.ctx)
 	// Figure 2 (Leaders): "Upon election: send initial empty
 	// AppendEntries RPCs (heartbeat) to each server", so the other
-	// candidates of this term learn that they lost.
-	n.sendHeartbeats()
+	// candidates of this term learn that they lost. nextIndex starts past
+	// the leader's last entry, so this first round carries no entries.
+	n.sendAppendEntries()
 	n.armHeartbeatTimer()
 }
 
@@ -63,68 +65,6 @@ func (n *Node) onHeartbeatTimeout(gen uint64) {
 		// leadership) after this callback was already on its way.
 		return
 	}
-	n.sendHeartbeats()
+	n.sendAppendEntries()
 	n.armHeartbeatTimer()
-}
-
-// sendHeartbeats sends one empty AppendEntries to every peer, each on its
-// own goroutine, and returns without waiting for the replies, which
-// handleHeartbeatReply processes. The caller must hold n.mu and the node
-// must be the running leader.
-//
-// PrevLogIndex and PrevLogTerm describe the entry just before nextIndex,
-// as Figure 2 defines them, so the follower's consistency check (receiver
-// rule 2) runs against the same position replication (#7) will use.
-func (n *Node) sendHeartbeats() {
-	for _, peer := range n.peers {
-		prev := n.nextIndex[peer] - 1
-		args := AppendEntriesArgs{
-			Term:         n.currentTerm,
-			LeaderID:     n.id,
-			PrevLogIndex: prev,
-			PrevLogTerm:  n.termAt(prev),
-			LeaderCommit: n.commitIndex,
-		}
-		ctx := n.leaderCtx
-		n.wg.Add(1)
-		go func() {
-			defer n.wg.Done()
-			// As for RequestVote, the RPC runs without n.mu.
-			reply, err := n.transport.AppendEntries(ctx, peer, args)
-			n.handleHeartbeatReply(peer, args, reply, err)
-		}()
-	}
-}
-
-// handleHeartbeatReply processes the result of a heartbeat sent with args.
-// It acquires n.mu itself.
-//
-// A newer term in any reply means this node has been deposed and must
-// step down (All Servers, §5.1). Anything else in a reply is only about
-// the leadership that sent the heartbeat, so it is ignored once that
-// leadership is over (the node stepped down, possibly to be elected again
-// in a later term). Today nothing else is read; Success matters once the
-// leader replicates entries (#7), and that code goes below the guard. A
-// failed RPC is not retried: the next heartbeat goes out after
-// heartbeatInterval anyway.
-func (n *Node) handleHeartbeatReply(peer string, args AppendEntriesArgs, reply AppendEntriesReply, err error) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if err != nil {
-		n.logger.Debug("heartbeat failed",
-			"term", n.currentTerm, "role", n.role.String(), "peer", peer, "args_term", args.Term, "err", err)
-		return
-	}
-	if reply.Term > n.currentTerm {
-		if err := n.updateTermAndVote(reply.Term, "", "peer", peer); err != nil {
-			n.logger.Error("could not persist higher term from heartbeat reply",
-				"term", n.currentTerm, "role", n.role.String(), "peer", peer, "reply_term", reply.Term, "err", err)
-		}
-		return
-	}
-	if n.role != Leader || args.Term != n.currentTerm {
-		// A reply for an earlier leadership carries nothing more.
-		return
-	}
-	// Replication (#7) reads Success here, below the guard.
 }

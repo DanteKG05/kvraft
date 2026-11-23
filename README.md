@@ -8,7 +8,7 @@ A cluster of 3–5 nodes elects a leader, replicates every write to a majority b
 
 ✅ **Milestone 1 — leader election** is done. Nodes persist their term and vote, answer RequestVote, and elect a leader: a node that hears nothing for a randomized timeout becomes a candidate and wins with a majority of votes. The leader sends heartbeats (empty AppendEntries) to keep its followers from starting elections; if it is cut off, the majority elects a new leader in a higher term, and the old leader steps down as soon as it hears that term.
 
-🚧 **Milestone 2 — log replication** is in progress. Followers run the full AppendEntries receiver: they check that the leader's entries follow on from a shared entry, delete a conflicting suffix, append what is new, and advance their commit index. The leader side (#7) and the apply loop (#8) are next. The binary runs a single-node Raft cluster whose state `GET /status` reports, while the KV API still reads and writes the in-memory store directly. See the [roadmap](#roadmap) and the open issues for what's next.
+🚧 **Milestone 2 — log replication** is in progress. The leader accepts commands (`Node.Propose`), sends each follower the entries it is missing, steps back through a diverged follower's log until the two agree, and commits an entry once a majority stores it, if the entry is from its own term (the Figure 8 rule). Followers check that the leader's entries follow on from a shared entry, delete a conflicting suffix, append what is new, and advance their commit index. The apply loop that feeds committed commands to the store (#8) is next. The binary runs a single-node Raft cluster whose state `GET /status` reports, while the KV API still reads and writes the in-memory store directly. See the [roadmap](#roadmap) and the open issues for what's next.
 
 ## Quick start
 
@@ -40,7 +40,7 @@ client ──HTTP──▶ node (leader)
 | Package | Responsibility |
 |---|---|
 | `internal/store` | Deterministic in-memory state machine (the thing being replicated) |
-| `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: leader election with heartbeats and the follower side of log replication are done; the leader side is next)* |
+| `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: leader election and log replication up to commit are done; applying committed entries is next)* |
 | `internal/transport` | RPC between nodes: an in-memory network for tests that can partition, drop and delay messages *(a multi-process transport is planned)* |
 | `internal/fakeclock` | Manually advanced clock, so tests fire election timeouts one at a time instead of sleeping |
 | `cmd/kvraft` | Node binary + client-facing HTTP API (`/kv/{key}`, `/status`) |

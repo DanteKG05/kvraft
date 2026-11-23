@@ -13,10 +13,11 @@ import (
 // Node is one member of a Raft cluster. It holds the state listed in
 // Figure 2 of the paper. The RequestVote receiver is in requestvote.go,
 // the election timer and candidate side in election.go, the AppendEntries
-// receiver (including its log rules) in appendentries.go, and the leader's
-// heartbeats in heartbeat.go; the leader side of log replication arrives
-// with #7. The helpers that change term and vote are at the end of this
-// file.
+// receiver (including its log rules) in appendentries.go, the leader's
+// heartbeat timer in heartbeat.go, and the leader side of log replication
+// (Propose, nextIndex, matchIndex, advancing commitIndex) in
+// replication.go. The helpers that change term and vote are at the end of
+// this file.
 //
 // All fields below mu are guarded by mu.
 type Node struct {
@@ -71,8 +72,9 @@ type Node struct {
 	// Heartbeats (§5.2), running only while role is Leader; see
 	// heartbeat.go. stopHeartbeatTimer and heartbeatTimerGen work like
 	// their election timer counterparts. leaderCtx is the parent context
-	// of the heartbeats sent in the current leadership and leaderCancel
-	// cancels them when the node steps down. stopHeartbeatTimer, leaderCtx
+	// of every AppendEntries sent in the current leadership (heartbeats
+	// and replication alike) and leaderCancel cancels them when the node
+	// steps down. stopHeartbeatTimer, leaderCtx
 	// and leaderCancel are non-nil exactly while the node is a running
 	// leader: becomeLeader sets them, and becomeFollower and Stop clear
 	// them (a stopped leader keeps its role but not these, and a leader

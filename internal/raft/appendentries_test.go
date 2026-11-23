@@ -409,8 +409,8 @@ func logTerms(n *Node) []int {
 
 // fromLeader returns entries with the given terms whose commands name the
 // leader and their position, e.g. "L1" for the first one, so a test can
-// tell the leader's entries from the follower's own (which newNodeWithState gives
-// nil commands).
+// tell the leader's entries from the follower's own (which
+// newNodeWithState gives nil commands).
 func fromLeader(terms ...int) []LogEntry {
 	entries := make([]LogEntry, len(terms))
 	for i, term := range terms {
@@ -696,8 +696,10 @@ func TestAppendEntriesCopiesEntries(t *testing.T) {
 // TestAppendEntriesTruncationKeepsOldSlices checks that deleting a
 // conflicting suffix does not overwrite the deleted entries in place. A
 // node that was leader may still have an AppendEntries in flight whose
-// Entries are a slice of its old log (#7); a new leader's request that
-// truncates that log must not change what the old request carries.
+// Entries are a slice of its old log (sendAppendEntriesTo); a new
+// leader's request that truncates that log must not change what the old
+// request carries. TestClusterDeposedLeaderEntriesInFlight covers the same
+// case end to end, with real delays.
 func TestAppendEntriesTruncationKeepsOldSlices(t *testing.T) {
 	n, _ := newNodeWithState(t, nodeState{term: 5, role: Follower})
 	n.mu.Lock()
@@ -732,7 +734,7 @@ func TestAppendEntriesRepairsDivergentFollower(t *testing.T) {
 		logTerms: []int{1, 1, 1, 2, 2, 3, 3, 3}, commitIndex: 3})
 
 	// The leader starts at its last index and backs off one entry at a
-	// time, as #7 will (§5.3).
+	// time, as handleAppendEntriesReply does (§5.3).
 	var accepted int
 	for next := len(leaderLog); next >= 1; next-- {
 		prev := next - 1

@@ -16,3 +16,14 @@ package raft
 // With SystemClock a timer could fire during the wait; poll Status
 // instead.
 func (n *Node) WaitForRPCs() { n.wg.Wait() }
+
+// Log returns a copy of n's log entries after the sentinel, so entry i of
+// the result is the entry at index i+1. Cluster tests use it to check that
+// logs converge and that committed entries never change.
+func (n *Node) Log() []LogEntry {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]LogEntry, len(n.log)-1)
+	copy(out, n.log[1:])
+	return out
+}

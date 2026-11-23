@@ -113,7 +113,8 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 	// Followers (Figure 2): the leader of the current term is alive, so do
 	// not start an election. This happens before the log check below: a
 	// follower whose log does not match is still hearing from a live
-	// leader, which will repair the log (#7).
+	// leader, which will repair the log by stepping nextIndex back
+	// (replication.go).
 	n.resetElectionTimer()
 
 	// Receiver rule 2 (§5.3): the entries can only follow on from an entry
@@ -188,7 +189,7 @@ func (n *Node) mergeEntries(prevIndex int, entries []LogEntry) error {
 		// reallocate) means the deleted entries are never overwritten in
 		// place, so a slice of the old log still held elsewhere, such as
 		// the Entries of an AppendEntries a deposed leader has in flight
-		// (#7), keeps its contents.
+		// (sendAppendEntriesTo), keeps its contents.
 		kept = kept[:index:index]
 	}
 	// Rule 4. append copies the entries into n.log's own array, so n.log

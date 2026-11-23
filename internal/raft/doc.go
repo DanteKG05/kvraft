@@ -28,7 +28,9 @@
 // whenever it hears nothing for a randomized timeout (§5.2). A node that
 // wins an election sends heartbeats (empty AppendEntries) to every peer at
 // a fixed interval shorter than that timeout, which keeps the followers
-// from starting elections of their own while it is alive (§5.2). Stop
-// disarms the timers and waits for the node's outstanding RPCs
-// (DECISIONS.md D009, D010).
+// from starting elections of their own while it is alive (§5.2). The
+// leader accepts commands through Propose, sends each peer the entries it
+// is missing, and commits an entry once a majority stores it, if it is
+// from the leader's own term (§5.3, §5.4.2). Stop disarms the timers and
+// waits for the node's outstanding RPCs (DECISIONS.md D009, D010, D012).
 package raft

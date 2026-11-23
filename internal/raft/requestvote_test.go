@@ -53,8 +53,11 @@ type nodeState struct {
 }
 
 // newNodeWithState returns node n1 in a 5-node cluster set to s, with a fresh
-// recordingPersister holding s's term and vote. A leader also gets
-// non-nil nextIndex and matchIndex, as it will once #5 elects real leaders.
+// recordingPersister holding s's term and vote. The node is never
+// started, so a leader is set up by assigning its role rather than by
+// winning an election (becomeLeader expects a running node). It still gets
+// non-nil nextIndex and matchIndex, since Node keeps both non-nil exactly
+// while it is leader; they hold only n2, which is all these tests read.
 func newNodeWithState(t *testing.T, s nodeState) (*Node, *recordingPersister) {
 	t.Helper()
 	p := &recordingPersister{}

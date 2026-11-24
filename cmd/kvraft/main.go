@@ -40,8 +40,9 @@ func main() {
 // majority, so once started it becomes leader at its first election
 // timeout. It has no peers, so it never sends an RPC (noPeers) until the
 // multi-process transport (#14). Nothing is proposed through Raft yet, so
-// its state machine discards commands until the apply loop (#8) wires in
-// the store, which already implements raft.StateMachine.
+// its state machine discards commands until the apply loop (#8) passes the
+// *store.Store that main already builds, which implements
+// raft.StateMachine, in place of discardCommands.
 //
 // Its term and vote are kept in memory on purpose: Config.Persister is
 // required with no default (DECISIONS.md D008), and until the durable

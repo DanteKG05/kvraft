@@ -79,7 +79,9 @@ func TestDecodeCommandMalformed(t *testing.T) {
 		{"delete trailing byte", append(append([]byte{}, del...), 'x')},
 		{"length varint truncated", []byte{0x02, 0x80}},
 		{"length overflows 64 bits", append(append([]byte{0x02}, bytes.Repeat([]byte{0xff}, 9)...), 0x02)},
-		{"length larger than int", []byte{0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f}},
+		{"length MaxInt64 past end", []byte{0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f}},
+		// 2^64-1 would become -1 if converted to int before the bounds check.
+		{"length wraps int", []byte{0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

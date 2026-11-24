@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -62,7 +63,7 @@ func TestApply(t *testing.T) {
 			},
 			want:            map[string]string{"a": "1", "b": "2"},
 			wantLastApplied: 3,
-			wantLog:         []string{"skipping malformed command", "index=2"},
+			wantLog:         []string{"skipping malformed command", "index=2", "component=store"},
 		},
 		{
 			name: "malformed last command still becomes LastApplied",
@@ -96,6 +97,16 @@ func TestApply(t *testing.T) {
 			wantLog:         []string{"apply out of order", "index=1", "last_applied=3"},
 		},
 		{
+			name: "lower index after a malformed one is ignored",
+			steps: []step{
+				{1, nil},
+				{1, EncodePut("a", "1")},
+			},
+			want:            map[string]string{},
+			wantLastApplied: 1,
+			wantLog:         []string{"skipping malformed command", "apply out of order", "last_applied=1"},
+		},
+		{
 			name:            "sentinel index 0 is never applied",
 			steps:           []step{{0, EncodePut("a", "1")}},
 			want:            map[string]string{},
@@ -103,13 +114,21 @@ func TestApply(t *testing.T) {
 			wantLog:         []string{"apply out of order", "index=0"},
 		},
 		{
-			name: "gap in indices is accepted",
+			name: "gap in indices is logged and the command still applied",
 			steps: []step{
 				{1, EncodePut("a", "1")},
 				{3, EncodePut("b", "2")},
 			},
 			want:            map[string]string{"a": "1", "b": "2"},
 			wantLastApplied: 3,
+			wantLog:         []string{"apply skipped committed entries", "index=3", "last_applied=1"},
+		},
+		{
+			name:            "first index above 1 is a gap",
+			steps:           []step{{2, EncodePut("a", "1")}},
+			want:            map[string]string{"a": "1"},
+			wantLastApplied: 2,
+			wantLog:         []string{"apply skipped committed entries", "index=2", "last_applied=0"},
 		},
 	}
 	for _, tt := range tests {
@@ -183,7 +202,10 @@ func TestApplyDoesNotRetainCommand(t *testing.T) {
 }
 
 // TestApplyConcurrentWithReads runs Apply alongside Get and LastApplied, as
-// the apply loop (#8) and HTTP readers will, under the race detector.
+// the apply loop (#8) and HTTP readers will, under the race detector. The
+// command at index i sets k to i, so a reader that has seen LastApplied
+// reach some index must from then on see k at that value or later: the map
+// and lastApplied change together, under one lock.
 func TestApplyConcurrentWithReads(t *testing.T) {
 	s := NewWithLogger(slog.New(slog.DiscardHandler))
 	const n = 200
@@ -192,25 +214,38 @@ func TestApplyConcurrentWithReads(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 1; i <= n; i++ {
-			s.Apply(i, EncodePut("k", "v"))
+			s.Apply(i, EncodePut("k", strconv.Itoa(i)))
 		}
 	}()
 	for range 4 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			prev := 0
-			for prev < n {
-				if _, err := s.Get("k"); err != nil && !errors.Is(err, ErrNotFound) {
-					t.Errorf("Get: %v", err)
-					return
-				}
+			seen := 0 // highest LastApplied this reader has observed
+			for seen < n {
 				la := s.LastApplied()
-				if la < prev {
-					t.Errorf("LastApplied went from %d to %d", prev, la)
+				if la < seen {
+					t.Errorf("LastApplied went from %d to %d", seen, la)
 					return
 				}
-				prev = la
+				seen = la
+				v, err := s.Get("k")
+				if errors.Is(err, ErrNotFound) {
+					if seen > 0 {
+						t.Errorf("k not found after LastApplied reached %d", seen)
+						return
+					}
+					continue
+				}
+				got, err := strconv.Atoi(v)
+				if err != nil {
+					t.Errorf("Get(k) = %q: %v", v, err)
+					return
+				}
+				if got < seen {
+					t.Errorf("Get(k) = %d after LastApplied reached %d", got, seen)
+					return
+				}
 			}
 		}()
 	}
@@ -218,7 +253,7 @@ func TestApplyConcurrentWithReads(t *testing.T) {
 }
 
 func TestNewWithNilLogger(t *testing.T) {
-	if s := NewWithLogger(nil); s.logger != slog.Default() {
-		t.Fatalf("NewWithLogger(nil) logger = %p, want slog.Default() %p", s.logger, slog.Default())
+	if s := NewWithLogger(nil); s.logger == nil {
+		t.Fatal("NewWithLogger(nil) left the logger nil")
 	}
 }

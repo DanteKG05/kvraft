@@ -39,9 +39,9 @@ func main() {
 // newSingleNode builds a one-node Raft cluster on clock. Its own vote is a
 // majority, so once started it becomes leader at its first election
 // timeout. It has no peers, so it never sends an RPC (noPeers) until the
-// multi-process transport (#14). Nothing is committed through Raft yet, so
-// its state machine discards commands until the store implements
-// raft.StateMachine (#18).
+// multi-process transport (#14). Nothing is proposed through Raft yet, so
+// its state machine discards commands until the apply loop (#8) wires in
+// the store, which already implements raft.StateMachine.
 //
 // Its term and vote are kept in memory on purpose: Config.Persister is
 // required with no default (DECISIONS.md D008), and until the durable

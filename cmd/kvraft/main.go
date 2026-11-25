@@ -40,6 +40,8 @@ func main() {
 	node.Start()
 
 	log.Printf("kvraft node %s listening on %s", *id, *addr)
+	// A single node has no follower to redirect from, so no addresses; the
+	// multi-process transport (#14) is where they come from.
 	log.Fatal(http.ListenAndServe(*addr, newHandler(s, node, nil)))
 }
 
@@ -190,8 +192,13 @@ func (a *api) write(w http.ResponseWriter, r *http.Request, command []byte) {
 // to the leader if this node knows it and has its address, otherwise 503.
 func (a *api) notLeader(w http.ResponseWriter, r *http.Request) {
 	st := a.node.Status()
-	if st.LeaderID == "" || st.LeaderID == st.ID {
+	if st.LeaderID == "" {
 		http.Error(w, "no leader known, retry", http.StatusServiceUnavailable)
+		return
+	}
+	if st.LeaderID == st.ID {
+		// It thinks it leads but would not take the write: it is stopped.
+		http.Error(w, "this node is not accepting writes", http.StatusServiceUnavailable)
 		return
 	}
 	base, ok := a.addrs[st.LeaderID]

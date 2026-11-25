@@ -95,13 +95,13 @@ type Node struct {
 
 	// leaderID is the node this node believes leads currentTerm, or "" if
 	// it has not heard from one in this term: its own ID once it wins an
-	// election, the sender of the first valid AppendEntries of the term
-	// otherwise. Raising the term clears it (setTermAndVote). It is how a
+	// election, the sender of a valid AppendEntries of the term otherwise. Raising the term clears it (setTermAndVote). It is how a
 	// follower tells a client where to send its writes (Status.LeaderID).
 	leaderID string
 
 	// progress is closed, and replaced by a new channel, whenever
-	// commitIndex or lastApplied rises (notifyProgress). The apply loop
+	// commitIndex or lastApplied rises and when the node is stopped
+	// (notifyProgress). The apply loop
 	// and WaitApplied wait on it, which lets them also wait on a context
 	// or on Stop, as a sync.Cond could not.
 	progress chan struct{}

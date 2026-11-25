@@ -26,7 +26,7 @@ var (
 
 // notifyProgress wakes everything waiting on n.progress: the apply loop
 // and WaitApplied. It must be called, with n.mu held, whenever commitIndex
-// or lastApplied rises.
+// or lastApplied rises, and by Stop.
 func (n *Node) notifyProgress() {
 	close(n.progress)
 	n.progress = make(chan struct{})
@@ -62,11 +62,7 @@ func (n *Node) applyLoop() {
 		if n.lastApplied >= n.commitIndex {
 			wake := n.progress
 			n.mu.Unlock()
-			select {
-			case <-wake:
-			case <-n.ctx.Done(): // Stop
-				return
-			}
+			<-wake // Stop also closes it, and the check above then returns
 			continue
 		}
 		index := n.lastApplied + 1
@@ -80,9 +76,9 @@ func (n *Node) applyLoop() {
 		n.mu.Lock()
 		n.lastApplied = index
 		n.notifyProgress()
-		n.logger.Debug("applied entry",
-			"term", n.currentTerm, "role", n.role.String(), "index", index)
+		term, role := n.currentTerm, n.role
 		n.mu.Unlock()
+		n.logger.Debug("applied entry", "term", term, "role", role.String(), "index", index)
 	}
 }
 
@@ -99,14 +95,13 @@ func (n *Node) applyLoop() {
 // definite, unlike a timeout.
 //
 // WaitApplied returns ctx.Err() if ctx ends first, and ErrStopped if the
-// node is stopped first. In both cases the outcome is unknown: the entry
-// may still commit later. A node that lost leadership cannot tell
-// earlier than this, because its entry commits if the new leader has it.
+// node is stopped first (Stop wakes a waiter that is already blocked). In
+// both cases the outcome is unknown: the entry may still commit later. A
+// deposed leader cannot know sooner whether its entry survives, since it
+// commits if the new leader happens to have it.
 //
-// index and term are what Propose returned: it must have placed the entry
-// at index in this node's log with term, or the answer is meaningless. A
-// follower may also wait for an entry of a leader it knows. WaitApplied is
-// safe for concurrent use.
+// index and term must be what Propose returned on this node (so index is
+// at least 1). WaitApplied is safe for concurrent use.
 func (n *Node) WaitApplied(ctx context.Context, index, term int) error {
 	for {
 		n.mu.Lock()

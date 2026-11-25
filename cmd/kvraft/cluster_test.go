@@ -124,7 +124,7 @@ func (c *httpCluster) eventually(what string, tick func(), cond func() bool) {
 		if tick != nil {
 			tick()
 		}
-		time.Sleep(2 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond) // only the poll interval
 	}
 }
 

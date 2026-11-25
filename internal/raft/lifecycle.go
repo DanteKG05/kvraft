@@ -48,6 +48,9 @@ func (n *Node) Stop() {
 	n.stopElectionTimer = nil
 	n.stopHeartbeats()
 	n.cancel() // also cancels every election's RPCs and every heartbeat
+	// Wake the apply loop, which then sees stopped and returns, and every
+	// WaitApplied, which returns ErrStopped.
+	n.notifyProgress()
 	n.logger.Info("stopped", "term", n.currentTerm, "role", n.role.String())
 	n.mu.Unlock()
 

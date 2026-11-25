@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -65,6 +66,23 @@ func startSingleNodeLeader(t *testing.T, sm StateMachine) *Node {
 		t.Fatalf("Status = %+v, want a leader", s)
 	}
 	return n
+}
+
+// waitUntilParked blocks until some goroutine is blocked in a select inside
+// the function whose name contains fn, which it finds in the goroutine
+// dump, and fails the test if that takes more than 10 seconds.
+func waitUntilParked(t *testing.T, fn string) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); runtime.Gosched() {
+		buf := make([]byte, 1<<20)
+		dump := string(buf[:runtime.Stack(buf, true)])
+		for _, g := range strings.Split(dump, "\n\n") {
+			if strings.Contains(g, "[select") && strings.Contains(g, fn) {
+				return
+			}
+		}
+	}
+	t.Fatalf("no goroutine parked in %s", fn)
 }
 
 // waitFor calls WaitApplied with a generous deadline, so a hang fails the
@@ -171,6 +189,9 @@ func TestWaitAppliedEndings(t *testing.T) {
 		n := startSingleNodeLeader(t, &recordingSM{})
 		errc := make(chan error, 1)
 		go func() { errc <- waitFor(t, n, 5, 1) }() // index 5 never exists
+		// Stop must wake a waiter that is already blocked, not only
+		// refuse a new one, so wait until the waiter is parked.
+		waitUntilParked(t, "(*Node).WaitApplied")
 		n.Stop()
 		if err := <-errc; !errors.Is(err, ErrStopped) {
 			t.Errorf("WaitApplied = %v, want ErrStopped", err)

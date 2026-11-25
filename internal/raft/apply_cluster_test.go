@@ -144,12 +144,18 @@ func TestClusterWaitAppliedReplacedEntry(t *testing.T) {
 				t.Errorf("WaitApplied for the new leader's entry on the old leader = %v, want nil", err)
 			}
 			for _, id := range c.ids {
-				for _, e := range logs[id].get() {
+				// Applying is asynchronous, so wait for every node before
+				// looking at what it applied.
+				if err := c.waitApplied(id, lostIndex, next.Term); err != nil {
+					t.Fatalf("%s: %v", id, err)
+				}
+				got := logs[id].get()
+				for _, e := range got {
 					if e.cmd == "lost" {
 						t.Errorf("%s applied \"lost\"", id)
 					}
 				}
-				if first := logs[id].get()[0]; first != (appliedEntry{lostIndex, "won"}) {
+				if first := got[0]; first != (appliedEntry{lostIndex, "won"}) {
 					t.Errorf("%s applied %v first, want \"won\" at index %d", id, first, lostIndex)
 				}
 			}

@@ -102,6 +102,13 @@ type cluster struct {
 // so on).
 func newCluster(t *testing.T, size int, seed uint64) *cluster {
 	t.Helper()
+	return newClusterWith(t, size, seed, nil)
+}
+
+// newClusterWith is newCluster with the state machine of each node chosen
+// by sm (see nodeOptions.sm); nil gives every node a discarding one.
+func newClusterWith(t *testing.T, size int, seed uint64, sm func(id string) raft.StateMachine) *cluster {
+	t.Helper()
 	c := &cluster{
 		t:         t,
 		clock:     fakeclock.New(time.Unix(1_000_000, 0)),
@@ -118,6 +125,7 @@ func newCluster(t *testing.T, size int, seed uint64) *cluster {
 		electionTimeout: 150 * time.Millisecond,
 		seed:            &seed,
 		wrap:            func(tr raft.Transport) raft.Transport { return gatedTransport{tr, c.gate} },
+		sm:              sm,
 	})
 	return c
 }
@@ -133,6 +141,9 @@ type nodeOptions struct {
 	seed *uint64
 	// wrap, if set, wraps each node's network endpoint.
 	wrap func(raft.Transport) raft.Transport
+	// sm, if set, returns the state machine of the node with the given
+	// ID; nil gives every node a state machine that discards commands.
+	sm func(id string) raft.StateMachine
 }
 
 // startNodes builds one node per ID, each with every other ID as a peer,
@@ -152,11 +163,15 @@ func startNodes(t *testing.T, net *transport.Network, ids []string, o nodeOption
 		if o.wrap != nil {
 			tr = o.wrap(tr)
 		}
+		var sm raft.StateMachine = nopStateMachine{}
+		if o.sm != nil {
+			sm = o.sm(id)
+		}
 		cfg := raft.Config{
 			ID:              id,
 			Peers:           peers,
 			Transport:       tr,
-			StateMachine:    nopStateMachine{},
+			StateMachine:    sm,
 			Persister:       &raft.MemoryPersister{},
 			Clock:           o.clock,
 			Logger:          slog.New(slog.DiscardHandler),
@@ -200,9 +215,9 @@ func (c *cluster) fireNext() {
 //   - Election Safety: at most one leader can be elected in a given term
 //     (§5.2).
 //   - State Machine Safety: once any node has committed an entry at an
-//     index, no node ever commits a different entry there (§5.4.3). Nothing
-//     is applied until #8, so this is checked on the committed prefix of
-//     every log.
+//     index, no node ever commits a different entry there (§5.4.3). This is
+//     checked on the committed prefix of every log; apply_cluster_test.go
+//     checks what reached the state machines.
 func (c *cluster) settle() {
 	c.t.Helper()
 	for _, id := range c.ids {

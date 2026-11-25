@@ -16,8 +16,9 @@ import (
 // receiver (including its log rules) in appendentries.go, the leader's
 // heartbeat timer in heartbeat.go, and the leader side of log replication
 // (Propose, nextIndex, matchIndex, advancing commitIndex) in
-// replication.go. The helpers that change term and vote are at the end of
-// this file.
+// replication.go. The apply loop, which feeds committed entries to the
+// state machine, and WaitApplied are in apply.go. The helpers that change
+// term and vote are at the end of this file.
 //
 // All fields below mu are guarded by mu.
 type Node struct {
@@ -45,6 +46,10 @@ type Node struct {
 	// wg counts the goroutines the node has started (one per outstanding
 	// RPC), so Stop can wait for them.
 	wg sync.WaitGroup
+	// applyWG counts the apply loop (apply.go), which runs from Start to
+	// Stop. It is separate from wg because WaitForRPCs waits for wg, and
+	// the apply loop only ends when the node is stopped.
+	applyWG sync.WaitGroup
 
 	mu sync.Mutex
 
@@ -87,6 +92,19 @@ type Node struct {
 	// role is not part of Figure 2's state table but is implied by §5.1:
 	// every node is a follower, candidate, or leader.
 	role Role
+
+	// leaderID is the node this node believes leads currentTerm, or "" if
+	// it has not heard from one in this term: its own ID once it wins an
+	// election, the sender of a valid AppendEntries of the term otherwise. Raising the term clears it (setTermAndVote). It is how a
+	// follower tells a client where to send its writes (Status.LeaderID).
+	leaderID string
+
+	// progress is closed, and replaced by a new channel, whenever
+	// commitIndex or lastApplied rises and when the node is stopped
+	// (notifyProgress). The apply loop
+	// and WaitApplied wait on it, which lets them also wait on a context
+	// or on Stop, as a sync.Cond could not.
+	progress chan struct{}
 
 	// Persistent state on all servers (Figure 2). The paper requires these
 	// to be on stable storage before responding to RPCs. currentTerm and
@@ -270,6 +288,7 @@ func NewNode(cfg Config) (*Node, error) {
 		heartbeatInterval: cfg.HeartbeatInterval,
 		rand:              cfg.Rand,
 		role:              Follower,
+		progress:          make(chan struct{}),
 		currentTerm:       ps.CurrentTerm,
 		votedFor:          ps.VotedFor,
 		log:               []LogEntry{{Term: 0}}, // sentinel at index 0, see Node.log
@@ -314,6 +333,13 @@ type Status struct {
 	// VotedFor is the candidate this node voted for in Term, or "" if it
 	// has not voted in Term.
 	VotedFor string `json:"voted_for"`
+	// LeaderID is the node this node believes leads Term: itself for a
+	// leader, the sender of the Term's AppendEntries for a follower that
+	// has heard from one, and "" if it has not heard from a leader in
+	// Term. A client uses it to find the leader to write to. Like Role, it
+	// is only what this node knows: a node cut off from the cluster keeps
+	// naming an old leader until it hears a higher term.
+	LeaderID string `json:"leader_id"`
 	// CommitIndex is the highest log index known to be committed.
 	CommitIndex int `json:"commit_index"`
 	// LastApplied is the highest log index applied to the state machine.
@@ -335,6 +361,7 @@ func (n *Node) Status() Status {
 		Role:         n.role,
 		Term:         n.currentTerm,
 		VotedFor:     n.votedFor,
+		LeaderID:     n.leaderID,
 		CommitIndex:  n.commitIndex,
 		LastApplied:  n.lastApplied,
 		LastLogIndex: n.lastLogIndex(),
@@ -387,6 +414,10 @@ func (n *Node) setTermAndVote(term int, votedFor string) error {
 	}
 	if err := n.persister.SaveState(PersistentState{CurrentTerm: term, VotedFor: votedFor}); err != nil {
 		return err
+	}
+	if term > n.currentTerm {
+		// Nobody is known to lead the new term yet.
+		n.leaderID = ""
 	}
 	n.currentTerm, n.votedFor = term, votedFor
 	return nil

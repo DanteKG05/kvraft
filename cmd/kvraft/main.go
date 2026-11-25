@@ -1,10 +1,13 @@
 // Command kvraft runs a kvraft node.
 //
-// Milestone 1: a single node serving the store over HTTP, plus a Raft node
-// whose state GET /status reports. With no peers the Raft node elects
-// itself leader at its first election timeout. Until writes go through the
-// Raft log (#8), the HTTP handlers still read and write the store
-// directly; later milestones replicate them across a cluster.
+// A single node serving the store over HTTP, with a Raft node behind it.
+// PUT and DELETE go through the Raft log: the handler proposes the command
+// to the leader and answers once the command has been committed and
+// applied to the store, and a node that is not the leader redirects the
+// client to the one that is. GET reads the local store, and GET /status
+// reports the Raft node's state. With no peers the Raft node elects itself
+// leader at its first election timeout; the multi-process transport (#14)
+// is what will let a cluster span processes.
 package main
 
 import (
@@ -14,7 +17,9 @@ import (
 	"flag"
 	"io"
 	"log"
+	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/DanteKG05/kvraft/internal/raft"
 	"github.com/DanteKG05/kvraft/internal/store"
@@ -25,34 +30,35 @@ func main() {
 	id := flag.String("id", "n1", "Raft node ID")
 	flag.Parse()
 
-	node, err := newSingleNode(*id, raft.SystemClock{})
+	// The store's log lines carry the node ID, as the Raft node's do
+	// (DECISIONS.md D013).
+	s := store.NewWithLogger(slog.Default().With("node", *id))
+	node, err := newSingleNode(*id, raft.SystemClock{}, s)
 	if err != nil {
 		log.Fatal(err)
 	}
 	node.Start()
 
-	s := store.New()
 	log.Printf("kvraft node %s listening on %s", *id, *addr)
-	log.Fatal(http.ListenAndServe(*addr, newHandler(s, node)))
+	// A single node has no follower to redirect from, so no addresses; the
+	// multi-process transport (#14) is where they come from.
+	log.Fatal(http.ListenAndServe(*addr, newHandler(s, node, nil)))
 }
 
-// newSingleNode builds a one-node Raft cluster on clock. Its own vote is a
-// majority, so once started it becomes leader at its first election
-// timeout. It has no peers, so it never sends an RPC (noPeers) until the
-// multi-process transport (#14). Nothing is proposed through Raft yet, so
-// its state machine discards commands until the apply loop (#8) passes the
-// *store.Store that main already builds, which implements
-// raft.StateMachine, in place of discardCommands.
+// newSingleNode builds a one-node Raft cluster on clock whose committed
+// commands go to sm. Its own vote is a majority, so once started it becomes
+// leader at its first election timeout. It has no peers, so it never sends
+// an RPC (noPeers) until the multi-process transport (#14).
 //
 // Its term and vote are kept in memory on purpose: Config.Persister is
 // required with no default (DECISIONS.md D008), and until the durable
 // Persister lands in M3 a node with no peers has no vote that another
 // node could rely on.
-func newSingleNode(id string, clock raft.Clock) (*raft.Node, error) {
+func newSingleNode(id string, clock raft.Clock, sm raft.StateMachine) (*raft.Node, error) {
 	return raft.NewNode(raft.Config{
 		ID:           id,
 		Transport:    noPeers{},
-		StateMachine: discardCommands{},
+		StateMachine: sm,
 		Persister:    &raft.MemoryPersister{},
 		Clock:        clock,
 	})
@@ -75,24 +81,58 @@ func (noPeers) AppendEntries(context.Context, string, raft.AppendEntriesArgs) (r
 	return raft.AppendEntriesReply{}, errNoPeers
 }
 
-// discardCommands is a raft.StateMachine that ignores every command.
-type discardCommands struct{}
+// writeTimeout is how long a write waits for its command to be committed
+// and applied before the client gets a 504.
+const writeTimeout = 5 * time.Second
 
-// Apply does nothing.
-func (discardCommands) Apply(int, []byte) {}
+// maxValueBytes is the largest value a PUT accepts. Every value is copied
+// into the log of every node, so it is bounded; a larger body gets a 413
+// instead of being cut short.
+const maxValueBytes = 1 << 20
 
-// statusReporter is the part of a raft.Node the HTTP API needs, so tests
-// can serve a fixed Status.
-type statusReporter interface {
+// raftNode is the part of a *raft.Node the HTTP API needs, so tests can
+// stand in for it.
+type raftNode interface {
 	Status() raft.Status
+	Propose(command []byte) (index, term int, ok bool)
+	WaitApplied(ctx context.Context, index, term int) error
 }
 
-// newHandler serves GET/PUT/DELETE on /kv/{key} from s, and GET /status
-// with node's raft.Status as JSON.
-func newHandler(s *store.Store, node statusReporter) http.Handler {
+// api serves the HTTP API of one node. See newHandler.
+type api struct {
+	store *store.Store
+	node  raftNode
+	// addrs maps node IDs to the base URL of their HTTP API, such as
+	// "http://10.0.0.2:8080", for redirecting writes to the leader.
+	addrs        map[string]string
+	writeTimeout time.Duration
+}
+
+// newHandler serves GET, PUT and DELETE on /kv/{key} and GET /status.
+//
+// PUT and DELETE are proposed to node as store commands and answer 204
+// once the command has been committed and applied to s, so the node that
+// answered sees the write in its own store. A node that is not the running
+// leader answers 307 with the leader's URL from addrs, which the client
+// repeats the request on, or 503 if it knows no leader or the leader has no
+// entry in addrs. A write that times out, or whose outcome a node that lost
+// leadership cannot know, answers 504, and a write that was overwritten by
+// a later leader's entry answers 503; only the latter is known not to have
+// been applied. GET reads s directly: on a follower, or a leader that has
+// been deposed without knowing it, the value may be stale. Reads that go
+// through the log are M4.
+//
+// GET /status returns node's Status as JSON.
+func newHandler(s *store.Store, node raftNode, addrs map[string]string) http.Handler {
+	a := &api{store: s, node: node, addrs: addrs, writeTimeout: writeTimeout}
+	return a.routes()
+}
+
+// routes builds the handler for a.
+func (a *api) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /kv/{key}", func(w http.ResponseWriter, r *http.Request) {
-		v, err := s.Get(r.PathValue("key"))
+		v, err := a.store.Get(r.PathValue("key"))
 		if errors.Is(err, store.ErrNotFound) {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
@@ -100,22 +140,25 @@ func newHandler(s *store.Store, node statusReporter) http.Handler {
 		_, _ = io.WriteString(w, v)
 	})
 	mux.HandleFunc("PUT /kv/{key}", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxValueBytes))
 		if err != nil {
+			var tooBig *http.MaxBytesError
+			if errors.As(err, &tooBig) {
+				http.Error(w, "value too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
-		s.Put(r.PathValue("key"), string(body))
-		w.WriteHeader(http.StatusNoContent)
+		a.write(w, r, store.EncodePut(r.PathValue("key"), string(body)))
 	})
 	mux.HandleFunc("DELETE /kv/{key}", func(w http.ResponseWriter, r *http.Request) {
-		s.Delete(r.PathValue("key"))
-		w.WriteHeader(http.StatusNoContent)
+		a.write(w, r, store.EncodeDelete(r.PathValue("key")))
 	})
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		// Marshal before writing, so an encoding error can still become a
 		// 500 instead of a truncated 200.
-		body, err := json.Marshal(node.Status())
+		body, err := json.Marshal(a.node.Status())
 		if err != nil {
 			http.Error(w, "cannot encode status: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -124,4 +167,45 @@ func newHandler(s *store.Store, node statusReporter) http.Handler {
 		_, _ = w.Write(append(body, '\n'))
 	})
 	return mux
+}
+
+// write proposes command and answers the request once it has been applied.
+func (a *api) write(w http.ResponseWriter, r *http.Request, command []byte) {
+	index, term, ok := a.node.Propose(command)
+	if !ok {
+		a.notLeader(w, r)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), a.writeTimeout)
+	defer cancel()
+	switch err := a.node.WaitApplied(ctx, index, term); {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, raft.ErrEntryReplaced):
+		http.Error(w, "write lost: another leader replaced it, retry", http.StatusServiceUnavailable)
+	default:
+		http.Error(w, "write not confirmed ("+err.Error()+"); it may still be applied", http.StatusGatewayTimeout)
+	}
+}
+
+// notLeader answers a write sent to a node that cannot take it: a redirect
+// to the leader if this node knows it and has its address, otherwise 503.
+func (a *api) notLeader(w http.ResponseWriter, r *http.Request) {
+	st := a.node.Status()
+	if st.LeaderID == "" {
+		http.Error(w, "no leader known, retry", http.StatusServiceUnavailable)
+		return
+	}
+	if st.LeaderID == st.ID {
+		// It thinks it leads but would not take the write: it is stopped.
+		http.Error(w, "this node is not accepting writes", http.StatusServiceUnavailable)
+		return
+	}
+	base, ok := a.addrs[st.LeaderID]
+	if !ok {
+		http.Error(w, "leader is "+st.LeaderID+", whose address is unknown", http.StatusServiceUnavailable)
+		return
+	}
+	// 307 keeps the method and body, so the client repeats the write as it is.
+	http.Redirect(w, r, base+r.URL.RequestURI(), http.StatusTemporaryRedirect)
 }

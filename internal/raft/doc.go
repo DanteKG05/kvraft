@@ -31,6 +31,10 @@
 // from starting elections of their own while it is alive (§5.2). The
 // leader accepts commands through Propose, sends each peer the entries it
 // is missing, and commits an entry once a majority stores it, if it is
-// from the leader's own term (§5.3, §5.4.2). Stop disarms the timers and
+// from the leader's own term (§5.3, §5.4.2). Every node, leader or
+// follower, applies committed entries to its StateMachine in log order on
+// a goroutine of its own, and WaitApplied tells a caller of Propose when
+// its command has taken effect or was replaced by another leader's (§5.3,
+// DECISIONS.md D014). Stop disarms the timers, stops the apply loop and
 // waits for the node's outstanding RPCs (DECISIONS.md D009, D010, D012).
 package raft

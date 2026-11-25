@@ -45,7 +45,8 @@ var ErrNotFound = errors.New("store: key not found")
 
 // Store is a thread-safe in-memory key-value map, and the state machine
 // Raft replicates: Apply executes committed commands and LastApplied
-// reports how far through the log it has got.
+// reports how far through the log it has got. Apply is the only way to
+// change it, so LastApplied always describes the map (DECISIONS.md D013).
 type Store struct {
 	logger *slog.Logger
 
@@ -78,23 +79,6 @@ func (s *Store) Get(key string) (string, error) {
 		return "", ErrNotFound
 	}
 	return v, nil
-}
-
-// Put sets key to value, overwriting any existing value. It bypasses the
-// log and does not change LastApplied; once writes go through Raft (#8),
-// Apply is the only way replicated state should change.
-func (s *Store) Put(key, value string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.data[key] = value
-}
-
-// Delete removes key. Deleting a missing key is not an error. Like Put, it
-// bypasses the log and does not change LastApplied.
-func (s *Store) Delete(key string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.data, key)
 }
 
 // Len returns the number of keys.

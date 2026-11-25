@@ -301,6 +301,7 @@ func TestStatusReflectsState(t *testing.T) {
 	n.role = Leader
 	n.currentTerm = 7
 	n.votedFor = "n2"
+	n.leaderID = "n3"
 	n.log = append(n.log, LogEntry{Term: 2}, LogEntry{Term: 4}, LogEntry{Term: 5}, LogEntry{Term: 5})
 	n.commitIndex = 3
 	n.lastApplied = 2
@@ -311,6 +312,7 @@ func TestStatusReflectsState(t *testing.T) {
 		Role:         Leader,
 		Term:         7,
 		VotedFor:     "n2",
+		LeaderID:     "n3",
 		CommitIndex:  3,
 		LastApplied:  2,
 		LastLogIndex: 4,
@@ -426,14 +428,14 @@ func TestRoleText(t *testing.T) {
 // field names and the role by name.
 func TestStatusJSON(t *testing.T) {
 	s := Status{
-		ID: "n2", Role: Leader, Term: 3, VotedFor: "n2",
+		ID: "n2", Role: Leader, Term: 3, VotedFor: "n2", LeaderID: "n2",
 		CommitIndex: 4, LastApplied: 2, LastLogIndex: 5, LastLogTerm: 3,
 	}
 	got, err := json.Marshal(s)
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = `{"id":"n2","role":"leader","term":3,"voted_for":"n2","commit_index":4,` +
+	const want = `{"id":"n2","role":"leader","term":3,"voted_for":"n2","leader_id":"n2","commit_index":4,` +
 		`"last_applied":2,"last_log_index":5,"last_log_term":3}`
 	if string(got) != want {
 		t.Errorf("json.Marshal(Status) =\n%s\nwant\n%s", got, want)

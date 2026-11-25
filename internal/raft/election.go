@@ -207,6 +207,7 @@ func (n *Node) becomeFollower() {
 // must be running.
 func (n *Node) becomeLeader() {
 	n.role = Leader
+	n.leaderID = n.id
 	n.nextIndex = make(map[string]int, len(n.peers))
 	n.matchIndex = make(map[string]int, len(n.peers))
 	for _, p := range n.peers {

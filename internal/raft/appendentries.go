@@ -41,7 +41,8 @@ import (
 //
 // The entries are copied into the node's log, so the caller may reuse
 // args.Entries (Command bytes are shared; commands are never modified).
-// Nothing is applied to the state machine until the apply loop (#8).
+// Raising commitIndex wakes the apply loop (apply.go), which applies the
+// newly committed entries on its own goroutine, not under this call.
 //
 // A raised currentTerm is saved through the Persister before the reply is
 // returned, as for RequestVote (DECISIONS.md D008). If the save fails the
@@ -110,6 +111,8 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 			"term", n.currentTerm, "role", n.role.String(), "leader", args.LeaderID)
 	}
 
+	n.leaderID = args.LeaderID
+
 	// Followers (Figure 2): the leader of the current term is alive, so do
 	// not start an election. This happens before the log check below: a
 	// follower whose log does not match is still hearing from a live
@@ -141,7 +144,7 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 	// committed here too.
 	lastNew := args.PrevLogIndex + len(args.Entries)
 	if c := min(args.LeaderCommit, lastNew); c > n.commitIndex {
-		n.commitIndex = c
+		n.setCommitIndex(c)
 	}
 	return AppendEntriesReply{Term: n.currentTerm, Success: true}
 }

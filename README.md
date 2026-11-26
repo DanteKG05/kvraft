@@ -40,7 +40,7 @@ client ──HTTP──▶ node (leader)
 | Package | Responsibility |
 |---|---|
 | `internal/store` | Deterministic in-memory state machine (the thing being replicated), changed only by applying committed commands, and the encoding of its put/delete commands |
-| `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: leader election, log replication and applying committed entries are done; persistence is next)* |
+| `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: leader election, log replication and applying committed entries are done; a file-backed persister for term and vote exists; persisting the log is next)* |
 | `internal/transport` | RPC between nodes: an in-memory network for tests that can partition, drop and delay messages *(a multi-process transport is planned)* |
 | `internal/fakeclock` | Manually advanced clock, so tests fire election timeouts one at a time instead of sleeping |
 | `cmd/kvraft` | Node binary + client-facing HTTP API (`/kv/{key}`, `/status`): writes are proposed to the leader's log and answered once applied |

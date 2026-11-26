@@ -172,7 +172,8 @@ type Config struct {
 	// Persister stores currentTerm and votedFor. Required, with no default:
 	// a node that silently fell back to memory could lose its vote in a
 	// crash and vote twice in one term (DECISIONS.md D008). Tests and
-	// single-process simulations use a *MemoryPersister.
+	// single-process simulations use a *MemoryPersister, and a node that must
+	// survive a crash uses a *FilePersister (D015).
 	Persister Persister
 	// Clock drives timeouts. Optional: nil means SystemClock{}. Tests
 	// inject a fake.

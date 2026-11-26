@@ -51,9 +51,10 @@ func main() {
 // an RPC (noPeers) until the multi-process transport (#14).
 //
 // Its term and vote are kept in memory on purpose: Config.Persister is
-// required with no default (DECISIONS.md D008), and until the durable
-// Persister lands in M3 a node with no peers has no vote that another
-// node could rely on.
+// required with no default (DECISIONS.md D008), and a node with no peers
+// has no vote that another node could rely on. raft.FilePersister (D015)
+// exists, but the binary does not use it until its log is persisted too
+// (M3) and a restarted node can therefore rejoin a cluster.
 func newSingleNode(id string, clock raft.Clock, sm raft.StateMachine) (*raft.Node, error) {
 	return raft.NewNode(raft.Config{
 		ID:           id,

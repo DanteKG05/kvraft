@@ -18,7 +18,8 @@ import (
 // persistence is the rest of M3.
 
 // PersistentState is the part of Figure 2's "persistent state on all
-// servers" that is a small, fixed-size record: currentTerm and votedFor.
+// servers" that is a small record that is rewritten as a whole: currentTerm
+// and votedFor.
 // Both must reach stable storage before the node answers an RPC, otherwise
 // a node that crashes and restarts could vote twice in the same term
 // (§5.2: "each server will vote for at most one candidate in a given term").
@@ -40,8 +41,9 @@ type PersistentState struct {
 //
 // A Node calls SaveState with its mutex held, before it replies to the RPC
 // that changed the state, and only changes its in-memory state if
-// SaveState succeeded. Implementations must therefore be quick and must
-// not call back into the Node.
+// SaveState succeeded. Implementations should be fast, since their cost is
+// paid with the node's mutex held (a durable one pays for its fsyncs there,
+// D015), and must not call back into the Node.
 type Persister interface {
 	// SaveState replaces the stored state with s. When SaveState returns
 	// nil, s must survive a crash of the process (for an on-disk
@@ -180,9 +182,11 @@ func NewFilePersister(path string) *FilePersister {
 
 // SaveState durably replaces the stored state with s. If it returns an
 // error the file holds the previous record or, if the failure came after
-// the rename (the directory fsync), possibly s; a node that treats the save
-// as failed and keeps its old state is safe either way (D015).
-func (p *FilePersister) SaveState(s PersistentState) (err error) {
+// the rename (the directory fsync), possibly s. Either is safe for a node
+// that treats the save as failed and keeps its old state: it refuses the
+// vote, and after a crash it may remember a vote it never granted, which
+// only makes it refuse more (D015).
+func (p *FilePersister) SaveState(s PersistentState) error {
 	data, err := encodeState(s)
 	if err != nil {
 		return err
@@ -195,15 +199,20 @@ func (p *FilePersister) SaveState(s PersistentState) (err error) {
 	if err != nil {
 		return fmt.Errorf("raft: saving state: %w", err)
 	}
-	// Until the rename succeeds, a failure removes the temporary file so
-	// that a half-written one does not stay behind.
+	// Until the rename succeeds, a failure closes and removes the temporary
+	// file so that a half-written one does not stay behind. A second Close
+	// after the successful one below only returns an error, which is ignored.
 	renamed := false
 	defer func() {
 		if !renamed {
-			_ = tmp.Close() // already closed on the normal path; the error is irrelevant
+			_ = tmp.Close()
 			_ = os.Remove(tmpPath)
 		}
 	}()
+	// O_TRUNC keeps the mode of a leftover file from a crash; set it again.
+	if err := tmp.Chmod(0o600); err != nil {
+		return fmt.Errorf("raft: saving state: %w", err)
+	}
 	if _, err := tmp.Write(data); err != nil {
 		return fmt.Errorf("raft: saving state: %w", err)
 	}

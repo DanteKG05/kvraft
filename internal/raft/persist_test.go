@@ -207,6 +207,41 @@ func TestFilePersisterFailedSaveKeepsOldRecord(t *testing.T) {
 	}
 }
 
+// TestFilePersisterRenameFailureRemovesTempFile makes the rename fail (the
+// real path is a non-empty directory) after the temporary file was written
+// and synced: SaveState must report it and not leave the temporary file.
+func TestFilePersisterRenameFailureRemovesTempFile(t *testing.T) {
+	p := NewFilePersister(statePath(t))
+	if err := os.MkdirAll(filepath.Join(p.path, "inner"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.SaveState(PersistentState{CurrentTerm: 1}); err == nil {
+		t.Fatal("SaveState succeeded although the destination is a non-empty directory")
+	}
+	if _, err := os.Stat(p.path + ".tmp"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("temporary file left behind after a failed rename: %v", err)
+	}
+}
+
+// TestFilePersisterLeftoverTempFileMode: a leftover temporary file with
+// looser permissions does not carry them to the real file.
+func TestFilePersisterLeftoverTempFileMode(t *testing.T) {
+	p := NewFilePersister(statePath(t))
+	if err := os.WriteFile(p.path+".tmp", []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.SaveState(PersistentState{CurrentTerm: 1}); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(p.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := fi.Mode().Perm(); mode != 0o600 {
+		t.Errorf("state file mode = %v, want 0600", mode)
+	}
+}
+
 func TestFilePersisterMissingDirectory(t *testing.T) {
 	p := NewFilePersister(filepath.Join(t.TempDir(), "no-such-dir", "state"))
 	if err := p.SaveState(PersistentState{CurrentTerm: 1}); err == nil {
@@ -272,6 +307,10 @@ func TestFilePersisterConcurrentSaves(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	// All saves share one temporary name; the mutex is what keeps them apart.
+	if _, err := os.Stat(p.path + ".tmp"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("temporary file left behind after concurrent saves: %v", err)
+	}
 }
 
 // TestFilePersisterRestartKeepsVote is TestRestartKeepsVote over a file:

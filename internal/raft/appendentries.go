@@ -48,7 +48,11 @@ import (
 // returned, as for RequestVote (DECISIONS.md D008). If the save fails the
 // node changes nothing, does not reset its election timer, and replies
 // with its old term and Success false; the leader ignores a reply with a
-// lower term. The log itself is kept in memory only until M3 (D011).
+// lower term. Rules 3 and 4's change to the log is saved the same way,
+// before the log changes and before the reply (D016): if that save fails
+// the log and commitIndex are unchanged and the reply is Success false,
+// which the leader treats like a log mismatch. The term is already saved by
+// then, and stays.
 //
 // Malformed requests are rejected without any state change, not even
 // adopting their term: an empty LeaderID, a LeaderID that is not one of
@@ -133,7 +137,7 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 
 	// Receiver rules 3 and 4 (§5.3).
 	if err := n.mergeEntries(args.PrevLogIndex, args.Entries); err != nil {
-		n.logger.Error("rejecting AppendEntries: entries conflict with a committed entry",
+		n.logger.Error("rejecting AppendEntries: entries not stored",
 			"term", n.currentTerm, "role", n.role.String(), "leader", args.LeaderID,
 			"prev_log_index", args.PrevLogIndex, "entries", len(args.Entries), "err", err)
 		return AppendEntriesReply{Term: n.currentTerm}
@@ -158,6 +162,8 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 //
 // If the first conflict is at or below commitIndex, mergeEntries changes
 // nothing and returns an error: a committed entry is never deleted. The
+// change is saved through the Persister before n.log is touched; if the
+// save fails, mergeEntries changes nothing and returns the error (D016). The
 // caller must have checked that the log matches at prevIndex (receiver
 // rule 2) and must hold n.mu.
 func (n *Node) mergeEntries(prevIndex int, entries []LogEntry) error {
@@ -173,17 +179,28 @@ func (n *Node) mergeEntries(prevIndex int, entries []LogEntry) error {
 		return nil // every entry is already in the log
 	}
 
+	index := prevIndex + 1 + i
+	conflict := index <= n.lastLogIndex()
+	if conflict && index <= n.commitIndex {
+		// Rule 3: a conflict, which by the Log Matching Property (§5.3) means
+		// this entry and everything after it differ from the leader's log,
+		// but a committed entry is never deleted.
+		return fmt.Errorf("entry %d has term %d but the leader sent term %d, and commitIndex is %d",
+			index, n.termAt(index), entries[i].Term, n.commitIndex)
+	}
+	// Save before changing n.log: the reply that follows tells the leader
+	// this node holds the entries (Figure 2: persistent state is on stable
+	// storage before responding to RPCs). The Persister deletes everything
+	// from index on and stores the entries there, which for a pure append
+	// deletes nothing.
+	if err := n.persister.AppendEntries(index, entries[i:]); err != nil {
+		return fmt.Errorf("saving entries from index %d: %w", index, err)
+	}
+
 	// Slicing at index works because log[i] is the entry at index i
 	// (DECISIONS.md D005).
-	index := prevIndex + 1 + i
 	kept := n.log[:index]
-	if index <= n.lastLogIndex() {
-		// Rule 3: a conflict. By the Log Matching Property (§5.3) this
-		// entry and everything after it differ from the leader's log.
-		if index <= n.commitIndex {
-			return fmt.Errorf("entry %d has term %d but the leader sent term %d, and commitIndex is %d",
-				index, n.termAt(index), entries[i].Term, n.commitIndex)
-		}
+	if conflict {
 		n.logger.Info("deleting conflicting log entries",
 			"term", n.currentTerm, "role", n.role.String(),
 			"from_index", index, "last_log_index", n.lastLogIndex(),

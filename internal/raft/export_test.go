@@ -27,3 +27,16 @@ func (n *Node) Log() []LogEntry {
 	copy(out, n.log[1:])
 	return out
 }
+
+// StoredLog returns the log entries n's Persister holds, in the form Log
+// uses. Cluster tests compare it with Log: the two must always be equal
+// (DECISIONS.md D016).
+func (n *Node) StoredLog() []LogEntry {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out, err := n.persister.LoadLog()
+	if err != nil {
+		panic(err)
+	}
+	return out
+}

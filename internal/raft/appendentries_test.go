@@ -640,6 +640,7 @@ func TestAppendEntriesLogRules(t *testing.T) {
 			if p.saves != 0 {
 				t.Errorf("SaveState called %d times, want 0 (term and vote do not change)", p.saves)
 			}
+			checkStoredEqualsLog(t, n)
 		})
 	}
 }
@@ -704,7 +705,7 @@ func TestAppendEntriesTruncationKeepsOldSlices(t *testing.T) {
 	n, _ := newNodeWithState(t, nodeState{term: 5, role: Follower})
 	n.mu.Lock()
 	n.log = make([]LogEntry, 1, 8) // spare capacity, so an in-place write is possible
-	n.log = append(n.log, own(1, 2, 2)...)
+	seedLog(t, n, own(1, 2, 2)...)
 	held := n.log[2:4] // what an in-flight request from this node might carry
 	n.mu.Unlock()
 

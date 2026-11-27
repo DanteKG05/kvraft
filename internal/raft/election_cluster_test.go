@@ -218,6 +218,9 @@ func (c *cluster) fireNext() {
 //     index, no node ever commits a different entry there (§5.4.3). This is
 //     checked on the committed prefix of every log; apply_cluster_test.go
 //     checks what reached the state machines.
+//
+// It also checks that every node's Persister holds exactly the node's log,
+// since a restarted node resumes from the Persister (DECISIONS.md D016).
 func (c *cluster) settle() {
 	c.t.Helper()
 	for _, id := range c.ids {
@@ -226,6 +229,11 @@ func (c *cluster) settle() {
 	for _, id := range c.ids {
 		s := c.nodes[id].Status()
 		log := c.nodes[id].Log()
+		if stored := c.nodes[id].StoredLog(); len(stored) != len(log) || !slices.EqualFunc(stored, log, func(a, b raft.LogEntry) bool {
+			return a.Term == b.Term && bytes.Equal(a.Command, b.Command)
+		}) {
+			c.t.Fatalf("%s: stored log %v differs from its log %v", id, stored, log)
+		}
 		for i := 1; i <= s.CommitIndex; i++ {
 			e := log[i-1]
 			first, ok := c.committed[i]

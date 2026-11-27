@@ -38,7 +38,7 @@ func newPassiveNode(t *testing.T, id string, peers []string, term int, logTerms 
 		t.Fatal(err)
 	}
 	for _, term := range logTerms {
-		n.log = append(n.log, LogEntry{Term: term})
+		seedLog(t, n, LogEntry{Term: term})
 	}
 	return n
 }
@@ -73,7 +73,7 @@ func startLeaderWithLog(t *testing.T, peers []string, tr *scriptedTransport, ter
 		t.Fatal(err)
 	}
 	for _, lt := range logTerms {
-		n.log = append(n.log, LogEntry{Term: lt, Command: []byte(fmt.Sprintf("L%d", len(n.log)))})
+		seedLog(t, n, LogEntry{Term: lt, Command: []byte(fmt.Sprintf("L%d", len(n.log)))})
 	}
 	n.commitIndex = commitIndex
 	n.mu.Unlock()

@@ -60,6 +60,19 @@ func validConfig() Config {
 	}
 }
 
+// seedLog appends entries to n's log the way a node that had stored them
+// would hold them: in n.log and in its Persister, so the two stay equal
+// (Node.log). Tests that put entries in a node directly must use it, since
+// the Persister rejects a write that leaves a gap after what it holds. The
+// caller must hold n.mu.
+func seedLog(t *testing.T, n *Node, entries ...LogEntry) {
+	t.Helper()
+	if err := n.persister.AppendEntries(n.lastLogIndex()+1, entries); err != nil {
+		t.Fatal(err)
+	}
+	n.log = append(n.log, entries...)
+}
+
 func newTestNode(t *testing.T, id string, peers []string) *Node {
 	t.Helper()
 	cfg := validConfig()
@@ -302,7 +315,7 @@ func TestStatusReflectsState(t *testing.T) {
 	n.currentTerm = 7
 	n.votedFor = "n2"
 	n.leaderID = "n3"
-	n.log = append(n.log, LogEntry{Term: 2}, LogEntry{Term: 4}, LogEntry{Term: 5}, LogEntry{Term: 5})
+	seedLog(t, n, LogEntry{Term: 2}, LogEntry{Term: 4}, LogEntry{Term: 5}, LogEntry{Term: 5})
 	n.commitIndex = 3
 	n.lastApplied = 2
 	n.mu.Unlock()
@@ -343,7 +356,7 @@ func TestLastLogIndexAndTerm(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			n := newTestNode(t, "n1", []string{"n2", "n3"})
 			n.mu.Lock()
-			n.log = append(n.log, tt.entries...)
+			seedLog(t, n, tt.entries...)
 			n.mu.Unlock()
 
 			s := n.Status()
@@ -372,7 +385,7 @@ func TestStatusConcurrent(t *testing.T) {
 	for j := 0; j < 100; j++ {
 		n.mu.Lock()
 		n.currentTerm++
-		n.log = append(n.log, LogEntry{Term: n.currentTerm})
+		seedLog(t, n, LogEntry{Term: n.currentTerm})
 		n.mu.Unlock()
 	}
 	wg.Wait()

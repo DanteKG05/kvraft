@@ -235,7 +235,7 @@ func TestLeaderInitializesNextIndexFromLog(t *testing.T) {
 	if err := n.setTermAndVote(2, ""); err != nil {
 		t.Fatal(err)
 	}
-	n.log = append(n.log, LogEntry{Term: 1}, LogEntry{Term: 2})
+	seedLog(t, n, LogEntry{Term: 1}, LogEntry{Term: 2})
 	n.mu.Unlock()
 	fire(t, n, clock)
 	n.mu.Lock()

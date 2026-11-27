@@ -53,8 +53,9 @@ func main() {
 // Its term and vote are kept in memory on purpose: Config.Persister is
 // required with no default (DECISIONS.md D008), and a node with no peers
 // has no vote that another node could rely on. raft.FilePersister (D015)
-// exists, but the binary does not use it until its log is persisted too
-// (M3) and a restarted node can therefore rejoin a cluster.
+// exists, but it cannot store the log yet (D016), so a node over it would
+// refuse every proposal; the binary uses it once the log file exists and a
+// restarted node can therefore rejoin a cluster.
 func newSingleNode(id string, clock raft.Clock, sm raft.StateMachine) (*raft.Node, error) {
 	return raft.NewNode(raft.Config{
 		ID:           id,

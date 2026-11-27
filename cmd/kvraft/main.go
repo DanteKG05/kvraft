@@ -199,8 +199,10 @@ func (a *api) notLeader(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if st.LeaderID == st.ID {
-		// It thinks it leads but would not take the write: it is stopped.
-		http.Error(w, "this node is not accepting writes", http.StatusServiceUnavailable)
+		// It thinks it leads but would not take the write: it is stopped, or
+		// it could not save the entry (raft.Node.Propose, DECISIONS.md D016).
+		// Redirecting to itself would loop, so the client retries instead.
+		http.Error(w, "this node is not accepting writes (stopped or storage error), retry", http.StatusServiceUnavailable)
 		return
 	}
 	base, ok := a.addrs[st.LeaderID]

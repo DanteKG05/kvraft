@@ -161,10 +161,13 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 // unchanged, including any entries after them.
 //
 // If the first conflict is at or below commitIndex, mergeEntries changes
-// nothing and returns an error: a committed entry is never deleted. The
-// change is saved through the Persister before n.log is touched; if the
-// save fails, mergeEntries changes nothing and returns the error (D016). The
-// caller must have checked that the log matches at prevIndex (receiver
+// nothing and returns an error: a committed entry is never deleted.
+//
+// The change is saved through the Persister before n.log is touched; if
+// the save fails, mergeEntries changes nothing and returns the error
+// (D016).
+//
+// The caller must have checked that the log matches at prevIndex (receiver
 // rule 2) and must hold n.mu.
 func (n *Node) mergeEntries(prevIndex int, entries []LogEntry) error {
 	// Find the first entry the log does not already have.

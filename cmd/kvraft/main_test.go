@@ -160,7 +160,7 @@ func TestHTTPWriteFailures(t *testing.T) {
 			wantCode: http.StatusServiceUnavailable,
 		},
 		{
-			name:     "refused although the node names itself leader",
+			name:     "refused although the node names itself leader (stopped, or its entry could not be saved)",
 			node:     &stubNode{status: raft.Status{ID: "n1", LeaderID: "n1"}},
 			wantCode: http.StatusServiceUnavailable,
 		},

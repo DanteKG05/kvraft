@@ -326,8 +326,8 @@ func (p *FilePersister) LoadState() (PersistentState, error) {
 var errLogNotDurable = errors.New("raft: FilePersister cannot store the log yet")
 
 // AppendEntries always fails with errLogNotDurable; see the FilePersister
-// doc.
-func (p *FilePersister) AppendEntries(from int, entries []LogEntry) error {
+// doc. Both this and errLogNotDurable go away when the log file lands.
+func (p *FilePersister) AppendEntries(_ int, _ []LogEntry) error {
 	return errLogNotDurable
 }
 

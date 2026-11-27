@@ -12,16 +12,36 @@ import (
 
 // recordingPersister is a MemoryPersister that counts saves, so tests can
 // check that the node saves exactly when its persistent state changes. If
-// fail is set, SaveState returns it and stores nothing.
+// fail is set, SaveState returns it and stores nothing; failLog does the
+// same for AppendEntries.
 //
-// saves and fail are not locked: the Node only calls SaveState with its
-// mutex held, and tests read or set them only while no handler is running
-// (before the calls, or after wg.Wait). A test that calls SaveState
-// concurrently without a Node must add its own lock.
+// The fields are not locked: the Node only calls SaveState and
+// AppendEntries with its mutex held, and tests read or set them only while
+// no handler is running (before the calls, or after wg.Wait). A test that
+// calls them concurrently without a Node must add its own lock.
 type recordingPersister struct {
 	MemoryPersister
-	saves int
-	fail  error
+	saves    int
+	fail     error
+	logSaves []logSave // every successful AppendEntries, in order
+	failLog  error
+}
+
+// logSave is one AppendEntries call a recordingPersister accepted.
+type logSave struct {
+	from    int
+	entries []LogEntry
+}
+
+func (p *recordingPersister) AppendEntries(from int, entries []LogEntry) error {
+	if p.failLog != nil {
+		return p.failLog
+	}
+	if err := p.MemoryPersister.AppendEntries(from, entries); err != nil {
+		return err
+	}
+	p.logSaves = append(p.logSaves, logSave{from: from, entries: cloneEntries(entries)})
+	return nil
 }
 
 func (p *recordingPersister) SaveState(s PersistentState) error {
@@ -39,6 +59,8 @@ func (loadFailPersister) SaveState(PersistentState) error { return nil }
 func (loadFailPersister) LoadState() (PersistentState, error) {
 	return PersistentState{}, errors.New("disk on fire")
 }
+func (loadFailPersister) AppendEntries(int, []LogEntry) error { return nil }
+func (loadFailPersister) LoadLog() ([]LogEntry, error)        { return nil, nil }
 
 var _ Persister = (*recordingPersister)(nil)
 
@@ -66,6 +88,13 @@ func newNodeWithState(t *testing.T, s nodeState) (*Node, *recordingPersister) {
 	if err := p.MemoryPersister.SaveState(PersistentState{CurrentTerm: s.term, VotedFor: s.votedFor}); err != nil {
 		t.Fatal(err)
 	}
+	seeded := make([]LogEntry, len(s.logTerms))
+	for i, term := range s.logTerms {
+		seeded[i] = LogEntry{Term: term}
+	}
+	if err := p.MemoryPersister.AppendEntries(1, seeded); err != nil {
+		t.Fatal(err)
+	}
 	cfg := validConfig()
 	cfg.Peers = []string{"n2", "n3", "n4", "n5"}
 	cfg.Persister = p
@@ -79,9 +108,6 @@ func newNodeWithState(t *testing.T, s nodeState) (*Node, *recordingPersister) {
 	if s.role == Leader {
 		n.nextIndex = map[string]int{"n2": 1}
 		n.matchIndex = map[string]int{"n2": 0}
-	}
-	for _, term := range s.logTerms {
-		n.log = append(n.log, LogEntry{Term: term})
 	}
 	n.commitIndex = s.commitIndex
 	n.mu.Unlock()

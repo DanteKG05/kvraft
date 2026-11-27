@@ -110,7 +110,9 @@ type Node struct {
 	// to be on stable storage before responding to RPCs. currentTerm and
 	// votedFor are saved through persister (see setTermAndVote) and only
 	// change here once the save succeeded, so they always equal the last
-	// saved PersistentState. The log is kept in memory only until M3.
+	// saved PersistentState. The log is saved through persister.AppendEntries
+	// before n.log changes (Propose, mergeEntries), so n.log[1:] always equals
+	// the stored log (D016).
 
 	// currentTerm is the latest term this node has seen, starting at 0 and
 	// increasing monotonically.
@@ -211,17 +213,19 @@ type Config struct {
 const DefaultElectionTimeout = 150 * time.Millisecond
 
 // NewNode returns a node that starts, like every Raft server, as a follower
-// with an empty log (§5.2). Its currentTerm and votedFor are the ones
-// cfg.Persister last saved: term 0 and no vote for a new Persister, or the
-// state of an earlier node that used the same Persister, which is how a
-// restarted node keeps the vote it already cast (§5.2).
+// (§5.2). Its currentTerm, votedFor and log are the ones cfg.Persister last
+// saved: term 0, no vote and an empty log for a new Persister, or the state
+// of an earlier node that used the same Persister, which is how a restarted
+// node keeps the vote it already cast (§5.2) and the entries it
+// acknowledged (§5.3, §5.4.1). commitIndex and lastApplied are volatile and
+// start at 0 (Figure 2).
 //
 // NewNode validates cfg as documented on each Config field and returns an
 // error naming the first invalid field (e.g. "Config.Transport"). A typed
 // nil pointer wrapped in a non-nil interface (for example a nil
 // *MyTransport) is not detected. It also returns an error if the Persister
-// fails to load or holds an impossible state (a negative term, or a vote in
-// term 0).
+// fails to load or holds an impossible state (a negative term, a vote in
+// term 0, or a log whose terms are below 1, decrease, or exceed the term).
 //
 // NewNode does not start any goroutines or timers; call Start for that.
 func NewNode(cfg Config) (*Node, error) {
@@ -277,6 +281,14 @@ func NewNode(cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("raft: loaded persistent state has a vote for %q in term 0", ps.VotedFor)
 	}
 
+	entries, err := cfg.Persister.LoadLog()
+	if err != nil {
+		return nil, fmt.Errorf("raft: loading log: %w", err)
+	}
+	if err := checkStoredLog(entries, ps.CurrentTerm); err != nil {
+		return nil, fmt.Errorf("raft: loaded log is corrupt: %w", err)
+	}
+
 	return &Node{
 		id:                cfg.ID,
 		peers:             append([]string(nil), cfg.Peers...),
@@ -292,8 +304,32 @@ func NewNode(cfg Config) (*Node, error) {
 		progress:          make(chan struct{}),
 		currentTerm:       ps.CurrentTerm,
 		votedFor:          ps.VotedFor,
-		log:               []LogEntry{{Term: 0}}, // sentinel at index 0, see Node.log
+		// The sentinel at index 0 (see Node.log), then the stored entries.
+		log: append([]LogEntry{{Term: 0}}, entries...),
 	}, nil
+}
+
+// checkStoredLog returns an error if entries, a log read from a Persister,
+// could not have been written by a node whose stored term is currentTerm.
+// A node only stores entries from a leader's log, whose terms start at 1 and
+// never decrease (§5.3), and only after it has saved the entry's term as its
+// own or a lower one, so a log that breaks either rule is corrupt. Starting
+// from one would break the election restriction (§5.4.1), which relies on a
+// log ending in its highest term.
+func checkStoredLog(entries []LogEntry, currentTerm int) error {
+	prev := 1
+	for i, e := range entries {
+		switch {
+		case e.Term < 1:
+			return fmt.Errorf("entry %d has term %d", i+1, e.Term)
+		case e.Term < prev:
+			return fmt.Errorf("entry %d has term %d after an entry of term %d", i+1, e.Term, prev)
+		case e.Term > currentTerm:
+			return fmt.Errorf("entry %d has term %d, above the stored term %d", i+1, e.Term, currentTerm)
+		}
+		prev = e.Term
+	}
+	return nil
 }
 
 // withDefaults returns a copy of c with every unset optional field replaced

@@ -28,8 +28,13 @@ import (
 // entry as ErrEntryReplaced. In a single-node cluster the entry is
 // committed before Propose returns.
 //
-// Propose copies command, so the caller may reuse it. The log is kept in
-// memory only until M3 (DECISIONS.md D011). Propose is safe for
+// The entry is saved through the Persister before it joins the log and before
+// any AppendEntries carries it: the leader's own copy counts towards the
+// majority (advanceCommitIndex), so it must survive a crash first. If the
+// save fails Propose changes nothing and returns ok false, exactly as on a
+// node that is not the leader (DECISIONS.md D016).
+//
+// Propose copies command, so the caller may reuse it. Propose is safe for
 // concurrent use.
 func (n *Node) Propose(command []byte) (index, term int, ok bool) {
 	n.mu.Lock()
@@ -37,7 +42,13 @@ func (n *Node) Propose(command []byte) (index, term int, ok bool) {
 	if !n.running() || n.role != Leader {
 		return 0, 0, false
 	}
-	n.log = append(n.log, LogEntry{Term: n.currentTerm, Command: bytes.Clone(command)})
+	entry := LogEntry{Term: n.currentTerm, Command: bytes.Clone(command)}
+	if err := n.persister.AppendEntries(n.lastLogIndex()+1, []LogEntry{entry}); err != nil {
+		n.logger.Error("rejecting proposal: could not persist entry",
+			"term", n.currentTerm, "role", n.role.String(), "index", n.lastLogIndex()+1, "err", err)
+		return 0, 0, false
+	}
+	n.log = append(n.log, entry)
 	index, term = n.lastLogIndex(), n.currentTerm
 	n.logger.Debug("proposed entry", "term", n.currentTerm, "role", n.role.String(), "index", index)
 	// The leader's own copy counts towards a majority, so in a single-node

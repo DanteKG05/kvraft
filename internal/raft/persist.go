@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,9 +14,11 @@ import (
 )
 
 // This file holds the Persister dependency and its two implementations:
-// MemoryPersister for tests and simulated restarts, and FilePersister, which
-// keeps currentTerm and votedFor on disk (DECISIONS.md D008, D015). Log
-// persistence is the rest of M3.
+// MemoryPersister for tests and simulated restarts, which keeps everything
+// in memory, and FilePersister, which keeps currentTerm and votedFor on disk
+// (DECISIONS.md D008, D015). Neither stores the log durably yet: the log
+// methods are in place (D016) and a log file for FilePersister is the rest
+// of M3.
 
 // PersistentState is the part of Figure 2's "persistent state on all
 // servers" that is a small record that is rewritten as a whole: currentTerm
@@ -25,9 +28,9 @@ import (
 // (§5.2: "each server will vote for at most one candidate in a given term").
 //
 // The third piece of persistent state, the log, is not here. It grows
-// entry by entry and is truncated on conflicts, so M3 will persist it
-// incrementally rather than rewriting it with every term or vote change;
-// see DECISIONS.md D008.
+// entry by entry and is truncated on conflicts, so it is persisted
+// incrementally through Persister.AppendEntries rather than rewritten with
+// every term or vote change; see DECISIONS.md D008 and D016.
 type PersistentState struct {
 	// CurrentTerm is the node's currentTerm.
 	CurrentTerm int
@@ -36,14 +39,16 @@ type PersistentState struct {
 	VotedFor string
 }
 
-// Persister keeps a node's PersistentState on stable storage, so that a
-// restarted node resumes from the term and vote it last saved.
+// Persister keeps a node's persistent state (Figure 2) on stable storage, so
+// that a restarted node resumes from the term, vote and log it last saved:
+// currentTerm and votedFor as one small record (SaveState, LoadState) and
+// the log as a sequence of incremental writes (AppendEntries, LoadLog).
 //
-// A Node calls SaveState with its mutex held, before it replies to the RPC
-// that changed the state, and only changes its in-memory state if
-// SaveState succeeded. Implementations should be fast, since their cost is
-// paid with the node's mutex held (a durable one pays for its fsyncs there,
-// D015), and must not call back into the Node.
+// A Node calls SaveState and AppendEntries with its mutex held, before it
+// replies to the RPC that changed the state, and only changes its in-memory
+// state if the call succeeded. Implementations should be fast, since their
+// cost is paid with the node's mutex held (a durable one pays for its
+// fsyncs there, D015), and must not call back into the Node.
 type Persister interface {
 	// SaveState replaces the stored state with s. When SaveState returns
 	// nil, s must survive a crash of the process (for an on-disk
@@ -52,18 +57,51 @@ type Persister interface {
 	// LoadState returns the most recently saved state, or the zero
 	// PersistentState (term 0, no vote) if nothing has been saved yet.
 	LoadState() (PersistentState, error)
+
+	// AppendEntries deletes the stored log entries at index from and after,
+	// then stores entries as the entries at index from, from+1, and so on.
+	// Indices are the paper's (D005): the first entry is at index 1, and
+	// the sentinel at index 0 is never stored. from must be between 1 and
+	// one past the last stored index, so the stored log never has a gap;
+	// with no entries the call only truncates. When it returns nil the
+	// entries must survive a crash of the process; when it returns an error
+	// the stored log is unchanged (an on-disk implementation that cannot
+	// promise that must say what it does promise). It must copy entries,
+	// including their commands: the caller keeps using them.
+	AppendEntries(from int, entries []LogEntry) error
+	// LoadLog returns every stored log entry in order, the first at index 1,
+	// or no entries if nothing has been stored. The caller may keep and
+	// modify the result; it shares nothing with the Persister.
+	LoadLog() ([]LogEntry, error)
 }
 
-// MemoryPersister is a Persister that keeps the state in memory. It does
-// not survive a process crash, so it is only for tests and for simulated
-// restarts within one process (build a new Node with the same
-// MemoryPersister). FilePersister is the durable implementation.
+// cloneEntries returns a copy of entries that shares no memory with it,
+// commands included. A Persister uses it so that what it stores and what it
+// hands out cannot be changed by its callers.
+func cloneEntries(entries []LogEntry) []LogEntry {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]LogEntry, len(entries))
+	for i, e := range entries {
+		out[i] = LogEntry{Term: e.Term, Command: bytes.Clone(e.Command)}
+	}
+	return out
+}
+
+// MemoryPersister is a Persister that keeps the state and the log in memory.
+// It does not survive a process crash, so it is only for tests and for
+// simulated restarts within one process (build a new Node with the same
+// MemoryPersister). FilePersister is the durable implementation of the
+// term and vote.
 //
 // The zero value is ready to use. A MemoryPersister is safe for concurrent
 // use.
 type MemoryPersister struct {
 	mu    sync.Mutex
 	state PersistentState
+	// log holds the entries from index 1: log[i] is the entry at index i+1.
+	log []LogEntry
 }
 
 // SaveState stores s. It never fails.
@@ -80,6 +118,27 @@ func (p *MemoryPersister) LoadState() (PersistentState, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.state, nil
+}
+
+// AppendEntries implements Persister. It fails, and changes nothing, if from
+// is below 1 or leaves a gap after the last stored entry.
+func (p *MemoryPersister) AppendEntries(from int, entries []LogEntry) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if from < 1 || from > len(p.log)+1 {
+		return fmt.Errorf("raft: cannot store entries from index %d: the stored log has %d entries", from, len(p.log))
+	}
+	// p.log is this persister's own array (every entry went through
+	// cloneEntries), so cutting it back and appending in place is safe.
+	p.log = append(p.log[:from-1], cloneEntries(entries)...)
+	return nil
+}
+
+// LoadLog returns a copy of the stored entries.
+func (p *MemoryPersister) LoadLog() ([]LogEntry, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return cloneEntries(p.log), nil
 }
 
 // File format of a FilePersister, all integers big-endian (D015):
@@ -163,6 +222,15 @@ func decodeState(b []byte) (PersistentState, error) {
 // rename itself durable before SaveState returns. A leftover temporary
 // file from a crash is ignored by LoadState and overwritten by the next
 // SaveState.
+//
+// FilePersister does not store the log yet (D016). Its AppendEntries fails
+// with errLogNotDurable, and a node over it therefore cannot accept an
+// entry: it can still elect leaders and vote, but a leader's Propose returns
+// ok false and a follower answers every AppendEntries that carries entries
+// with Success false. That is deliberate. Keeping the log in memory instead
+// would let a restarted node vote as if its log were empty, which breaks
+// the election restriction (§5.4.1), and failing the append is the one
+// choice that cannot do harm. The log file is the next step of M3.
 //
 // The directory of the path must already exist. It assumes a POSIX
 // file system, where a directory can be fsynced. A FilePersister is safe
@@ -251,6 +319,21 @@ func (p *FilePersister) LoadState() (PersistentState, error) {
 		return PersistentState{}, fmt.Errorf("raft: loading state from %s: %w", p.path, err)
 	}
 	return s, nil
+}
+
+// errLogNotDurable is what FilePersister.AppendEntries returns until the
+// log file exists (D016).
+var errLogNotDurable = errors.New("raft: FilePersister cannot store the log yet")
+
+// AppendEntries always fails with errLogNotDurable; see the FilePersister
+// doc. Both this and errLogNotDurable go away when the log file lands.
+func (p *FilePersister) AppendEntries(_ int, _ []LogEntry) error {
+	return errLogNotDurable
+}
+
+// LoadLog returns no entries: nothing can have been stored (D016).
+func (p *FilePersister) LoadLog() ([]LogEntry, error) {
+	return nil, nil
 }
 
 // syncDir fsyncs the directory dir, making a rename or file creation in it

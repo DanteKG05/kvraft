@@ -94,6 +94,13 @@ type cluster struct {
 	// seen to have committed there, so State Machine Safety is checked
 	// across the whole run too.
 	committed map[int]raft.LogEntry
+	// opts and persisters are what restart needs to build a node again: the
+	// settings startNodes used, and the Persister each node was given.
+	opts       nodeOptions
+	persisters map[string]raft.Persister
+	// restarts counts the restarts of each node, so a restarted node's
+	// random timeouts differ from those of the node it replaces.
+	restarts map[string]int
 }
 
 // newCluster starts nodes n1..n<size> on a shared fake clock, with
@@ -116,18 +123,58 @@ func newClusterWith(t *testing.T, size int, seed uint64, sm func(id string) raft
 		gate:      &gate{},
 		leaderOf:  make(map[int]string),
 		committed: make(map[int]raft.LogEntry),
+		restarts:  make(map[string]int),
 	}
 	for i := 1; i <= size; i++ {
 		c.ids = append(c.ids, fmt.Sprintf("n%d", i))
 	}
-	c.nodes = startNodes(t, c.net, c.ids, nodeOptions{
+	c.persisters = make(map[string]raft.Persister, size)
+	c.opts = nodeOptions{
 		clock:           c.clock,
 		electionTimeout: 150 * time.Millisecond,
 		seed:            &seed,
 		wrap:            func(tr raft.Transport) raft.Transport { return gatedTransport{tr, c.gate} },
 		sm:              sm,
-	})
+		persisters:      c.persisters,
+	}
+	c.nodes = startNodes(t, c.net, c.ids, c.opts)
 	return c
+}
+
+// restart stops node id and replaces it with a new Node built over the
+// same Persister, registered on the network in its place and started, as a
+// process that crashed and came back would be (a stopped Node cannot be
+// started again, D009). The new node resumes as a follower with the term,
+// vote and log it had saved; its commit index and applied index start at 0,
+// and its random timeouts come from a stream of their own, seeded by the
+// cluster's seed and the number of times id has restarted (stream 0 is the
+// first start).
+//
+// A restarted node gets its state machine from the same constructor as the
+// first one, so a stateful state machine that the constructor returns again
+// sees the log applied from index 1 once more; nothing persists state
+// machine state yet (that is M5, snapshots).
+//
+// To keep a node down for a while, partition it before the restart and heal
+// afterwards: the stop and the start are one step in simulated time.
+func (c *cluster) restart(id string) {
+	c.t.Helper()
+	old, ok := c.nodes[id]
+	if !ok {
+		c.t.Fatalf("restart: unknown node %q", id)
+	}
+	p, ok := c.persisters[id]
+	if !ok {
+		c.t.Fatalf("restart: no Persister recorded for %q", id)
+	}
+	old.Stop()
+	c.restarts[id]++
+	n := buildNode(c.t, c.net, id, c.ids, p, c.opts, c.restarts[id])
+	c.net.Register(id, n)
+	c.nodes[id] = n
+	n.Start()
+	c.t.Cleanup(n.Stop) // Stop is idempotent, so this does not depend on startNodes' cleanup
+	c.settle()
 }
 
 // nodeOptions are the settings startNodes varies between tests.
@@ -144,46 +191,24 @@ type nodeOptions struct {
 	// sm, if set, returns the state machine of the node with the given
 	// ID; nil gives every node a state machine that discards commands.
 	sm func(id string) raft.StateMachine
+	// persisters, if non-nil, is filled with the Persister of every node,
+	// keyed by ID, so that a test can build a node again over it.
+	persisters map[string]raft.Persister
 }
 
 // startNodes builds one node per ID, each with every other ID as a peer,
 // registers it on net, starts them all, and stops them when the test
-// ends.
+// ends. Each node gets a MemoryPersister, recorded in o.persisters if that
+// is set.
 func startNodes(t *testing.T, net *transport.Network, ids []string, o nodeOptions) map[string]*raft.Node {
 	t.Helper()
 	nodes := make(map[string]*raft.Node, len(ids))
-	for i, id := range ids {
-		var peers []string
-		for _, p := range ids {
-			if p != id {
-				peers = append(peers, p)
-			}
+	for _, id := range ids {
+		var p raft.Persister = &raft.MemoryPersister{}
+		if o.persisters != nil {
+			o.persisters[id] = p
 		}
-		var tr raft.Transport = net.Endpoint(id)
-		if o.wrap != nil {
-			tr = o.wrap(tr)
-		}
-		var sm raft.StateMachine = nopStateMachine{}
-		if o.sm != nil {
-			sm = o.sm(id)
-		}
-		cfg := raft.Config{
-			ID:              id,
-			Peers:           peers,
-			Transport:       tr,
-			StateMachine:    sm,
-			Persister:       &raft.MemoryPersister{},
-			Clock:           o.clock,
-			Logger:          slog.New(slog.DiscardHandler),
-			ElectionTimeout: o.electionTimeout,
-		}
-		if o.seed != nil {
-			cfg.Rand = rand.New(rand.NewPCG(*o.seed+uint64(i), 0))
-		}
-		n, err := raft.NewNode(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
+		n := buildNode(t, net, id, ids, p, o, 0)
 		net.Register(id, n)
 		nodes[id] = n
 	}
@@ -196,6 +221,47 @@ func startNodes(t *testing.T, net *transport.Network, ids []string, o nodeOption
 		}
 	})
 	return nodes
+}
+
+// buildNode builds, without registering or starting it, the node id of a
+// cluster whose members are ids, over persister p. If o.seed is set, the
+// node's Rand is seeded with *o.seed plus the node's position in ids, on a
+// PCG stream numbered by restarts: 0 for a node's first start (what
+// startNodes uses), a different one after each restart.
+func buildNode(t *testing.T, net *transport.Network, id string, ids []string, p raft.Persister, o nodeOptions, restarts int) *raft.Node {
+	t.Helper()
+	var peers []string
+	for _, other := range ids {
+		if other != id {
+			peers = append(peers, other)
+		}
+	}
+	var tr raft.Transport = net.Endpoint(id)
+	if o.wrap != nil {
+		tr = o.wrap(tr)
+	}
+	var sm raft.StateMachine = nopStateMachine{}
+	if o.sm != nil {
+		sm = o.sm(id)
+	}
+	cfg := raft.Config{
+		ID:              id,
+		Peers:           peers,
+		Transport:       tr,
+		StateMachine:    sm,
+		Persister:       p,
+		Clock:           o.clock,
+		Logger:          slog.New(slog.DiscardHandler),
+		ElectionTimeout: o.electionTimeout,
+	}
+	if o.seed != nil {
+		cfg.Rand = rand.New(rand.NewPCG(*o.seed+uint64(slices.Index(ids, id)), uint64(restarts)))
+	}
+	n, err := raft.NewNode(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 // fireNext advances the clock to the next timer (an election timeout or a

@@ -1,0 +1,186 @@
+package raft_test
+
+import (
+	"fmt"
+	"slices"
+	"testing"
+
+	"github.com/DanteKG05/kvraft/internal/raft"
+)
+
+// Crash-recovery tests on whole clusters (#34): a node is replaced by a new
+// one over the same Persister (cluster.restart), and the cluster has to
+// keep the properties of Figure 3. settle checks Election Safety and State
+// Machine Safety after every step, so every test here also checks that the
+// restart never lets two leaders share a term or a committed entry be
+// replaced.
+
+// TestClusterRestartedFollowerCatchesUp restarts a follower twice: once
+// when it is up to date, to see that it keeps its log but not its commit
+// index, and once while it is cut off from entries the others commit, to
+// see that it catches up on what it missed.
+func TestClusterRestartedFollowerCatchesUp(t *testing.T) {
+	for seed := range uint64(5) {
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			c := newCluster(t, 3, seed)
+			l := c.electLeader()
+			f := otherIDs(c.ids, l.ID)[0]
+			for _, cmd := range []string{"a", "b"} {
+				c.propose(l.ID, cmd)
+			}
+			c.fireNext() // a heartbeat carries LeaderCommit 2 to the followers
+			if s := c.nodes[f].Status(); s.CommitIndex != 2 {
+				t.Fatalf("%s: CommitIndex = %d before the restart, want 2", f, s.CommitIndex)
+			}
+
+			// Restart while up to date: the log survives, the commit index does not.
+			c.restart(f)
+			if got := commands(c.nodes[f].Log()); !slices.Equal(got, []string{"a", "b"}) {
+				t.Fatalf("%s restarted with log %v, want [a b]", f, got)
+			}
+			if s := c.nodes[f].Status(); s.Role != raft.Follower || s.Term != l.Term || s.CommitIndex != 0 {
+				t.Errorf("%s restarted with Status = %+v, want a follower in term %d with CommitIndex 0", f, s, l.Term)
+			}
+
+			// Restart while cut off from entries the other two commit.
+			c.net.Partition([]string{f}, otherIDs(c.ids, f))
+			c.propose(l.ID, "c")
+			c.propose(l.ID, "d")
+			if s := c.nodes[l.ID].Status(); s.CommitIndex != 4 {
+				t.Fatalf("leader CommitIndex = %d, want 4: \"c\" and \"d\" are on a majority", s.CommitIndex)
+			}
+			c.restart(f)
+			if got := commands(c.nodes[f].Log()); !slices.Equal(got, []string{"a", "b"}) {
+				t.Fatalf("%s restarted with log %v, want [a b]: it missed \"c\" and \"d\"", f, got)
+			}
+
+			c.net.Heal()
+			c.fireUntil(100, f+" caught up", func() bool {
+				return c.nodes[f].Status().CommitIndex == 4
+			})
+			if got := commands(c.nodes[f].Log()); !slices.Equal(got, []string{"a", "b", "c", "d"}) {
+				t.Errorf("%s caught up with log %v, want [a b c d]", f, got)
+			}
+		})
+	}
+}
+
+// TestClusterRestartedLeaderLosesRole restarts a leader in the middle of
+// replicating an entry. Five nodes, so that a leader and one follower can
+// hold an entry without being a majority: "a" and "b" are committed
+// everywhere, then the leader proposes "x" and only one follower gets it.
+// The restarted leader is a follower in the same term with "x" still in its
+// log. The other three elect a new leader, whose log holds every committed
+// entry and not "x", and after the heal "x" is replaced on both nodes that
+// had it.
+func TestClusterRestartedLeaderLosesRole(t *testing.T) {
+	for seed := range uint64(5) {
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			c := newCluster(t, 5, seed)
+			old := c.electLeader()
+			for _, cmd := range []string{"a", "b"} {
+				c.propose(old.ID, cmd)
+			}
+			c.fireNext() // a heartbeat carries LeaderCommit 2 to the followers
+
+			others := otherIDs(c.ids, old.ID)
+			buddy, majority := others[0], others[1:]
+			c.net.Partition([]string{old.ID, buddy}, majority)
+			if index := c.propose(old.ID, "x"); index != 3 {
+				t.Fatalf("\"x\" got index %d, want 3", index)
+			}
+			if got := commands(c.nodes[buddy].Log()); !slices.Equal(got, []string{"a", "b", "x"}) {
+				t.Fatalf("%s holds %v, want [a b x]: the test needs \"x\" on two nodes", buddy, got)
+			}
+			if s := c.nodes[old.ID].Status(); s.CommitIndex != 2 {
+				t.Fatalf("old leader CommitIndex = %d, want 2: \"x\" is on two of five nodes", s.CommitIndex)
+			}
+
+			c.restart(old.ID)
+			s := c.nodes[old.ID].Status()
+			if s.Role != raft.Follower || s.Term != old.Term || s.LastLogIndex != 3 || s.CommitIndex != 0 {
+				t.Fatalf("restarted leader: Status = %+v, want a follower in term %d with its log of 3 entries and CommitIndex 0", s, old.Term)
+			}
+			if got := c.leaders(); len(got) != 0 {
+				t.Fatalf("leaders after the restart = %+v, want none", got)
+			}
+
+			var next raft.Status
+			c.fireUntil(100, "a new leader among "+fmt.Sprint(majority), func() bool {
+				var ok bool
+				next, ok = c.leaderAmong(majority, old.Term)
+				return ok
+			})
+			if got := commands(c.nodes[next.ID].Log()); len(got) < 2 || !slices.Equal(got[:2], []string{"a", "b"}) {
+				t.Fatalf("new leader %s has log %v, want it to start with every committed entry [a b]", next.ID, got)
+			}
+			if got := commands(c.nodes[next.ID].Log()); slices.Contains(got, "x") {
+				t.Fatalf("new leader %s holds \"x\", which only the old leader and %s had", next.ID, buddy)
+			}
+
+			c.net.Heal()
+			final := commands(c.converge())
+			if len(final) < 2 || !slices.Equal(final[:2], []string{"a", "b"}) {
+				t.Errorf("final log %v, want it to start with [a b]", final)
+			}
+			for _, id := range c.ids {
+				if got := commands(c.nodes[id].Log()); slices.Contains(got, "x") {
+					t.Errorf("%s still holds \"x\": %v", id, got)
+				}
+			}
+		})
+	}
+}
+
+// TestClusterRestartedNodeKeepsItsVote restarts a follower that voted in
+// the current term, then asks it for a vote in that term for a different
+// candidate. Its log is as up to date as the candidate's, so only the rule
+// that a node votes once per term (§5.2) can refuse. The control asks the
+// same question of the candidate it voted for, which must be granted
+// again, and of a higher term, which must be granted too, so a refusal
+// above is not the node refusing everything.
+func TestClusterRestartedNodeKeepsItsVote(t *testing.T) {
+	for seed := range uint64(5) {
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			c := newCluster(t, 3, seed)
+			l := c.electLeader()
+			f := otherIDs(c.ids, l.ID)[0]
+			c.propose(l.ID, "a")
+
+			before := c.nodes[f].Status()
+			if before.VotedFor == "" {
+				t.Fatalf("%s: VotedFor is empty in term %d, so the test proves nothing", f, before.Term)
+			}
+			rival := otherIDs(c.ids, f, before.VotedFor)
+			if len(rival) != 1 {
+				t.Fatalf("want exactly one other candidate than %s and %s, got %v", f, before.VotedFor, rival)
+			}
+
+			c.restart(f)
+			after := c.nodes[f].Status()
+			if after.Term != before.Term || after.VotedFor != before.VotedFor {
+				t.Fatalf("%s restarted with (term, VotedFor) = (%d, %q), want (%d, %q)",
+					f, after.Term, after.VotedFor, before.Term, before.VotedFor)
+			}
+
+			ask := func(term int, candidate string) bool {
+				return c.nodes[f].HandleRequestVote(raft.RequestVoteArgs{
+					Term:         term,
+					CandidateID:  candidate,
+					LastLogIndex: after.LastLogIndex,
+					LastLogTerm:  after.LastLogTerm,
+				}).VoteGranted
+			}
+			if ask(after.Term, rival[0]) {
+				t.Errorf("%s granted %s a vote in term %d after restarting, having voted for %s there",
+					f, rival[0], after.Term, after.VotedFor)
+			}
+			if !ask(after.Term, after.VotedFor) {
+				t.Errorf("%s refused %s, the candidate it voted for, in term %d", f, after.VotedFor, after.Term)
+			}
+			if !ask(after.Term+1, rival[0]) {
+				t.Errorf("%s refused %s a vote in the higher term %d", f, rival[0], after.Term+1)
+			}
+		})
+	}
+}

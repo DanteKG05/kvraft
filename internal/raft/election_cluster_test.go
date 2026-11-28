@@ -147,7 +147,8 @@ func newClusterWith(t *testing.T, size int, seed uint64, sm func(id string) raft
 // started again, D009). The new node resumes as a follower with the term,
 // vote and log it had saved; its commit index and applied index start at 0,
 // and its random timeouts come from a stream of their own, seeded by the
-// cluster's seed and the number of times id has restarted.
+// cluster's seed and the number of times id has restarted (stream 0 is the
+// first start).
 //
 // A restarted node gets its state machine from the same constructor as the
 // first one, so a stateful state machine that the constructor returns again
@@ -162,14 +163,17 @@ func (c *cluster) restart(id string) {
 	if !ok {
 		c.t.Fatalf("restart: unknown node %q", id)
 	}
+	p, ok := c.persisters[id]
+	if !ok {
+		c.t.Fatalf("restart: no Persister recorded for %q", id)
+	}
 	old.Stop()
 	c.restarts[id]++
-	n := buildNode(c.t, c.net, id, c.ids, c.persisters[id], c.opts, c.restarts[id])
+	n := buildNode(c.t, c.net, id, c.ids, p, c.opts, c.restarts[id])
 	c.net.Register(id, n)
-	// startNodes' cleanup stops whatever c.nodes holds when the test ends,
-	// so this is the node it will stop.
 	c.nodes[id] = n
 	n.Start()
+	c.t.Cleanup(n.Stop) // Stop is idempotent, so this does not depend on startNodes' cleanup
 	c.settle()
 }
 

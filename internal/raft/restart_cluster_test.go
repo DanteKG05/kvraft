@@ -14,13 +14,26 @@ import (
 // Machine Safety after every step, so every test here also checks that the
 // restart never lets two leaders share a term or a committed entry be
 // replaced.
+//
+// The clusters use MemoryPersister, so these tests cover the restart logic
+// and not the on-disk formats. Once FilePersister stores the log (#47),
+// the same scenarios should run over it too.
+
+// restartSeeds is how many seeds each restart test runs.
+const restartSeeds = 5
+
+// hasPrefix reports whether log starts with the commands want.
+func hasPrefix(log []raft.LogEntry, want ...string) bool {
+	got := commands(log)
+	return len(got) >= len(want) && slices.Equal(got[:len(want)], want)
+}
 
 // TestClusterRestartedFollowerCatchesUp restarts a follower twice: once
 // when it is up to date, to see that it keeps its log but not its commit
 // index, and once while it is cut off from entries the others commit, to
 // see that it catches up on what it missed.
 func TestClusterRestartedFollowerCatchesUp(t *testing.T) {
-	for seed := range uint64(5) {
+	for seed := range uint64(restartSeeds) {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
 			c := newCluster(t, 3, seed)
 			l := c.electLeader()
@@ -74,7 +87,7 @@ func TestClusterRestartedFollowerCatchesUp(t *testing.T) {
 // entry and not "x", and after the heal "x" is replaced on both nodes that
 // had it.
 func TestClusterRestartedLeaderLosesRole(t *testing.T) {
-	for seed := range uint64(5) {
+	for seed := range uint64(restartSeeds) {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
 			c := newCluster(t, 5, seed)
 			old := c.electLeader()
@@ -98,8 +111,8 @@ func TestClusterRestartedLeaderLosesRole(t *testing.T) {
 
 			c.restart(old.ID)
 			s := c.nodes[old.ID].Status()
-			if s.Role != raft.Follower || s.Term != old.Term || s.LastLogIndex != 3 || s.CommitIndex != 0 {
-				t.Fatalf("restarted leader: Status = %+v, want a follower in term %d with its log of 3 entries and CommitIndex 0", s, old.Term)
+			if s.Role != raft.Follower || s.Term != old.Term || s.VotedFor != old.VotedFor || s.LastLogIndex != 3 || s.CommitIndex != 0 {
+				t.Fatalf("restarted leader: Status = %+v, want a follower in term %d that voted for %q, with its log of 3 entries and CommitIndex 0", s, old.Term, old.VotedFor)
 			}
 			if got := c.leaders(); len(got) != 0 {
 				t.Fatalf("leaders after the restart = %+v, want none", got)
@@ -111,17 +124,17 @@ func TestClusterRestartedLeaderLosesRole(t *testing.T) {
 				next, ok = c.leaderAmong(majority, old.Term)
 				return ok
 			})
-			if got := commands(c.nodes[next.ID].Log()); len(got) < 2 || !slices.Equal(got[:2], []string{"a", "b"}) {
-				t.Fatalf("new leader %s has log %v, want it to start with every committed entry [a b]", next.ID, got)
+			if got := c.nodes[next.ID].Log(); !hasPrefix(got, "a", "b") {
+				t.Fatalf("new leader %s has log %v, want it to start with every committed entry [a b]", next.ID, commands(got))
 			}
 			if got := commands(c.nodes[next.ID].Log()); slices.Contains(got, "x") {
 				t.Fatalf("new leader %s holds \"x\", which only the old leader and %s had", next.ID, buddy)
 			}
 
 			c.net.Heal()
-			final := commands(c.converge())
-			if len(final) < 2 || !slices.Equal(final[:2], []string{"a", "b"}) {
-				t.Errorf("final log %v, want it to start with [a b]", final)
+			final := c.converge()
+			if !hasPrefix(final, "a", "b") {
+				t.Errorf("final log %v, want it to start with [a b]", commands(final))
 			}
 			for _, id := range c.ids {
 				if got := commands(c.nodes[id].Log()); slices.Contains(got, "x") {
@@ -140,7 +153,7 @@ func TestClusterRestartedLeaderLosesRole(t *testing.T) {
 // again, and of a higher term, which must be granted too, so a refusal
 // above is not the node refusing everything.
 func TestClusterRestartedNodeKeepsItsVote(t *testing.T) {
-	for seed := range uint64(5) {
+	for seed := range uint64(restartSeeds) {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
 			c := newCluster(t, 3, seed)
 			l := c.electLeader()
@@ -151,9 +164,10 @@ func TestClusterRestartedNodeKeepsItsVote(t *testing.T) {
 			if before.VotedFor == "" {
 				t.Fatalf("%s: VotedFor is empty in term %d, so the test proves nothing", f, before.Term)
 			}
+			// Any candidate but f itself and the one it voted for will do.
 			rival := otherIDs(c.ids, f, before.VotedFor)
-			if len(rival) != 1 {
-				t.Fatalf("want exactly one other candidate than %s and %s, got %v", f, before.VotedFor, rival)
+			if len(rival) == 0 {
+				t.Fatalf("no candidate other than %s and %s to ask for a vote", f, before.VotedFor)
 			}
 
 			c.restart(f)

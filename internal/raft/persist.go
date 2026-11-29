@@ -15,10 +15,9 @@ import (
 
 // This file holds the Persister dependency and its two implementations:
 // MemoryPersister for tests and simulated restarts, which keeps everything
-// in memory, and FilePersister, which keeps currentTerm and votedFor on disk
-// (DECISIONS.md D008, D015). Neither stores the log durably yet: the log
-// methods are in place (D016) and a log file for FilePersister is the rest
-// of M3.
+// in memory, and FilePersister, which keeps currentTerm and votedFor in one
+// file and the log in another (DECISIONS.md D008, D015, D016, D017). The
+// state file's code is here, the log file's is in logfile.go.
 
 // PersistentState is the part of Figure 2's "persistent state on all
 // servers" that is a small record that is rewritten as a whole: currentTerm
@@ -92,8 +91,7 @@ func cloneEntries(entries []LogEntry) []LogEntry {
 // MemoryPersister is a Persister that keeps the state and the log in memory.
 // It does not survive a process crash, so it is only for tests and for
 // simulated restarts within one process (build a new Node with the same
-// MemoryPersister). FilePersister is the durable implementation of the
-// term and vote.
+// MemoryPersister). FilePersister is the durable implementation.
 //
 // The zero value is ready to use. A MemoryPersister is safe for concurrent
 // use.
@@ -212,38 +210,44 @@ func decodeState(b []byte) (PersistentState, error) {
 	return PersistentState{CurrentTerm: int(term), VotedFor: string(body[stateHeaderSize:])}, nil
 }
 
-// FilePersister is a Persister that keeps the state in one file, so that it
-// survives a crash of the process or the machine.
+// FilePersister is a Persister that keeps the state and the log in files,
+// so that they survive a crash of the process or the machine.
 //
-// SaveState writes the record to a temporary file next to the real one,
-// fsyncs it, renames it over the real file, and fsyncs the directory. The
-// rename is atomic, so after a crash the file holds either the previous
-// record or the new one, never a mixture; the directory fsync makes the
-// rename itself durable before SaveState returns. A leftover temporary
-// file from a crash is ignored by LoadState and overwritten by the next
-// SaveState.
+// The state is one small record in the file at the path given to
+// NewFilePersister. SaveState writes it to a temporary file next to the
+// real one, fsyncs it, renames it over the real file, and fsyncs the
+// directory. The rename is atomic, so after a crash the file holds either
+// the previous record or the new one, never a mixture; the directory fsync
+// makes the rename itself durable before SaveState returns. A leftover
+// temporary file from a crash is ignored by LoadState and overwritten by
+// the next SaveState.
 //
-// FilePersister does not store the log yet (D016). Its AppendEntries fails
-// with errLogNotDurable, and a node over it therefore cannot accept an
-// entry: it can still elect leaders and vote, but a leader's Propose returns
-// ok false and a follower answers every AppendEntries that carries entries
-// with Success false. That is deliberate. Keeping the log in memory instead
-// would let a restarted node vote as if its log were empty, which breaks
-// the election restriction (§5.4.1), and failing the append is the one
-// choice that cannot do harm. The log file is the next step of M3.
+// The log is an append-only file at the same path plus ".log", one
+// checksummed record per AppendEntries call, so a call is atomic with
+// respect to a crash and a half-written last record is dropped when the log
+// is loaded (D017; the format is in logfile.go).
 //
 // The directory of the path must already exist. It assumes a POSIX
 // file system, where a directory can be fsynced. A FilePersister is safe
 // for concurrent use by one process; two processes must not share a path.
 type FilePersister struct {
 	path string
-	mu   sync.Mutex // serializes SaveState: all saves use the same temporary file
+	mu   sync.Mutex // serializes SaveState (all saves use the same temporary file) and the log file's operations
+
+	// The log file's bookkeeping, all guarded by mu (see logfile.go).
+	logF      logFile // open on the first write
+	logKnown  bool    // logLen has been read from the file
+	logLen    int     // entries stored
+	logValid  int64   // length of the header and the complete records
+	logOnDisk int64   // length of the file when it was last read or written
+	logBroken error   // set when a failed write could not be rolled back
 }
 
 var _ Persister = (*FilePersister)(nil)
 
-// NewFilePersister returns a FilePersister that stores its record at path.
-// It touches no file until SaveState or LoadState is called.
+// NewFilePersister returns a FilePersister that stores its state record at
+// path and its log at path+".log". It touches no file until one of its
+// methods is called.
 func NewFilePersister(path string) *FilePersister {
 	return &FilePersister{path: path}
 }
@@ -319,21 +323,6 @@ func (p *FilePersister) LoadState() (PersistentState, error) {
 		return PersistentState{}, fmt.Errorf("raft: loading state from %s: %w", p.path, err)
 	}
 	return s, nil
-}
-
-// errLogNotDurable is what FilePersister.AppendEntries returns until the
-// log file exists (D016).
-var errLogNotDurable = errors.New("raft: FilePersister cannot store the log yet")
-
-// AppendEntries always fails with errLogNotDurable; see the FilePersister
-// doc. Both this and errLogNotDurable go away when the log file lands.
-func (p *FilePersister) AppendEntries(_ int, _ []LogEntry) error {
-	return errLogNotDurable
-}
-
-// LoadLog returns no entries: nothing can have been stored (D016).
-func (p *FilePersister) LoadLog() ([]LogEntry, error) {
-	return nil, nil
 }
 
 // syncDir fsyncs the directory dir, making a rename or file creation in it

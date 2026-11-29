@@ -46,9 +46,36 @@ func checkStoredEqualsLog(t *testing.T, n *Node) {
 	}
 }
 
-func TestMemoryPersisterLog(t *testing.T) {
-	var p MemoryPersister
-	if got := storedLog(t, &p); len(got) != 0 {
+// persisterFactory returns a new, empty Persister for one test.
+type persisterFactory func(t *testing.T) Persister
+
+// persisterImplementations are the Persisters that must honour the log
+// contract; a test over them runs once per implementation.
+var persisterImplementations = []struct {
+	name string
+	new  persisterFactory
+}{
+	{"memory", func(*testing.T) Persister { return &MemoryPersister{} }},
+	{"file", func(t *testing.T) Persister { return NewFilePersister(statePath(t)) }},
+}
+
+// testPersisterLogContract checks the log half of the Persister contract
+// (D016) against a new Persister from newPersister: indices, truncation,
+// refusal of a gap or an index below 1 without changing anything, and that
+// the persister shares no memory with its callers.
+func testPersisterLogContract(t *testing.T, newPersister persisterFactory) {
+	t.Run("log", func(t *testing.T) { testPersisterLog(t, newPersister(t)) })
+	t.Run("copies", func(t *testing.T) { testPersisterLogCopies(t, newPersister(t)) })
+}
+
+func TestPersisterLogContract(t *testing.T) {
+	for _, impl := range persisterImplementations {
+		t.Run(impl.name, func(t *testing.T) { testPersisterLogContract(t, impl.new) })
+	}
+}
+
+func testPersisterLog(t *testing.T, p Persister) {
+	if got := storedLog(t, p); len(got) != 0 {
 		t.Fatalf("LoadLog on an empty persister = %s, want nothing", formatLog(got))
 	}
 
@@ -84,16 +111,15 @@ func TestMemoryPersisterLog(t *testing.T) {
 		if (err != nil) != s.wantErr {
 			t.Errorf("%s: AppendEntries(%d, %s) error = %v, want error: %v", s.name, s.from, formatLog(s.entries), err, s.wantErr)
 		}
-		if got := storedLog(t, &p); !sameEntries(got, s.want) {
+		if got := storedLog(t, p); !sameEntries(got, s.want) {
 			t.Errorf("%s: stored log = %s, want %s", s.name, formatLog(got), formatLog(s.want))
 		}
 	}
 }
 
-// TestMemoryPersisterLogCopies checks that the persister shares no memory
-// with its callers, in either direction, commands included.
-func TestMemoryPersisterLogCopies(t *testing.T) {
-	var p MemoryPersister
+// testPersisterLogCopies checks that the persister shares no memory with
+// its callers, in either direction, commands included.
+func testPersisterLogCopies(t *testing.T, p Persister) {
 	in := []LogEntry{entry(1, "abc"), entry(2, "def")}
 	if err := p.AppendEntries(1, in); err != nil {
 		t.Fatal(err)
@@ -101,69 +127,17 @@ func TestMemoryPersisterLogCopies(t *testing.T) {
 	// The caller reuses its slice and its command bytes.
 	in[0].Term = 9
 	in[1].Command[0] = 'X'
-	if got, want := storedLog(t, &p), []LogEntry{entry(1, "abc"), entry(2, "def")}; !sameEntries(got, want) {
+	if got, want := storedLog(t, p), []LogEntry{entry(1, "abc"), entry(2, "def")}; !sameEntries(got, want) {
 		t.Errorf("stored log changed with the caller's slice: %s, want %s", formatLog(got), formatLog(want))
 	}
 
 	// The caller changes what LoadLog returned.
-	out := storedLog(t, &p)
+	out := storedLog(t, p)
 	out[0].Term = 9
 	out[1].Command[0] = 'Y'
-	if got, want := storedLog(t, &p), []LogEntry{entry(1, "abc"), entry(2, "def")}; !sameEntries(got, want) {
+	if got, want := storedLog(t, p), []LogEntry{entry(1, "abc"), entry(2, "def")}; !sameEntries(got, want) {
 		t.Errorf("stored log changed with a loaded slice: %s, want %s", formatLog(got), formatLog(want))
 	}
-}
-
-// TestFilePersisterCannotStoreLog checks that FilePersister fails closed
-// until it has a log file: it refuses entries and reports an empty log,
-// which is true, since nothing can have been stored (D016).
-func TestFilePersisterCannotStoreLog(t *testing.T) {
-	p := NewFilePersister(statePath(t))
-	if err := p.AppendEntries(1, []LogEntry{entry(1, "a")}); !errors.Is(err, errLogNotDurable) {
-		t.Errorf("AppendEntries error = %v, want errLogNotDurable", err)
-	}
-	if got := storedLog(t, p); len(got) != 0 {
-		t.Errorf("LoadLog = %s, want nothing", formatLog(got))
-	}
-}
-
-// TestNodeOverFilePersisterRefusesEntries is what FilePersister's refusal
-// means for a node: a follower does not claim entries it cannot keep, and a
-// leader does not take a proposal. Voting and elections still work.
-func TestNodeOverFilePersisterRefusesEntries(t *testing.T) {
-	t.Run("follower", func(t *testing.T) {
-		cfg := validConfig()
-		cfg.Persister = NewFilePersister(statePath(t))
-		cfg.Logger = slog.New(slog.DiscardHandler)
-		n, err := NewNode(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		args := AppendEntriesArgs{Term: 1, LeaderID: "n2", Entries: fromLeader(1)}
-		if got, want := n.HandleAppendEntries(args), (AppendEntriesReply{Term: 1}); got != want {
-			t.Errorf("reply to entries = %+v, want %+v", got, want)
-		}
-		if s := n.Status(); s.LastLogIndex != 0 {
-			t.Errorf("LastLogIndex = %d, want 0", s.LastLogIndex)
-		}
-		heartbeat := AppendEntriesArgs{Term: 1, LeaderID: "n2"}
-		if got, want := n.HandleAppendEntries(heartbeat), (AppendEntriesReply{Term: 1, Success: true}); got != want {
-			t.Errorf("reply to a heartbeat = %+v, want %+v", got, want)
-		}
-	})
-	t.Run("leader", func(t *testing.T) {
-		n, clock := newTimedNode(t, nil, &scriptedTransport{vote: grantAll}, NewFilePersister(statePath(t)))
-		fire(t, n, clock)
-		if s := n.Status(); s.Role != Leader {
-			t.Fatalf("Status = %+v, want leader", s)
-		}
-		if _, _, ok := n.Propose([]byte("x")); ok {
-			t.Error("Propose succeeded although the entry cannot be stored")
-		}
-		if s := n.Status(); s.LastLogIndex != 0 || s.CommitIndex != 0 {
-			t.Errorf("Status = %+v, want an empty log and nothing committed", s)
-		}
-	})
 }
 
 // restartCfg returns a Config whose node uses p, for building a node and,

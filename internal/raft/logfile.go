@@ -112,7 +112,13 @@ func encodeLogRecord(from int, entries []LogEntry) ([]byte, error) {
 	}
 	// The checksum covers the length too, so a record cannot be matched
 	// with the payload of another.
-	return binary.BigEndian.AppendUint32(b, crc32.ChecksumIEEE(append(b[:4:4], b[recordPrefixSize:]...))), nil
+	return binary.BigEndian.AppendUint32(b, recordChecksum(b[:4], b[recordPrefixSize:])), nil
+}
+
+// recordChecksum is the CRC-32 that ends a record: it covers the length
+// bytes and the payload, so a payload cannot be matched with another length.
+func recordChecksum(length, payload []byte) uint32 {
+	return crc32.Update(crc32.ChecksumIEEE(length), crc32.IEEETable, payload)
 }
 
 // decodeLogPayload is the inverse of the payload part of encodeLogRecord.
@@ -190,7 +196,8 @@ func replayLog(data []byte) (log []LogEntry, valid int, err error) {
 			break // the crash cut the length itself
 		}
 		if got, want := crc32.ChecksumIEEE(rest[:4]), binary.BigEndian.Uint32(rest[4:]); got != want {
-			return nil, 0, fmt.Errorf("%w: record at offset %d: the length fails its checksum", errCorruptLog, pos)
+			return nil, 0, fmt.Errorf("%w: record at offset %d: the length fails its checksum; the valid records end at offset %d, and the file can be cut back to that length by hand",
+				errCorruptLog, pos, pos)
 		}
 		n := uint64(binary.BigEndian.Uint32(rest))
 		total := uint64(recordPrefixSize) + n + recordSuffixSize
@@ -199,7 +206,7 @@ func replayLog(data []byte) (log []LogEntry, valid int, err error) {
 		}
 		payload := rest[recordPrefixSize : recordPrefixSize+int(n)]
 		want := binary.BigEndian.Uint32(rest[recordPrefixSize+int(n):])
-		if got := crc32.ChecksumIEEE(append(rest[:4:4], payload...)); got != want {
+		if got := recordChecksum(rest[:4], payload); got != want {
 			if total == uint64(len(rest)) {
 				break // the last record, written but not completely
 			}
@@ -250,7 +257,30 @@ func (p *FilePersister) logPath() string { return p.path + ".log" }
 func (p *FilePersister) LoadLog() ([]LogEntry, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.readLogLocked()
+	log, err := p.readLogLocked()
+	if err != nil {
+		return nil, err
+	}
+	// The first AppendEntries does not need to read the file again.
+	p.logLen, p.logKnown = len(log), true
+	return log, nil
+}
+
+// Close closes the log file if it is open. A later call on the persister
+// opens it again, so Close is for releasing the descriptor when the node
+// that uses the persister stops, not a precondition of anything.
+func (p *FilePersister) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.logF == nil {
+		return nil
+	}
+	err := p.logF.Close()
+	p.logF = nil
+	if err != nil {
+		return fmt.Errorf("raft: closing log: %w", err)
+	}
+	return nil
 }
 
 // AppendEntries implements Persister: the call becomes one record at the
@@ -318,7 +348,10 @@ func (p *FilePersister) openLogLocked() error {
 		_ = f.Close()
 		return fmt.Errorf("raft: opening log: %w", err)
 	}
-	if p.logValid == 0 {
+	// The bookkeeping changes only once the whole sequence has succeeded, so
+	// that a retry after a failure starts from what is on disk.
+	valid, onDisk := p.logValid, p.logOnDisk
+	if valid == 0 {
 		// New file, or one whose header was never completed.
 		if err := f.Truncate(0); err != nil {
 			return fail(err)
@@ -326,13 +359,13 @@ func (p *FilePersister) openLogLocked() error {
 		if _, err := f.WriteAt([]byte(logMagic+string([]byte{logVersion})), 0); err != nil {
 			return fail(err)
 		}
-		p.logValid = int64(logHeaderSize)
-		p.logOnDisk = p.logValid
-	} else if p.logOnDisk > p.logValid {
-		if err := f.Truncate(p.logValid); err != nil {
+		valid = int64(logHeaderSize)
+		onDisk = valid
+	} else if onDisk > valid {
+		if err := f.Truncate(valid); err != nil {
 			return fail(err)
 		}
-		p.logOnDisk = p.logValid
+		onDisk = valid
 	}
 	if err := f.Sync(); err != nil {
 		return fail(err)
@@ -340,6 +373,7 @@ func (p *FilePersister) openLogLocked() error {
 	if err := syncDir(filepath.Dir(p.path)); err != nil {
 		return fail(fmt.Errorf("syncing directory: %w", err))
 	}
+	p.logValid, p.logOnDisk = valid, onDisk
 	p.logF = f
 	return nil
 }

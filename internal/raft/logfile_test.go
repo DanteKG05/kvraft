@@ -482,3 +482,73 @@ func TestLeaderOverFilePersisterStoresProposals(t *testing.T) {
 		t.Errorf("restarted log = %s, want %s", formatLog(got), formatLog(want))
 	}
 }
+
+// TestFilePersisterZeroTail: a tail of zeros after the last good record is
+// damage when it is long enough to be a record's length and checksum, and a
+// torn record when it is shorter (D017).
+func TestFilePersisterZeroTail(t *testing.T) {
+	_, data, _ := logWithTwoRecords(t)
+	want := []LogEntry{entry(1, "alpha"), entry(1, "beta"), entry(2, "gamma")}
+	for _, tt := range []struct {
+		zeros   int
+		wantErr bool
+	}{{1, false}, {recordPrefixSize - 1, false}, {recordPrefixSize, true}, {16, true}} {
+		path := statePath(t)
+		if err := os.WriteFile(path+".log", append(bytes.Clone(data), make([]byte, tt.zeros)...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p := NewFilePersister(path)
+		got, err := p.LoadLog()
+		if tt.wantErr {
+			if !errors.Is(err, errCorruptLog) || !strings.Contains(err.Error(), "valid records end at offset") {
+				t.Errorf("%d zero bytes: LoadLog error = %v, want errCorruptLog saying where the valid records end", tt.zeros, err)
+			}
+			continue
+		}
+		if err != nil || !sameEntries(got, want) {
+			t.Errorf("%d zero bytes: LoadLog = (%s, %v), want the full log", tt.zeros, formatLog(got), err)
+		}
+		mustAppend(t, p, 4, entry(2, "delta"))
+		if got := storedLog(t, NewFilePersister(path)); !sameEntries(got, append(want, entry(2, "delta"))) {
+			t.Errorf("%d zero bytes: log after an append = %s", tt.zeros, formatLog(got))
+		}
+	}
+}
+
+// TestFilePersisterTruncateOnlyRecordSurvivesRestart: a call with no entries
+// that cuts the log back is a record of its own, and replay applies it.
+func TestFilePersisterTruncateOnlyRecordSurvivesRestart(t *testing.T) {
+	path := statePath(t)
+	p := NewFilePersister(path)
+	mustAppend(t, p, 1, entry(1, "a"), entry(1, "b"), entry(1, "c"))
+	mustAppend(t, p, 2) // truncate-only
+	if got, want := storedLog(t, NewFilePersister(path)), []LogEntry{entry(1, "a")}; !sameEntries(got, want) {
+		t.Errorf("reloaded log = %s, want %s", formatLog(got), formatLog(want))
+	}
+	q := NewFilePersister(path)
+	mustAppend(t, q, 2, entry(2, "x"))
+	if got, want := storedLog(t, NewFilePersister(path)), []LogEntry{entry(1, "a"), entry(2, "x")}; !sameEntries(got, want) {
+		t.Errorf("log after appending to the truncated log = %s, want %s", formatLog(got), formatLog(want))
+	}
+}
+
+// TestFilePersisterClose: Close releases the file, is idempotent, and the
+// persister goes on working afterwards.
+func TestFilePersisterClose(t *testing.T) {
+	path := statePath(t)
+	p := NewFilePersister(path)
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close before any write: %v", err)
+	}
+	mustAppend(t, p, 1, entry(1, "a"))
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	mustAppend(t, p, 2, entry(1, "b"))
+	if got, want := storedLog(t, NewFilePersister(path)), []LogEntry{entry(1, "a"), entry(1, "b")}; !sameEntries(got, want) {
+		t.Errorf("log = %s, want %s", formatLog(got), formatLog(want))
+	}
+}

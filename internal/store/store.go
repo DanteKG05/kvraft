@@ -32,6 +32,14 @@
 // every replica skips it, and the replicas stay identical. Panicking instead
 // would crash every replica at the same index, and again each time they
 // replayed their log after restarting.
+//
+// # The no-op
+//
+// An empty command is not malformed in Apply: it is the no-op entry that a
+// new Raft leader appends (§8, DECISIONS.md D018). Apply executes nothing
+// and logs nothing, and the index still counts as applied, so LastApplied
+// stays equal to Raft's own lastApplied. DecodeCommand still rejects empty
+// input, since a client command is never empty.
 package store
 
 import (

@@ -304,8 +304,8 @@ func TestProposeOnlyOnRunningLeader(t *testing.T) {
 		if _, _, ok := n.Propose([]byte("x")); ok {
 			t.Error("a stopped leader accepted a proposal")
 		}
-		if s := n.Status(); s.LastLogIndex != 0 {
-			t.Errorf("LastLogIndex = %d, want 0", s.LastLogIndex)
+		if s := n.Status(); s.LastLogIndex != 1 {
+			t.Errorf("LastLogIndex = %d, want 1 (only the no-op)", s.LastLogIndex)
 		}
 		if got := len(tr.appendEntriesSent()); got != sent {
 			t.Errorf("a stopped leader sent %d AppendEntries", got-sent)
@@ -326,33 +326,35 @@ func TestProposeReplicatesAndCommits(t *testing.T) {
 	tr := deliverTo(followers)
 	n, clock := startLeaderWithLog(t, []string{"n2", "n3"}, tr, 1, 0)
 
+	// Index 1 is the no-op of term 1, already on a majority and committed
+	// by the time the leader returns from winning.
 	index, term, ok := n.Propose([]byte("set x"))
-	if !ok || index != 1 || term != 1 {
-		t.Fatalf("Propose = (%d, %d, %v), want (1, 1, true)", index, term, ok)
+	if !ok || index != 2 || term != 1 {
+		t.Fatalf("Propose = (%d, %d, %v), want (2, 1, true)", index, term, ok)
 	}
 	n.WaitForRPCs()
 
-	if s := n.Status(); s.CommitIndex != 1 {
-		t.Errorf("leader CommitIndex = %d, want 1", s.CommitIndex)
+	if s := n.Status(); s.CommitIndex != 2 {
+		t.Errorf("leader CommitIndex = %d, want 2", s.CommitIndex)
 	}
 	got := n.leaderStateForTest()
 	for _, p := range []string{"n2", "n3"} {
-		if got.match[p] != 1 || got.next[p] != 2 {
-			t.Errorf("%s: matchIndex %d, nextIndex %d, want 1, 2", p, got.match[p], got.next[p])
+		if got.match[p] != 2 || got.next[p] != 3 {
+			t.Errorf("%s: matchIndex %d, nextIndex %d, want 2, 3", p, got.match[p], got.next[p])
 		}
 		f := followers[p]
-		if l := f.Log(); len(l) != 1 || l[0].Term != 1 || string(l[0].Command) != "set x" {
-			t.Errorf("%s log = %s, want the proposed entry", p, formatLog(l))
+		if l := f.Log(); len(l) != 2 || l[0].Term != 1 || len(l[0].Command) != 0 || l[1].Term != 1 || string(l[1].Command) != "set x" {
+			t.Errorf("%s log = %s, want the no-op and the proposed entry", p, formatLog(l))
 		}
-		if s := f.Status(); s.CommitIndex != 0 {
-			t.Errorf("%s CommitIndex = %d before the next heartbeat, want 0", p, s.CommitIndex)
+		if s := f.Status(); s.CommitIndex != 1 {
+			t.Errorf("%s CommitIndex = %d before the next heartbeat, want 1 (the no-op, which the proposal's request carried)", p, s.CommitIndex)
 		}
 	}
 
-	fire(t, n, clock) // the next heartbeat carries LeaderCommit 1
+	fire(t, n, clock) // the next heartbeat carries LeaderCommit 2
 	for _, p := range []string{"n2", "n3"} {
-		if s := followers[p].Status(); s.CommitIndex != 1 {
-			t.Errorf("%s CommitIndex = %d after a heartbeat, want 1", p, s.CommitIndex)
+		if s := followers[p].Status(); s.CommitIndex != 2 {
+			t.Errorf("%s CommitIndex = %d after a heartbeat, want 2", p, s.CommitIndex)
 		}
 	}
 }
@@ -365,7 +367,7 @@ func TestProposeCopiesCommand(t *testing.T) {
 	}
 	copy(cmd, "XXXXX")
 	n.WaitForRPCs()
-	if got := string(n.Log()[0].Command); got != "set x" {
+	if got := string(n.Log()[1].Command); got != "set x" { // [0] is the no-op
 		t.Errorf("log entry command = %q after the caller reused its buffer, want %q", got, "set x")
 	}
 }
@@ -373,24 +375,29 @@ func TestProposeCopiesCommand(t *testing.T) {
 func TestSingleNodeProposeCommitsAtOnce(t *testing.T) {
 	n, clock := newTimedNode(t, nil, &scriptedTransport{vote: grantAll}, &MemoryPersister{})
 	fire(t, n, clock)
+	// The no-op at index 1 was committed on winning, with no peer to ask.
+	if s := n.Status(); s.CommitIndex != 1 || s.LastLogIndex != 1 {
+		t.Fatalf("after winning: Status = %+v, want CommitIndex and LastLogIndex 1", s)
+	}
 	for i := 1; i <= 3; i++ {
 		index, _, ok := n.Propose([]byte{byte(i)})
-		if !ok || index != i {
-			t.Fatalf("Propose #%d = (%d, _, %v), want (%d, _, true)", i, index, ok, i)
+		if !ok || index != i+1 {
+			t.Fatalf("Propose #%d = (%d, _, %v), want (%d, _, true)", i, index, ok, i+1)
 		}
-		if s := n.Status(); s.CommitIndex != i {
-			t.Errorf("after Propose #%d: CommitIndex = %d, want %d (the node alone is a majority)", i, s.CommitIndex, i)
+		if s := n.Status(); s.CommitIndex != i+1 {
+			t.Errorf("after Propose #%d: CommitIndex = %d, want %d (the node alone is a majority)", i, s.CommitIndex, i+1)
 		}
 	}
 }
 
 // TestLeaderRepairsFollowerLogs is Figure 7 in small. The new leader of
-// term 6 has [1 1 1 4 4 5]. n2 diverged under earlier leaders, with
-// [1 1 1 2 2 3 3 3]; n3 is behind, with [1 1 1 4]. The leader starts with
-// nextIndex 7 for both and steps back one entry per rejection, retrying at
-// once, until each follower accepts; after one round both logs equal the
-// leader's. The last entry is from term 5, not 6, so the leader commits
-// nothing until it has an entry of its own term (§5.4.2).
+// term 6 has [1 1 1 4 4 5] and appends its no-op, so [1 1 1 4 4 5 6]. n2
+// diverged under earlier leaders, with [1 1 1 2 2 3 3 3]; n3 is behind,
+// with [1 1 1 4]. The leader starts with nextIndex 7 for both, the no-op's
+// index, and steps back one entry per rejection, retrying at once, until
+// each follower accepts; after one round both logs equal the leader's. The
+// no-op is the first entry of term 6, so once a majority holds it the
+// leader commits it and, through it, everything before it (§5.4.2, §8).
 func TestLeaderRepairsFollowerLogs(t *testing.T) {
 	ids := []string{"n1", "n2", "n3"}
 	followers := map[string]*Node{
@@ -420,7 +427,7 @@ func TestLeaderRepairsFollowerLogs(t *testing.T) {
 	}
 	mu.Unlock()
 
-	want := []int{1, 1, 1, 4, 4, 5}
+	want := []int{1, 1, 1, 4, 4, 5, 6}
 	for _, p := range []string{"n2", "n3"} {
 		if got := logTerms(followers[p]); !slices.Equal(got, want) {
 			t.Errorf("%s log terms = %v, want the leader's %v", p, got, want)
@@ -428,20 +435,20 @@ func TestLeaderRepairsFollowerLogs(t *testing.T) {
 	}
 	got := n.leaderStateForTest()
 	for _, p := range []string{"n2", "n3"} {
-		if got.match[p] != 6 || got.next[p] != 7 {
-			t.Errorf("%s: matchIndex %d, nextIndex %d, want 6, 7", p, got.match[p], got.next[p])
+		if got.match[p] != 7 || got.next[p] != 8 {
+			t.Errorf("%s: matchIndex %d, nextIndex %d, want 7, 8", p, got.match[p], got.next[p])
 		}
 	}
-	if got.commitIndex != 3 {
-		t.Errorf("commitIndex = %d, want 3: the entries above it are from earlier terms", got.commitIndex)
+	if got.commitIndex != 7 {
+		t.Errorf("commitIndex = %d, want 7: the no-op of term 6 is on a majority and commits the earlier-term entries below it", got.commitIndex)
 	}
 
 	if _, _, ok := n.Propose([]byte("x")); !ok {
 		t.Fatal("Propose refused on the leader")
 	}
 	n.WaitForRPCs()
-	if s := n.Status(); s.CommitIndex != 7 {
-		t.Errorf("CommitIndex = %d after a term 6 entry reached a majority, want 7", s.CommitIndex)
+	if s := n.Status(); s.CommitIndex != 8 {
+		t.Errorf("CommitIndex = %d after a term 6 entry reached a majority, want 8", s.CommitIndex)
 	}
 }
 
@@ -503,12 +510,14 @@ func TestLateReplyFromEarlierLeadershipIsIgnored(t *testing.T) {
 		t.Fatal("Propose refused on the leader")
 	}
 	n.WaitForRPCs()
+	// The no-op is at index 1 and the proposal at index 2; the last request
+	// carries just the proposal, after the no-op.
 	term1Request := tr.appendEntriesSent()[len(tr.appendEntriesSent())-1]
-	if term1Request.Term != 1 || len(term1Request.Entries) != 1 {
-		t.Fatalf("last request = %+v, want term 1 carrying the entry", term1Request)
+	if term1Request.Term != 1 || len(term1Request.Entries) != 1 || term1Request.PrevLogIndex != 1 {
+		t.Fatalf("last request = %+v, want term 1 carrying the entry at index 2", term1Request)
 	}
 
-	if r := n.HandleAppendEntries(AppendEntriesArgs{Term: 2, LeaderID: "n2", PrevLogIndex: 1, PrevLogTerm: 1}); !r.Success {
+	if r := n.HandleAppendEntries(AppendEntriesArgs{Term: 2, LeaderID: "n2", PrevLogIndex: 2, PrevLogTerm: 1}); !r.Success {
 		t.Fatalf("term 2 heartbeat rejected: %+v", r)
 	}
 	reachable = false // read by the RPCs of the next election, after WaitForRPCs
@@ -517,8 +526,8 @@ func TestLateReplyFromEarlierLeadershipIsIgnored(t *testing.T) {
 		t.Fatalf("Status = %+v, want leader of term 3", s)
 	}
 	before := n.leaderStateForTest()
-	if before.next["n2"] != 2 || before.match["n2"] != 0 {
-		t.Fatalf("term 3 starts with nextIndex %d, matchIndex %d for n2, want 2, 0", before.next["n2"], before.match["n2"])
+	if before.next["n2"] != 3 || before.match["n2"] != 0 {
+		t.Fatalf("term 3 starts with nextIndex %d, matchIndex %d for n2, want 3, 0", before.next["n2"], before.match["n2"])
 	}
 
 	late := []struct {
@@ -528,13 +537,13 @@ func TestLateReplyFromEarlierLeadershipIsIgnored(t *testing.T) {
 		// The success term 1's request would have got.
 		{term1Request, AppendEntriesReply{Term: 1, Success: true}},
 		// n2 had already moved to term 3 when a term 1 heartbeat at
-		// PrevLogIndex 1 reached it; nextIndex is 2 now, so without the
+		// PrevLogIndex 2 reached it; nextIndex is 3 now, so without the
 		// term check this would step it back.
-		{AppendEntriesArgs{Term: 1, LeaderID: "n1", PrevLogIndex: 1, PrevLogTerm: 1}, AppendEntriesReply{Term: 3}},
+		{AppendEntriesArgs{Term: 1, LeaderID: "n1", PrevLogIndex: 2, PrevLogTerm: 1}, AppendEntriesReply{Term: 3}},
 	}
 	for _, l := range late {
 		n.handleAppendEntriesReply("n2", l.args, l.reply, nil)
-		if got := n.leaderStateForTest(); got.next["n2"] != 2 || got.match["n2"] != 0 || got.commitIndex != before.commitIndex {
+		if got := n.leaderStateForTest(); got.next["n2"] != 3 || got.match["n2"] != 0 || got.commitIndex != before.commitIndex {
 			t.Errorf("after a late reply %+v to %+v: nextIndex %d, matchIndex %d, commitIndex %d; want unchanged",
 				l.reply, l.args, got.next["n2"], got.match["n2"], got.commitIndex)
 		}
@@ -566,8 +575,11 @@ func TestEntriesSentAreCappedSlices(t *testing.T) {
 			t.Errorf("request %d: Entries has len %d but cap %d", i, lens[i], caps[i])
 		}
 	}
-	if slices.Max(lens) != 3 {
-		t.Errorf("longest Entries = %d, want the 3 proposed entries", slices.Max(lens))
+	// The unreachable peers keep nextIndex at 2, the index of the no-op that
+	// follows the seeded entry, so the last request carries the no-op and
+	// all 3 proposals.
+	if slices.Max(lens) != 4 {
+		t.Errorf("longest Entries = %d, want the no-op and the 3 proposed entries", slices.Max(lens))
 	}
 }
 

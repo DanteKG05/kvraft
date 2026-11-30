@@ -405,9 +405,10 @@ func TestAppendEntriesSavesOnlyChanges(t *testing.T) {
 // TestProposePersistsBeforeSending checks the order D016 requires: by the
 // time any peer receives an AppendEntries carrying the entry, the leader's
 // Persister holds it, since the leader's own copy counts towards the
-// majority.
+// majority. It holds for the no-op that a new leader appends (D018) as
+// much as for proposals.
 func TestProposePersistsBeforeSending(t *testing.T) {
-	var p *recordingPersister
+	p := &recordingPersister{}
 	check := func(_ context.Context, _ string, args AppendEntriesArgs) (AppendEntriesReply, error) {
 		if len(args.Entries) > 0 {
 			last := args.PrevLogIndex + len(args.Entries)
@@ -418,22 +419,29 @@ func TestProposePersistsBeforeSending(t *testing.T) {
 		}
 		return AppendEntriesReply{Term: args.Term, Success: true}, nil
 	}
-	n, _, rp, _ := newLeader(t, check)
-	p = rp
+	tr := &scriptedTransport{vote: grantAll, appendEntries: check}
+	n, clock := newTimedNode(t, []string{"n2", "n3"}, tr, p)
+	fire(t, n, clock)
+	n.WaitForRPCs()
 
+	// Index 1 is the no-op of the leader's term.
 	for i, cmd := range []string{"set x", "set y"} {
 		index, term, ok := n.Propose([]byte(cmd))
-		if !ok || index != i+1 || term != 1 {
-			t.Fatalf("Propose(%q) = (%d, %d, %v), want (%d, 1, true)", cmd, index, term, ok, i+1)
+		if !ok || index != i+2 || term != 1 {
+			t.Fatalf("Propose(%q) = (%d, %d, %v), want (%d, 1, true)", cmd, index, term, ok, i+2)
 		}
 		n.WaitForRPCs()
 	}
-	if len(p.logSaves) != 2 {
-		t.Fatalf("log saves = %+v, want one per proposal", p.logSaves)
+	if len(p.logSaves) != 3 {
+		t.Fatalf("log saves = %+v, want the no-op and one per proposal", p.logSaves)
 	}
-	for i, cmd := range []string{"set x", "set y"} {
-		if got := p.logSaves[i]; got.from != i+1 || !sameEntries(got.entries, []LogEntry{entry(1, cmd)}) {
-			t.Errorf("log save %d = {from %d, %s}, want {from %d, [1:%s]}", i, got.from, formatLog(got.entries), i+1, cmd)
+	for i, cmd := range []string{"", "set x", "set y"} {
+		want := entry(1, cmd)
+		if cmd == "" {
+			want = LogEntry{Term: 1}
+		}
+		if got := p.logSaves[i]; got.from != i+1 || !sameEntries(got.entries, []LogEntry{want}) {
+			t.Errorf("log save %d = {from %d, %s}, want {from %d, [1:%q]}", i, got.from, formatLog(got.entries), i+1, cmd)
 		}
 	}
 	checkStoredEqualsLog(t, n)
@@ -453,8 +461,8 @@ func TestProposeSaveFailure(t *testing.T) {
 			t.Fatalf("Propose = (%d, %d, true), want ok false", index, term)
 		}
 		n.WaitForRPCs()
-		if s := n.Status(); s.LastLogIndex != 0 || s.CommitIndex != 0 {
-			t.Errorf("Status = %+v, want an empty log and nothing committed", s)
+		if s := n.Status(); s.LastLogIndex != 1 || s.CommitIndex != 1 {
+			t.Errorf("Status = %+v, want only the no-op logged and committed", s)
 		}
 		if got := len(tr.appendEntriesSent()); got != sent {
 			t.Errorf("%d AppendEntries were sent for an entry that was not saved", got-sent)
@@ -462,8 +470,8 @@ func TestProposeSaveFailure(t *testing.T) {
 		checkStoredEqualsLog(t, n)
 
 		p.failLog = nil
-		if index, _, ok := n.Propose([]byte("y")); !ok || index != 1 {
-			t.Errorf("Propose after recovery = (%d, _, %v), want index 1", index, ok)
+		if index, _, ok := n.Propose([]byte("y")); !ok || index != 2 {
+			t.Errorf("Propose after recovery = (%d, _, %v), want index 2", index, ok)
 		}
 		n.WaitForRPCs()
 		checkStoredEqualsLog(t, n)
@@ -476,8 +484,8 @@ func TestProposeSaveFailure(t *testing.T) {
 		if _, _, ok := n.Propose([]byte("x")); ok {
 			t.Fatal("Propose succeeded although the entry could not be saved")
 		}
-		if s := n.Status(); s.CommitIndex != 0 || s.LastLogIndex != 0 {
-			t.Errorf("Status = %+v, want nothing logged or committed", s)
+		if s := n.Status(); s.CommitIndex != 1 || s.LastLogIndex != 1 {
+			t.Errorf("Status = %+v, want only the no-op logged and committed", s)
 		}
 	})
 }

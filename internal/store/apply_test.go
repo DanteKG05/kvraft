@@ -69,11 +69,43 @@ func TestApply(t *testing.T) {
 			name: "malformed last command still becomes LastApplied",
 			steps: []step{
 				{1, EncodePut("a", "1")},
-				{2, nil},
+				{2, []byte{0x09, 'x'}},
 			},
 			want:            map[string]string{"a": "1"},
 			wantLastApplied: 2,
 			wantLog:         []string{"skipping malformed command", "index=2"},
+		},
+		{
+			name: "empty command is a no-op whose index counts and is not logged",
+			steps: []step{
+				{1, nil},
+				{2, EncodePut("a", "1")},
+				{3, []byte{}},
+				{4, EncodeDelete("a")},
+				{5, nil},
+			},
+			want:            map[string]string{},
+			wantLastApplied: 5,
+		},
+		{
+			name: "a no-op at an index already applied is ignored like any other command",
+			steps: []step{
+				{1, EncodePut("a", "1")},
+				{1, nil},
+			},
+			want:            map[string]string{"a": "1"},
+			wantLastApplied: 1,
+			wantLog:         []string{"apply out of order", "index=1", "last_applied=1"},
+		},
+		{
+			name: "a gap before a no-op is still logged",
+			steps: []step{
+				{1, EncodePut("a", "1")},
+				{3, nil},
+			},
+			want:            map[string]string{"a": "1"},
+			wantLastApplied: 3,
+			wantLog:         []string{"apply skipped committed entries", "index=3", "last_applied=1"},
 		},
 		{
 			name: "repeated index is ignored",
@@ -99,7 +131,7 @@ func TestApply(t *testing.T) {
 		{
 			name: "lower index after a malformed one is ignored",
 			steps: []step{
-				{1, nil},
+				{1, []byte{0x09, 'x'}},
 				{1, EncodePut("a", "1")},
 			},
 			want:            map[string]string{},

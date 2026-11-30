@@ -12,6 +12,10 @@ package store
 //     reached the store, which breaks the raft.StateMachine contract and
 //     leaves this replica behind the others. Apply logs an error and then
 //     handles the command as usual; it cannot recover the missing entry.
+//   - An empty command is the no-op a new Raft leader appends (§8,
+//     DECISIONS.md D018): nothing is executed, nothing is logged, and index
+//     becomes LastApplied, so that LastApplied keeps matching Raft's own
+//     lastApplied and the gap check below stays meaningful.
 //   - A command DecodeCommand rejects is logged and skipped, and index
 //     becomes LastApplied (see "Malformed commands" in the package doc).
 //   - Otherwise the put or delete is executed and index becomes LastApplied.
@@ -19,7 +23,16 @@ package store
 // Apply does not retain command.
 func (s *Store) Apply(index int, command []byte) {
 	// Decode before locking: it only reads command and copies out of it.
-	c, err := DecodeCommand(command)
+	// An empty command is not an error here (see above), only in
+	// DecodeCommand, whose input is a client command.
+	var (
+		c   Command
+		err error
+	)
+	noop := len(command) == 0
+	if !noop {
+		c, err = DecodeCommand(command)
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -33,6 +46,9 @@ func (s *Store) Apply(index int, command []byte) {
 			"index", index, "last_applied", s.lastApplied)
 	}
 	s.lastApplied = index
+	if noop {
+		return
+	}
 	if err != nil {
 		s.logger.Error("skipping malformed command",
 			"index", index, "len", len(command), "err", err)

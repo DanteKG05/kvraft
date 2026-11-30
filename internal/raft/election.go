@@ -202,18 +202,35 @@ func (n *Node) becomeFollower() {
 // becomeLeader makes the candidate the leader of its current term after it
 // won a majority of votes (§5.2), and initializes the leader state of
 // Figure 2: nextIndex to the leader's last log index + 1 and matchIndex to
-// 0 for every peer, then starts sending heartbeats, the first round
-// immediately (Figure 2, Leaders). The caller must hold n.mu and the node
-// must be running.
+// 0 for every peer. It then appends a no-op entry of the new term (§8, see
+// appendNoOp) and starts sending heartbeats, the first round immediately
+// (Figure 2, Leaders), which therefore carries that entry. The caller must
+// hold n.mu and the node must be running.
+//
+// If the no-op cannot be saved the node does not become leader: it stays a
+// candidate, as if the election had not been won yet, and the next
+// election timeout or vote reply tries again. A leader that cannot store
+// its own entries could not commit anything in its term anyway.
 func (n *Node) becomeLeader() {
+	noop := LogEntry{Term: n.currentTerm}
+	if err := n.persister.AppendEntries(n.lastLogIndex()+1, []LogEntry{noop}); err != nil {
+		n.logger.Error("won election but could not persist the no-op entry, not becoming leader",
+			"term", n.currentTerm, "role", n.role.String(), "index", n.lastLogIndex()+1, "err", err)
+		return
+	}
 	n.role = Leader
 	n.leaderID = n.id
 	n.nextIndex = make(map[string]int, len(n.peers))
 	n.matchIndex = make(map[string]int, len(n.peers))
 	for _, p := range n.peers {
+		// Before the no-op, so the first AppendEntries to each peer carries it.
 		n.nextIndex[p] = n.lastLogIndex() + 1
 		n.matchIndex[p] = 0
 	}
-	n.logger.Info("won election", "term", n.currentTerm, "role", n.role.String(), "votes", n.election.votes)
+	n.log = append(n.log, noop)
+	n.logger.Info("won election", "term", n.currentTerm, "role", n.role.String(), "votes", n.election.votes,
+		"noop_index", n.lastLogIndex())
+	// A single-node cluster commits the no-op here, with no peer to ask.
+	n.advanceCommitIndex()
 	n.startHeartbeats()
 }

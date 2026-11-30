@@ -34,6 +34,9 @@ func acceptAll(_ context.Context, _ string, args AppendEntriesArgs) (AppendEntri
 	return AppendEntriesReply{Term: args.Term, Success: true}, nil
 }
 
+// TestLeaderSendsHeartbeatsOnElection checks the first round of a new
+// leadership: one AppendEntries per peer, at once, carrying the no-op entry
+// of the new term (§8, D018) and nothing else.
 func TestLeaderSendsHeartbeatsOnElection(t *testing.T) {
 	_, tr, _, _ := newLeader(t, acceptAll)
 	sent := tr.appendEntriesSent()
@@ -43,8 +46,9 @@ func TestLeaderSendsHeartbeatsOnElection(t *testing.T) {
 	want := AppendEntriesArgs{Term: 1, LeaderID: "n1", PrevLogIndex: 0, PrevLogTerm: 0, LeaderCommit: 0}
 	for _, args := range sent {
 		if args.Term != want.Term || args.LeaderID != want.LeaderID || args.PrevLogIndex != want.PrevLogIndex ||
-			args.PrevLogTerm != want.PrevLogTerm || args.LeaderCommit != want.LeaderCommit || len(args.Entries) != 0 {
-			t.Errorf("heartbeat = %+v, want %+v with no entries", args, want)
+			args.PrevLogTerm != want.PrevLogTerm || args.LeaderCommit != want.LeaderCommit ||
+			len(args.Entries) != 1 || args.Entries[0].Term != 1 || len(args.Entries[0].Command) != 0 {
+			t.Errorf("heartbeat = %+v, want %+v carrying one empty entry of term 1", args, want)
 		}
 	}
 }

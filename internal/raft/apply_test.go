@@ -96,7 +96,9 @@ func waitFor(t *testing.T, n *Node, index, term int) error {
 
 // TestApplyLoopAppliesCommittedEntriesInOrder checks Figure 2's apply rule
 // on a single-node cluster, where Propose commits at once: every entry
-// reaches the state machine once, in index order, with its own command.
+// reaches the state machine once, in index order, with its own command. The
+// first entry is the leader's no-op (D018), which the state machine sees as
+// an empty command.
 func TestApplyLoopAppliesCommittedEntriesInOrder(t *testing.T) {
 	sm := &recordingSM{}
 	n := startSingleNodeLeader(t, sm)
@@ -112,10 +114,10 @@ func TestApplyLoopAppliesCommittedEntriesInOrder(t *testing.T) {
 		}
 	}
 	indices, cmds := sm.applied()
-	if want := []int{1, 2, 3, 4}; !slices.Equal(indices, want) {
+	if want := []int{1, 2, 3, 4, 5}; !slices.Equal(indices, want) {
 		t.Errorf("applied indices = %v, want %v", indices, want)
 	}
-	if want := []string{"a", "b", "c", "d"}; !slices.Equal(cmds, want) {
+	if want := []string{"", "a", "b", "c", "d"}; !slices.Equal(cmds, want) {
 		t.Errorf("applied commands = %v, want %v", cmds, want)
 	}
 	if s := n.Status(); s.LastApplied != last || s.CommitIndex != last {
@@ -129,6 +131,7 @@ func TestApplyLoopAppliesCommittedEntriesInOrder(t *testing.T) {
 func TestApplyLoopDoesNotHoldTheLock(t *testing.T) {
 	sm := &recordingSM{block: make(chan struct{}), entered: make(chan struct{}, 8)}
 	n := startSingleNodeLeader(t, sm)
+	// Index 1 is the leader's no-op, which blocks in Apply first.
 	index, term, _ := n.Propose([]byte("a"))
 	<-sm.entered // Apply is running and stuck
 
@@ -139,8 +142,8 @@ func TestApplyLoopDoesNotHoldTheLock(t *testing.T) {
 	}()
 	select {
 	case s := <-done:
-		if s.LastApplied != 0 || s.CommitIndex != 2 {
-			t.Errorf("Status during Apply = %+v, want LastApplied 0 and CommitIndex 2", s)
+		if s.LastApplied != 0 || s.CommitIndex != 3 {
+			t.Errorf("Status during Apply = %+v, want LastApplied 0 and CommitIndex 3", s)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Propose and Status blocked while Apply was running")
@@ -150,11 +153,11 @@ func TestApplyLoopDoesNotHoldTheLock(t *testing.T) {
 	if err := waitFor(t, n, index, term); err != nil {
 		t.Fatalf("WaitApplied: %v", err)
 	}
-	if err := waitFor(t, n, 2, term); err != nil {
+	if err := waitFor(t, n, 3, term); err != nil {
 		t.Fatalf("WaitApplied: %v", err)
 	}
-	if indices, _ := sm.applied(); !slices.Equal(indices, []int{1, 2}) {
-		t.Errorf("applied indices = %v, want [1 2]", indices)
+	if indices, _ := sm.applied(); !slices.Equal(indices, []int{1, 2, 3}) {
+		t.Errorf("applied indices = %v, want [1 2 3]", indices)
 	}
 }
 

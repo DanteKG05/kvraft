@@ -471,14 +471,14 @@ func TestLeaderOverFilePersisterStoresProposals(t *testing.T) {
 		t.Fatalf("Status = %+v, want leader", s)
 	}
 	idx, term, ok := n.Propose([]byte("x"))
-	if !ok || idx != 1 {
-		t.Fatalf("Propose = (%d, %d, %v), want index 1 and ok", idx, term, ok)
+	if !ok || idx != 2 {
+		t.Fatalf("Propose = (%d, %d, %v), want index 2 (after the no-op) and ok", idx, term, ok)
 	}
 	restarted, err := NewNode(restartCfg(NewFilePersister(path)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := restarted.Log(), []LogEntry{{Term: term, Command: []byte("x")}}; !sameEntries(got, want) {
+	if got, want := restarted.Log(), []LogEntry{{Term: term}, {Term: term, Command: []byte("x")}}; !sameEntries(got, want) {
 		t.Errorf("restarted log = %s, want %s", formatLog(got), formatLog(want))
 	}
 }

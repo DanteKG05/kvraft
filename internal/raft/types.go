@@ -72,7 +72,9 @@ type LogEntry struct {
 	// Command is an opaque, already-encoded state machine command. Raft
 	// never interprets it; it only replicates it and hands it to the
 	// StateMachine once committed. It is nil for the sentinel entry at
-	// index 0.
+	// index 0. An empty Command is a no-op: the entry a leader appends
+	// when it wins an election (§8, DECISIONS.md D018), which the
+	// StateMachine is still given so that it sees every index.
 	Command []byte
 }
 

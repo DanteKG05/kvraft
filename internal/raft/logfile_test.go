@@ -74,7 +74,8 @@ func TestEncodeLogRecordRefusals(t *testing.T) {
 
 // TestFilePersisterLogRoundTrip: what a new FilePersister on the same path
 // loads is what the old one stored, truncations included, and nil and empty
-// commands stay different (a nil command may mean a no-op, §8 and #33).
+// commands stay different (a leader's no-op, §8 and D018, is stored as nil;
+// every reader tests len, so the difference never matters to the node).
 func TestFilePersisterLogRoundTrip(t *testing.T) {
 	path := statePath(t)
 	p := NewFilePersister(path)

@@ -30,8 +30,10 @@
 // wins an election sends heartbeats (empty AppendEntries) to every peer at
 // a fixed interval shorter than that timeout, which keeps the followers
 // from starting elections of their own while it is alive (§5.2). The
-// leader appends a no-op entry of its own term at once, so that everything
-// before it commits within a round trip (§8, DECISIONS.md D018). It
+// leader appends a no-op entry of its own term at once (an empty command
+// that the state machine is given and ignores), and its first round of
+// AppendEntries carries it, so that everything before it commits within a
+// round trip (§8, DECISIONS.md D018). It
 // accepts commands through Propose, sends each peer the entries it is
 // missing, and commits an entry once a majority stores it, if it is
 // from the leader's own term (§5.3, §5.4.2). Every node, leader or

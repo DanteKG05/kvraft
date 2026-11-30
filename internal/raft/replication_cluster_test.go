@@ -199,14 +199,11 @@ func TestClusterLaggingFollowerCatchesUp(t *testing.T) {
 // A leader appends a no-op of its own term when it wins (D018) and sends
 // it in the same AppendEntries as the entries it repairs, so a leader can
 // never learn that "a" is on a majority without learning the same of its
-// no-op, which it then commits and "a" with it. That is the point of the
-// no-op (§8), and it means this cluster cannot show a leader that counts
-// replicas of "a" and wrongly commits: that rule is pinned by the Figure 8
-// cases of TestHandleAppendEntriesReply. What the cluster can still show
-// is the state the paper's Figure 8 starts from, "a" on a majority, from an
-// earlier term and uncommitted, and that a later leader may overwrite it
-// without breaking State Machine Safety. Requests have to be lost to get
-// there, as a crash loses them in the paper: in (b) every AppendEntries
+// no-op, which it then commits and "a" with it (D018 explains why that
+// leaves the counting rule to a unit test). The cluster can still reach the
+// state the paper's Figure 8 starts from, "a" on a majority, from an earlier
+// term and uncommitted, but requests have to be lost to get there, as a
+// crash loses them in the paper: in (b) every AppendEntries
 // from the three nodes is lost, so s5 wins with nothing replicated, and in
 // (c) every AppendEntries is lost except those to x, so w's no-op is on w
 // and x only, two of five. The filter stays on when figure8 returns, so w
@@ -266,6 +263,12 @@ func figure8(t *testing.T, c *cluster) (aTerm int, s5 string, w raft.Status) {
 // concurrent RPCs are scheduled; settle checks safety either way. Several
 // seeds reproduce the overwrite on every run, and when all seeds run the
 // test requires at least one of them to.
+//
+// With the no-op (D018) this is a test of the overwrite path and of State
+// Machine Safety (settle), and its CommitIndex check is a check of state,
+// not of the rule: that a leader does not commit an earlier-term entry by
+// counting replicas is pinned by the Figure 8 cases of
+// TestHandleAppendEntriesReply.
 func TestClusterFigure8(t *testing.T) {
 	const seeds = 10
 	ran, overwritten := 0, 0

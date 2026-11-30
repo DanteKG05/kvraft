@@ -38,8 +38,8 @@ type StateMachine interface {
 	// An empty command is a no-op that a new leader appends to its log
 	// (§8, DECISIONS.md D018). Apply must treat it as "nothing to execute"
 	// and still count its index as applied, so that the state machine's
-	// view of the log has no gaps. Raft never passes an empty command for
-	// any other reason, as long as callers of Propose do not either.
+	// view of the log has no gaps. Raft produces an empty command only for
+	// this no-op; callers of Propose should not propose one.
 	Apply(index int, command []byte)
 }
 

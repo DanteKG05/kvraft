@@ -71,6 +71,33 @@ func TestNoOpIsSavedBeforeItIsSent(t *testing.T) {
 	}
 }
 
+// TestBecomeLeaderRetriesOnALaterVoteReply: when the no-op could not be
+// saved, a vote reply that arrives after the disk has recovered completes the
+// election, and the no-op is saved once.
+func TestBecomeLeaderRetriesOnALaterVoteReply(t *testing.T) {
+	p := &recordingPersister{failLog: errors.New("disk full")}
+	tr := &scriptedTransport{vote: denyAll, appendEntries: acceptAll}
+	n, clock := newTimedNode(t, []string{"n2", "n3"}, tr, p)
+	fire(t, n, clock)
+	n.WaitForRPCs()
+	if s := n.Status(); s.Role != Candidate {
+		t.Fatalf("Status = %+v, want a candidate (every vote was denied)", s)
+	}
+
+	p.failLog = nil
+	n.mu.Lock()
+	e := n.election
+	n.mu.Unlock()
+	n.handleVoteReply(e, "n2", RequestVoteReply{Term: 1, VoteGranted: true}, nil)
+	n.WaitForRPCs()
+	if s := n.Status(); s.Role != Leader || s.Term != 1 || s.LastLogIndex != 1 {
+		t.Fatalf("Status = %+v, want leader of term 1 with its no-op", s)
+	}
+	if len(p.logSaves) != 1 {
+		t.Errorf("log saves = %+v, want the no-op saved exactly once", p.logSaves)
+	}
+}
+
 // TestNoOpCommitsAlone: in a single-node cluster the node's own copy is a
 // majority, so the no-op is committed, and applied, as soon as the node
 // wins, without a Propose and without any RPC.

@@ -115,8 +115,8 @@ type cluster struct {
 	// restarts counts the restarts of each node, so a restarted node's
 	// random timeouts differ from those of the node it replaces.
 	restarts map[string]int
-	// drop, if set, selects the AppendEntries RPCs the cluster loses (see
-	// setDrop).
+	// dropMu guards drop, which, if set, selects the AppendEntries RPCs the
+	// cluster loses (see setDrop).
 	dropMu sync.Mutex
 	drop   func(to string, args raft.AppendEntriesArgs) bool
 }
@@ -125,8 +125,8 @@ type cluster struct {
 // is true, where to is the receiver and args.LeaderID the sender, until it
 // is called again; nil loses none. It is finer than a partition: a test can
 // let a new leader's first requests reach one peer only, which is how
-// Figure 8 is built with a leader that appends a no-op (D018). Call it only
-// between steps, with no RPC in flight.
+// Figure 8 is built with a leader that appends a no-op (D018). A call
+// affects the RPCs sent after it.
 func (c *cluster) setDrop(f func(to string, args raft.AppendEntriesArgs) bool) {
 	c.dropMu.Lock()
 	defer c.dropMu.Unlock()
@@ -387,11 +387,15 @@ func TestClusterElectsOneLeader(t *testing.T) {
 			if l.Term != 1 {
 				t.Errorf("leader %s elected in term %d, want 1", l.ID, l.Term)
 			}
+			voters := 0
 			for _, id := range c.ids {
 				if id == l.ID {
 					continue
 				}
 				s := c.nodes[id].Status()
+				if s.VotedFor == l.ID {
+					voters++
+				}
 				// A follower that heard the new leader's first AppendEntries before
 				// its RequestVote has not voted: it already holds the leader's
 				// no-op (D018), so the candidate's log is no longer as up to
@@ -400,6 +404,11 @@ func TestClusterElectsOneLeader(t *testing.T) {
 				if s.Role != raft.Follower || s.Term != 1 || s.LeaderID != l.ID || (s.VotedFor != l.ID && s.VotedFor != "") {
 					t.Errorf("%s: Status = %+v, want a follower in term 1 of leader %s that did not vote for anyone else", id, s, l.ID)
 				}
+			}
+			// The leader won a majority, itself and at least one follower in a
+			// 3-node cluster, and a granted vote is never cleared within a term.
+			if voters < 1 {
+				t.Errorf("no follower voted for leader %s, which cannot have won", l.ID)
 			}
 		})
 	}

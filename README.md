@@ -21,8 +21,10 @@ curl -X DELETE localhost:8080/kv/greeting
 
 curl localhost:8080/status
 # once the first election timeout (150–300ms) has passed:
-# {"id":"n1","role":"leader","term":1,"voted_for":"n1","leader_id":"n1","commit_index":0,...}
+# {"id":"n1","role":"leader","term":1,"voted_for":"n1","leader_id":"n1","commit_index":1,...}
 ```
+
+`commit_index` is 1 before any write because a new leader appends a no-op entry of its own term, which a single node commits at once (§8, [D018](DECISIONS.md)). A client's first write is therefore log index 2.
 
 `-id` sets the node's Raft ID (default `n1`).
 

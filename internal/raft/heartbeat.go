@@ -12,7 +12,7 @@ import "context"
 // up to date gets an empty request, a heartbeat in the paper's sense, and
 // a peer that is behind gets the entries it is missing (D012).
 
-// startHeartbeats sends the first round of heartbeats of a new leadership
+// startHeartbeats sends the first round of AppendEntries of a new leadership
 // and arms the heartbeat timer. It creates leaderCtx, the parent context of
 // every AppendEntries of this leadership (heartbeats, replication and
 // back-off retries alike), so stepping down can cancel the ones still in

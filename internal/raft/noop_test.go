@@ -71,24 +71,38 @@ func TestNoOpIsSavedBeforeItIsSent(t *testing.T) {
 	}
 }
 
-// TestBecomeLeaderRetriesOnALaterVoteReply: when the no-op could not be
-// saved, a vote reply that arrives after the disk has recovered completes the
-// election, and the no-op is saved once.
+// TestBecomeLeaderRetriesOnALaterVoteReply: in a 5-node cluster (quorum 3)
+// the vote that completes the majority arrives while the no-op cannot be
+// saved, so the node stays a candidate; a further granted reply after the
+// disk has recovered completes the election, and the no-op is saved once.
+// The RPCs deny every vote, and the replies are handed to handleVoteReply
+// directly, so the test controls which reply is the quorum-completing one.
 func TestBecomeLeaderRetriesOnALaterVoteReply(t *testing.T) {
-	p := &recordingPersister{failLog: errors.New("disk full")}
+	p := &recordingPersister{}
 	tr := &scriptedTransport{vote: denyAll, appendEntries: acceptAll}
-	n, clock := newTimedNode(t, []string{"n2", "n3"}, tr, p)
+	n, clock := newTimedNode(t, []string{"n2", "n3", "n4", "n5"}, tr, p)
 	fire(t, n, clock)
 	n.WaitForRPCs()
-	if s := n.Status(); s.Role != Candidate {
-		t.Fatalf("Status = %+v, want a candidate (every vote was denied)", s)
-	}
-
-	p.failLog = nil
 	n.mu.Lock()
 	e := n.election
 	n.mu.Unlock()
-	n.handleVoteReply(e, "n2", RequestVoteReply{Term: 1, VoteGranted: true}, nil)
+	if s := n.Status(); s.Role != Candidate || s.Term != 1 {
+		t.Fatalf("Status = %+v, want a candidate of term 1 (every vote was denied)", s)
+	}
+	grant := RequestVoteReply{Term: 1, VoteGranted: true}
+
+	p.failLog = errors.New("disk full")
+	n.handleVoteReply(e, "n2", grant, nil) // 2 votes of 3 needed
+	n.handleVoteReply(e, "n3", grant, nil) // 3 votes: the majority, but the no-op cannot be saved
+	if s := n.Status(); s.Role != Candidate || s.LastLogIndex != 0 {
+		t.Fatalf("Status = %+v, want a candidate with an empty log after the failed save", s)
+	}
+	if len(p.logSaves) != 0 {
+		t.Fatalf("log saves = %+v, want none while the disk fails", p.logSaves)
+	}
+
+	p.failLog = nil
+	n.handleVoteReply(e, "n4", grant, nil) // a later reply retries
 	n.WaitForRPCs()
 	if s := n.Status(); s.Role != Leader || s.Term != 1 || s.LastLogIndex != 1 {
 		t.Fatalf("Status = %+v, want leader of term 1 with its no-op", s)

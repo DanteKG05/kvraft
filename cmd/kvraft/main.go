@@ -8,6 +8,12 @@
 // reports the Raft node's state. With no peers the Raft node elects itself
 // leader at its first election timeout; the multi-process transport (#14)
 // is what will let a cluster span processes.
+//
+// With -data-dir the node keeps its term, vote and log in that directory
+// (raft.FilePersister, DECISIONS.md D015 and D017) and a restarted process
+// resumes from them; without it everything is in memory and a restart
+// starts from nothing. The key-value map itself is never stored: it is
+// rebuilt by applying the log again (D003, D014).
 package main
 
 import (
@@ -15,10 +21,13 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/DanteKG05/kvraft/internal/raft"
@@ -28,40 +37,94 @@ import (
 func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address")
 	id := flag.String("id", "n1", "Raft node ID")
+	dataDir := flag.String("data-dir", "", "directory for the node's term, vote and log (created if missing); empty keeps them in memory, so a restart forgets everything")
 	flag.Parse()
 
 	// The store's log lines carry the node ID, as the Raft node's do
 	// (DECISIONS.md D013).
 	s := store.NewWithLogger(slog.Default().With("node", *id))
-	node, err := newSingleNode(*id, raft.SystemClock{}, s)
+	p, err := openPersister(*dataDir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	node, err := newSingleNode(*id, raft.SystemClock{}, s, p)
 	if err != nil {
 		log.Fatal(err)
 	}
 	node.Start()
 
+	if *dataDir == "" {
+		log.Printf("kvraft node %s keeps its state in memory (no -data-dir)", *id)
+	} else {
+		log.Printf("kvraft node %s keeps its state in %s", *id, *dataDir)
+	}
 	log.Printf("kvraft node %s listening on %s", *id, *addr)
 	// A single node has no follower to redirect from, so no addresses; the
 	// multi-process transport (#14) is where they come from.
 	log.Fatal(http.ListenAndServe(*addr, newHandler(s, node, nil)))
 }
 
-// newSingleNode builds a one-node Raft cluster on clock whose committed
-// commands go to sm. Its own vote is a majority, so once started it becomes
-// leader at its first election timeout. It has no peers, so it never sends
-// an RPC (noPeers) until the multi-process transport (#14).
+// stateFileName is the name of the term-and-vote file inside the data
+// directory. raft.FilePersister keeps the log next to it, in a file named
+// stateFileName+".log" (D017), so the directory holds exactly these two.
+const stateFileName = "raft-state"
+
+// openPersister returns the raft.Persister for dataDir. An empty dataDir
+// gives a raft.MemoryPersister. Otherwise the directory is created if it is
+// missing (mode 0700) and the result is a raft.FilePersister over the files
+// stateFileName and stateFileName+".log" in it; the files themselves are
+// created by the persister when the node first saves something, and a
+// directory that already holds them resumes the node they belong to.
 //
-// Its term and vote are kept in memory on purpose: Config.Persister is
-// required with no default (DECISIONS.md D008), and a node with no peers
-// has no vote that another node could rely on. raft.FilePersister (D015)
-// exists, but it cannot store the log yet (D016), so a node over it would
-// refuse every proposal; the binary uses it once the log file exists and a
-// restarted node can therefore rejoin a cluster.
-func newSingleNode(id string, clock raft.Clock, sm raft.StateMachine) (*raft.Node, error) {
+// raft.NewFilePersister requires an existing directory and leaves its
+// durability to the caller (D015), so this function makes a directory it
+// created durable: it fsyncs the parent of dataDir. Without that, a crash
+// right after the node's first vote could lose the directory entry and the
+// vote with it. Ancestors above the parent that MkdirAll also had to create
+// are not synced; give the flag a path whose parent exists.
+func openPersister(dataDir string) (raft.Persister, error) {
+	if dataDir == "" {
+		return &raft.MemoryPersister{}, nil
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("kvraft: creating data directory: %w", err)
+	}
+	if err := syncDir(filepath.Dir(filepath.Clean(dataDir))); err != nil {
+		return nil, fmt.Errorf("kvraft: syncing the parent of the data directory: %w", err)
+	}
+	return raft.NewFilePersister(filepath.Join(dataDir, stateFileName)), nil
+}
+
+// syncDir fsyncs the directory at path, which makes the entries created in
+// it durable. It assumes a POSIX file system, as raft.FilePersister does.
+func syncDir(path string) error {
+	d, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return err
+	}
+	return d.Close()
+}
+
+// newSingleNode builds a one-node Raft cluster on clock whose committed
+// commands go to sm and whose term, vote and log are kept in p. Its own
+// vote is a majority, so once started it becomes leader at its first
+// election timeout. It has no peers, so it never sends an RPC (noPeers)
+// until the multi-process transport (#14).
+//
+// p is required (DECISIONS.md D008). A node built over a persister that
+// already holds state resumes from it: it starts as a follower in the saved
+// term, with the saved vote and log, and is elected again at its first
+// election timeout in the next term.
+func newSingleNode(id string, clock raft.Clock, sm raft.StateMachine, p raft.Persister) (*raft.Node, error) {
 	return raft.NewNode(raft.Config{
 		ID:           id,
 		Transport:    noPeers{},
 		StateMachine: sm,
-		Persister:    &raft.MemoryPersister{},
+		Persister:    p,
 		Clock:        clock,
 	})
 }

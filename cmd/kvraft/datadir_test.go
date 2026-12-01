@@ -1,0 +1,204 @@
+package main
+
+import (
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/DanteKG05/kvraft/internal/fakeclock"
+	"github.com/DanteKG05/kvraft/internal/raft"
+	"github.com/DanteKG05/kvraft/internal/store"
+)
+
+func TestOpenPersister(t *testing.T) {
+	t.Run("no directory keeps the state in memory", func(t *testing.T) {
+		p, err := openPersister("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := p.(*raft.MemoryPersister); !ok {
+			t.Errorf("openPersister(\"\") = %T, want *raft.MemoryPersister", p)
+		}
+	})
+
+	t.Run("creates a missing directory", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "node1")
+		p, err := openPersister(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := p.(*raft.FilePersister); !ok {
+			t.Errorf("openPersister(%q) = %T, want *raft.FilePersister", dir, p)
+		}
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
+			t.Fatalf("data directory not created: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o700 {
+			t.Errorf("data directory mode = %o, want 700", perm)
+		}
+	})
+
+	t.Run("keeps an existing directory and its contents", func(t *testing.T) {
+		dir := t.TempDir()
+		keep := filepath.Join(dir, "keep")
+		if err := os.WriteFile(keep, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openPersister(dir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(keep); err != nil {
+			t.Errorf("existing file gone: %v", err)
+		}
+	})
+
+	t.Run("a file in the way is an error", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openPersister(path); err == nil {
+			t.Error("openPersister over a regular file succeeded, want an error")
+		}
+	})
+
+	t.Run("the files are named after the state file", func(t *testing.T) {
+		dir := t.TempDir()
+		p, err := openPersister(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.SaveState(raft.PersistentState{CurrentTerm: 1, VotedFor: "n1"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.AppendEntries(1, []raft.LogEntry{{Term: 1, Command: []byte("c")}}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.(io.Closer).Close() })
+		for _, name := range []string{stateFileName, stateFileName + ".log"} {
+			if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+				t.Errorf("expected %s in the data directory: %v", name, err)
+			}
+		}
+	})
+}
+
+// diskNode is a one-node cluster over a data directory: the node, its store
+// and an HTTP server, on a fake clock of its own.
+type diskNode struct {
+	clock *fakeclock.Clock
+	node  *raft.Node
+	url   string
+}
+
+// startOverDir builds a node the way main does over dataDir, as a process
+// started for the first or the n-th time would, and starts it. The node,
+// the server and the persister's file are closed when the test ends, but
+// stopNode can end the node earlier to stand in for a crash.
+func startOverDir(t *testing.T, dataDir string) *diskNode {
+	t.Helper()
+	p, err := openPersister(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if c, ok := p.(io.Closer); ok { // a MemoryPersister has nothing to close
+			_ = c.Close()
+		}
+	})
+	clock := fakeclock.New(time.Unix(1_000_000, 0))
+	s := store.NewWithLogger(slog.New(slog.DiscardHandler))
+	node, err := newSingleNode("n1", clock, s, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.Start()
+	t.Cleanup(node.Stop)
+	srv := httptest.NewServer(newHandler(s, node, nil))
+	t.Cleanup(srv.Close)
+	return &diskNode{clock: clock, node: node, url: srv.URL}
+}
+
+// elect fires the node's election timer and checks that it became leader.
+func (d *diskNode) elect(t *testing.T) raft.Status {
+	t.Helper()
+	if !d.clock.AdvanceToNext() {
+		t.Fatal("the node armed no election timer")
+	}
+	st := d.node.Status()
+	if st.Role != raft.Leader {
+		t.Fatalf("after its election timeout the node is %v, want Leader", st.Role)
+	}
+	return st
+}
+
+// TestRestartOverDataDirResumes writes through a node, builds a new node
+// over the same directory as a restarted process would, and checks that it
+// has the same term, vote and log, then that its first write brings the old
+// entries back into the store.
+func TestRestartOverDataDirResumes(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+
+	first := startOverDir(t, dir)
+	led := first.elect(t)
+	for k, v := range map[string]string{"a": "1", "b": "2"} {
+		if code, body := do(t, http.DefaultClient, "PUT", first.url+"/kv/"+k, v); code != http.StatusNoContent {
+			t.Fatalf("PUT %s: status %d %q, want 204", k, code, body)
+		}
+	}
+	before := first.node.Status()
+	if before.LastLogIndex < 2 {
+		t.Fatalf("log has %d entries after two writes, want at least 2", before.LastLogIndex)
+	}
+	first.node.Stop() // the process ends; the persister is closed at cleanup
+
+	second := startOverDir(t, dir)
+	st := second.node.Status()
+	if st.Term != led.Term || st.VotedFor != led.VotedFor {
+		t.Errorf("restarted node has term %d, vote %q; want term %d, vote %q", st.Term, st.VotedFor, led.Term, led.VotedFor)
+	}
+	if st.LastLogIndex != before.LastLogIndex || st.LastLogTerm != before.LastLogTerm {
+		t.Errorf("restarted node's log ends at index %d term %d; want index %d term %d",
+			st.LastLogIndex, st.LastLogTerm, before.LastLogIndex, before.LastLogTerm)
+	}
+	if st.Role == raft.Leader {
+		t.Errorf("restarted node is %v before its election timeout, want a follower: leadership is not persisted", st.Role)
+	}
+
+	// A new leader commits entries of earlier terms only together with one of
+	// its own (§5.4.2, D012), so the store is empty until a write lands in
+	// the new term; then replaying the log brings every key back.
+	if got := second.elect(t); got.Term <= led.Term {
+		t.Errorf("re-elected in term %d, want a term above %d", got.Term, led.Term)
+	}
+	if code, body := do(t, http.DefaultClient, "PUT", second.url+"/kv/c", "3"); code != http.StatusNoContent {
+		t.Fatalf("PUT c after the restart: status %d %q, want 204", code, body)
+	}
+	for k, want := range map[string]string{"a": "1", "b": "2", "c": "3"} {
+		if code, body := do(t, http.DefaultClient, "GET", second.url+"/kv/"+k, ""); code != http.StatusOK || body != want {
+			t.Errorf("GET %s after the restart = %d %q, want 200 %q", k, code, body, want)
+		}
+	}
+}
+
+// TestRestartWithoutDataDirForgets is the contrast: with no -data-dir the
+// same restart starts from term 0 with an empty log.
+func TestRestartWithoutDataDirForgets(t *testing.T) {
+	first := startOverDir(t, "")
+	first.elect(t)
+	if code, _ := do(t, http.DefaultClient, "PUT", first.url+"/kv/a", "1"); code != http.StatusNoContent {
+		t.Fatalf("PUT: status %d, want 204", code)
+	}
+	first.node.Stop()
+
+	second := startOverDir(t, "")
+	if st := second.node.Status(); st.Term != 0 || st.LastLogIndex != 0 {
+		t.Errorf("node over a fresh in-memory persister has term %d, log index %d; want 0, 0", st.Term, st.LastLogIndex)
+	}
+}

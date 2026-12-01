@@ -26,7 +26,7 @@ curl localhost:8080/status
 
 `-id` sets the node's Raft ID (default `n1`).
 
-`-data-dir <dir>` keeps the node's term, vote and log in that directory (created if missing), so a restarted node resumes from them: it comes back as a follower in the same term with the same log and is elected again at its first timeout. Without it the node keeps everything in memory and a restart starts from nothing.
+`-data-dir <dir>` keeps the node's term, vote and log in that directory (created if missing; its parent should already exist), so a restarted node resumes from them: it comes back as a follower in the same term with the same log and is elected again at its first timeout. Without it the node keeps everything in memory and a restart starts from nothing.
 
 ```bash
 go run ./cmd/kvraft -addr :8080 -data-dir ./data

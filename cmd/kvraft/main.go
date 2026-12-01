@@ -23,6 +23,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"log/slog"
 	"net/http"
@@ -77,26 +78,32 @@ const stateFileName = "raft-state"
 // directory that already holds them resumes the node they belong to.
 //
 // raft.NewFilePersister requires an existing directory and leaves its
-// durability to the caller (D015), so this function makes a directory it
-// created durable: it fsyncs the parent of dataDir. Without that, a crash
-// right after the node's first vote could lose the directory entry and the
-// vote with it. Ancestors above the parent that MkdirAll also had to create
-// are not synced; give the flag a path whose parent exists.
+// durability to the caller (D015), so when this function creates the
+// directory it also fsyncs its parent. Without that, a crash right after the
+// node's first vote could lose the directory entry and the vote with it. A
+// directory that already exists is not touched, so a start never needs more
+// than access to dataDir itself. Ancestors above the parent that MkdirAll
+// also had to create are not synced; give the flag a path whose parent
+// exists.
 func openPersister(dataDir string) (raft.Persister, error) {
 	if dataDir == "" {
 		return &raft.MemoryPersister{}, nil
 	}
+	_, statErr := os.Stat(dataDir)
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("kvraft: creating data directory: %w", err)
 	}
-	if err := syncDir(filepath.Dir(filepath.Clean(dataDir))); err != nil {
-		return nil, fmt.Errorf("kvraft: syncing the parent of the data directory: %w", err)
+	if errors.Is(statErr, fs.ErrNotExist) {
+		if err := syncDir(filepath.Dir(filepath.Clean(dataDir))); err != nil {
+			return nil, fmt.Errorf("kvraft: syncing the parent of the data directory: %w", err)
+		}
 	}
 	return raft.NewFilePersister(filepath.Join(dataDir, stateFileName)), nil
 }
 
 // syncDir fsyncs the directory at path, which makes the entries created in
-// it durable. It assumes a POSIX file system, as raft.FilePersister does.
+// it durable. It assumes a POSIX file system, as raft.FilePersister does. It
+// repeats the few lines of raft's unexported syncDir (#59 tracks sharing them).
 func syncDir(path string) error {
 	d, err := os.Open(path)
 	if err != nil {

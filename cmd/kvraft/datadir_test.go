@@ -80,13 +80,21 @@ func TestOpenPersister(t *testing.T) {
 		if err := p.AppendEntries(1, []raft.LogEntry{{Term: 1, Command: []byte("c")}}); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = p.(io.Closer).Close() })
+		t.Cleanup(func() { closePersister(p) })
 		for _, name := range []string{stateFileName, stateFileName + ".log"} {
 			if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 				t.Errorf("expected %s in the data directory: %v", name, err)
 			}
 		}
 	})
+}
+
+// closePersister releases p's file, if it has one; a MemoryPersister has
+// nothing to close.
+func closePersister(p raft.Persister) {
+	if c, ok := p.(io.Closer); ok {
+		_ = c.Close()
+	}
 }
 
 // diskNode is a one-node cluster over a data directory: the node, its store
@@ -99,19 +107,17 @@ type diskNode struct {
 
 // startOverDir builds a node the way main does over dataDir, as a process
 // started for the first or the n-th time would, and starts it. The node,
-// the server and the persister's file are closed when the test ends, but
-// stopNode can end the node earlier to stand in for a crash.
+// the server and the persister's file are closed when the test ends. A test
+// can call node.Stop early to end the node, and the persister stays open
+// until then on purpose, as a killed process would leave it; the next call
+// opens the same files with a persister of its own.
 func startOverDir(t *testing.T, dataDir string) *diskNode {
 	t.Helper()
 	p, err := openPersister(dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if c, ok := p.(io.Closer); ok { // a MemoryPersister has nothing to close
-			_ = c.Close()
-		}
-	})
+	t.Cleanup(func() { closePersister(p) })
 	clock := fakeclock.New(time.Unix(1_000_000, 0))
 	s := store.NewWithLogger(slog.New(slog.DiscardHandler))
 	node, err := newSingleNode("n1", clock, s, p)
@@ -184,6 +190,26 @@ func TestRestartOverDataDirResumes(t *testing.T) {
 		if code, body := do(t, http.DefaultClient, "GET", second.url+"/kv/"+k, ""); code != http.StatusOK || body != want {
 			t.Errorf("GET %s after the restart = %d %q, want 200 %q", k, code, body, want)
 		}
+	}
+}
+
+// TestCorruptDataDirRefusesToStart checks that a damaged state file stops
+// the node from being built (the binary then exits) instead of running as if
+// it had never voted, which D015 refuses for the same reason.
+func TestCorruptDataDirRefusesToStart(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, stateFileName), []byte("not a state record"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := openPersister(dir)
+	if err != nil {
+		t.Fatalf("openPersister: %v (the damage is found when the node loads its state)", err)
+	}
+	t.Cleanup(func() { closePersister(p) })
+	clock := fakeclock.New(time.Unix(1_000_000, 0))
+	if node, err := newSingleNode("n1", clock, store.New(), p); err == nil {
+		node.Stop()
+		t.Fatal("newSingleNode over a corrupt state file succeeded, want an error")
 	}
 }
 

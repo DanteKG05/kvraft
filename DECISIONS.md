@@ -1,6 +1,6 @@
 # Design decisions
 
-Short, append-only log of design choices. Each entry: context, decision, alternatives considered, consequences. Newest at the bottom. Reference the PR that made the decision.
+Short, append-only log of design choices. A later entry may add an `(Update: Dnnn)` pointer to an earlier one when it changes what that one says is still true; the earlier text is not rewritten. Each entry: context, decision, alternatives considered, consequences. Newest at the bottom. Reference the PR that made the decision.
 
 ---
 

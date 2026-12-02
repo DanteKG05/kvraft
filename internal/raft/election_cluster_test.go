@@ -3,6 +3,7 @@ package raft_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -67,10 +68,23 @@ func (g *gate) wait(ctx context.Context) error {
 	}
 }
 
-// gatedTransport passes RPCs to the network once the gate lets them.
+// gatedTransport passes RPCs to the network once the gate lets them, and
+// loses the AppendEntries RPCs that the cluster's drop function selects.
 type gatedTransport struct {
 	raft.Transport
 	gate *gate
+	c    *cluster
+}
+
+// errDropped is what a lost AppendEntries returns, as the network would
+// for a dropped message.
+var errDropped = errors.New("test: AppendEntries dropped")
+
+func (g gatedTransport) AppendEntries(ctx context.Context, peer string, args raft.AppendEntriesArgs) (raft.AppendEntriesReply, error) {
+	if g.c.shouldDrop(peer, args) {
+		return raft.AppendEntriesReply{}, errDropped
+	}
+	return g.Transport.AppendEntries(ctx, peer, args)
 }
 
 func (g gatedTransport) RequestVote(ctx context.Context, peer string, args raft.RequestVoteArgs) (raft.RequestVoteReply, error) {
@@ -101,6 +115,29 @@ type cluster struct {
 	// restarts counts the restarts of each node, so a restarted node's
 	// random timeouts differ from those of the node it replaces.
 	restarts map[string]int
+	// dropMu guards drop, which, if set, selects the AppendEntries RPCs the
+	// cluster loses (see setDrop).
+	dropMu sync.Mutex
+	drop   func(to string, args raft.AppendEntriesArgs) bool
+}
+
+// setDrop makes the cluster lose every AppendEntries for which f(to, args)
+// is true, where to is the receiver and args.LeaderID the sender, until it
+// is called again; nil loses none. It is finer than a partition: a test can
+// let a new leader's first requests reach one peer only, which is how
+// Figure 8 is built with a leader that appends a no-op (D018). A call
+// affects the RPCs sent after it.
+func (c *cluster) setDrop(f func(to string, args raft.AppendEntriesArgs) bool) {
+	c.dropMu.Lock()
+	defer c.dropMu.Unlock()
+	c.drop = f
+}
+
+func (c *cluster) shouldDrop(to string, args raft.AppendEntriesArgs) bool {
+	c.dropMu.Lock()
+	f := c.drop
+	c.dropMu.Unlock()
+	return f != nil && f(to, args)
 }
 
 // newCluster starts nodes n1..n<size> on a shared fake clock, with
@@ -133,7 +170,7 @@ func newClusterWith(t *testing.T, size int, seed uint64, sm func(id string) raft
 		clock:           c.clock,
 		electionTimeout: 150 * time.Millisecond,
 		seed:            &seed,
-		wrap:            func(tr raft.Transport) raft.Transport { return gatedTransport{tr, c.gate} },
+		wrap:            func(tr raft.Transport) raft.Transport { return gatedTransport{tr, c.gate, c} },
 		sm:              sm,
 		persisters:      c.persisters,
 	}
@@ -350,14 +387,28 @@ func TestClusterElectsOneLeader(t *testing.T) {
 			if l.Term != 1 {
 				t.Errorf("leader %s elected in term %d, want 1", l.ID, l.Term)
 			}
+			voters := 0
 			for _, id := range c.ids {
 				if id == l.ID {
 					continue
 				}
 				s := c.nodes[id].Status()
-				if s.Role != raft.Follower || s.Term != 1 || s.VotedFor != l.ID {
-					t.Errorf("%s: Status = %+v, want a follower in term 1 that voted for %s", id, s, l.ID)
+				if s.VotedFor == l.ID {
+					voters++
 				}
+				// A follower that heard the new leader's first AppendEntries before
+				// its RequestVote has not voted: it already holds the leader's
+				// no-op (D018), so the candidate's log is no longer as up to
+				// date as its own (§5.4.1) and the late request is refused.
+				// What it must never have done is vote for someone else.
+				if s.Role != raft.Follower || s.Term != 1 || s.LeaderID != l.ID || (s.VotedFor != l.ID && s.VotedFor != "") {
+					t.Errorf("%s: Status = %+v, want a follower in term 1 of leader %s that did not vote for anyone else", id, s, l.ID)
+				}
+			}
+			// The leader won a majority, itself and at least one follower in a
+			// 3-node cluster, and a granted vote is never cleared within a term.
+			if voters < 1 {
+				t.Errorf("no follower voted for leader %s, which cannot have won", l.ID)
 			}
 		})
 	}

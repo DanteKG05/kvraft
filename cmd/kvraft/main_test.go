@@ -115,9 +115,10 @@ func TestHTTPRoundTrip(t *testing.T) {
 	if code, _ := do(t, c, "GET", url+"/kv/x", ""); code != http.StatusNotFound {
 		t.Fatalf("GET after delete: want 404, got %d", code)
 	}
-	// Both writes went through the log, so the store applied indices 1 and 2.
-	if got := s.LastApplied(); got != 2 {
-		t.Errorf("LastApplied = %d, want 2", got)
+	// Index 1 is the leader's no-op (D018); both writes went through the log
+	// after it, so the store applied indices 1 to 3.
+	if got := s.LastApplied(); got != 3 {
+		t.Errorf("LastApplied = %d, want 3", got)
 	}
 }
 

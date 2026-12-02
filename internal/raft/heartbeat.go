@@ -12,7 +12,7 @@ import "context"
 // up to date gets an empty request, a heartbeat in the paper's sense, and
 // a peer that is behind gets the entries it is missing (D012).
 
-// startHeartbeats sends the first round of heartbeats of a new leadership
+// startHeartbeats sends the first round of AppendEntries of a new leadership
 // and arms the heartbeat timer. It creates leaderCtx, the parent context of
 // every AppendEntries of this leadership (heartbeats, replication and
 // back-off retries alike), so stepping down can cancel the ones still in
@@ -22,8 +22,10 @@ func (n *Node) startHeartbeats() {
 	n.leaderCtx, n.leaderCancel = context.WithCancel(n.ctx)
 	// Figure 2 (Leaders): "Upon election: send initial empty
 	// AppendEntries RPCs (heartbeat) to each server", so the other
-	// candidates of this term learn that they lost. nextIndex starts past
-	// the leader's last entry, so this first round carries no entries.
+	// candidates of this term learn that they lost. nextIndex starts at the
+	// no-op that becomeLeader appended, so this first round carries it
+	// (§8) and the leader learns within one round trip whether it can
+	// commit everything before it.
 	n.sendAppendEntries()
 	n.armHeartbeatTimer()
 }

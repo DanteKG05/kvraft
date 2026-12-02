@@ -51,9 +51,9 @@ func (c *cluster) leaderAmong(ids []string, minTerm int) (raft.Status, bool) {
 }
 
 // converge waits for the cluster to agree on one log: a single leader
-// whose last entry is from its own term (it proposes "final" if not, so
-// the entries before it can commit, §5.4.2), and every node holding that
-// log with all of it committed. It returns the leader's log.
+// whose whole log is committed, and every node holding that log. Its last
+// entry is always from its own term, the no-op it appended on winning (D018),
+// so the entries before it can commit (§5.4.2). It returns the leader's log.
 func (c *cluster) converge() []raft.LogEntry {
 	c.t.Helper()
 	var final []raft.LogEntry
@@ -66,9 +66,6 @@ func (c *cluster) converge() []raft.LogEntry {
 		}
 		if leader.ID == "" {
 			return false
-		}
-		if leader.LastLogTerm != leader.Term {
-			c.propose(leader.ID, "final")
 		}
 		final = c.nodes[leader.ID].Log()
 		for _, id := range c.ids {
@@ -108,16 +105,16 @@ func TestClusterReplicatesEntries(t *testing.T) {
 			t.Run(fmt.Sprintf("%d nodes, seed %d", size, seed), func(t *testing.T) {
 				c := newCluster(t, size, seed)
 				l := c.electLeader()
-				var want []string
+				want := []string{""} // the leader's no-op (D018)
 				for i := 1; i <= 5; i++ {
 					cmd := fmt.Sprintf("cmd%d", i)
-					if index := c.propose(l.ID, cmd); index != i {
-						t.Fatalf("Propose(%q) got index %d, want %d", cmd, index, i)
+					if index := c.propose(l.ID, cmd); index != i+1 {
+						t.Fatalf("Propose(%q) got index %d, want %d", cmd, index, i+1)
 					}
 					want = append(want, cmd)
 				}
-				if s := c.nodes[l.ID].Status(); s.CommitIndex != 5 {
-					t.Fatalf("leader CommitIndex = %d, want 5", s.CommitIndex)
+				if s := c.nodes[l.ID].Status(); s.CommitIndex != 6 {
+					t.Fatalf("leader CommitIndex = %d, want 6", s.CommitIndex)
 				}
 				for _, id := range otherIDs(c.ids, l.ID) {
 					if _, _, ok := c.nodes[id].Propose([]byte("x")); ok {
@@ -125,7 +122,7 @@ func TestClusterReplicatesEntries(t *testing.T) {
 					}
 				}
 
-				c.fireNext() // the leader's next heartbeat carries LeaderCommit 5
+				c.fireNext() // the leader's next heartbeat carries LeaderCommit 6
 				for _, id := range c.ids {
 					s := c.nodes[id].Status()
 					log := c.nodes[id].Log()
@@ -137,8 +134,8 @@ func TestClusterReplicatesEntries(t *testing.T) {
 							t.Errorf("%s holds an entry of term %d, want %d", id, e.Term, l.Term)
 						}
 					}
-					if s.CommitIndex != 5 {
-						t.Errorf("%s CommitIndex = %d, want 5", id, s.CommitIndex)
+					if s.CommitIndex != 6 {
+						t.Errorf("%s CommitIndex = %d, want 6", id, s.CommitIndex)
 					}
 				}
 			})
@@ -150,10 +147,10 @@ func TestClusterReplicatesEntries(t *testing.T) {
 // criterion of #7. A follower is cut off while the leader commits three
 // entries with the rest. When the partition heals, the follower's higher
 // term (it kept starting elections, and there is no Pre-Vote) deposes the
-// leader; the follower cannot win with its empty log, and whoever does
-// starts with nextIndex past its own last entry for every peer, so it
-// steps back to index 1 for the lagging follower before it can send it
-// the entries.
+// leader; the follower cannot win with a log that holds only the first
+// leader's no-op (D018), and whoever does starts with nextIndex past its
+// own last entry for every peer, so it steps back to index 2 for the
+// lagging follower before it can send it the entries.
 func TestClusterLaggingFollowerCatchesUp(t *testing.T) {
 	for _, size := range []int{3, 5} {
 		for seed := range uint64(5) {
@@ -165,20 +162,20 @@ func TestClusterLaggingFollowerCatchesUp(t *testing.T) {
 				for i := 1; i <= 3; i++ {
 					c.propose(l.ID, fmt.Sprintf("cmd%d", i))
 				}
-				if s := c.nodes[l.ID].Status(); s.CommitIndex != 3 {
-					t.Fatalf("leader CommitIndex = %d without %s, want 3 (a majority is left)", s.CommitIndex, lagging)
+				if s := c.nodes[l.ID].Status(); s.CommitIndex != 4 {
+					t.Fatalf("leader CommitIndex = %d without %s, want 4 (the no-op and 3 entries; a majority is left)", s.CommitIndex, lagging)
 				}
 				for range 10 {
 					c.fireNext()
 				}
-				if s := c.nodes[lagging].Status(); s.LastLogIndex != 0 || s.Term <= l.Term {
-					t.Fatalf("cut-off %s: Status = %+v, want an empty log and a term above %d", lagging, s, l.Term)
+				if s := c.nodes[lagging].Status(); s.LastLogIndex != 1 || s.Term <= l.Term {
+					t.Fatalf("cut-off %s: Status = %+v, want only the no-op in its log and a term above %d", lagging, s, l.Term)
 				}
 
 				c.net.Heal()
 				final := c.converge()
-				if got := commands(final)[:3]; !slices.Equal(got, []string{"cmd1", "cmd2", "cmd3"}) {
-					t.Errorf("final log starts %v, want the three committed commands", got)
+				if got := commands(final)[:4]; !slices.Equal(got, []string{"", "cmd1", "cmd2", "cmd3"}) {
+					t.Errorf("final log starts %v, want the no-op and the three committed commands", got)
 				}
 			})
 		}
@@ -190,22 +187,38 @@ func TestClusterLaggingFollowerCatchesUp(t *testing.T) {
 //	(a) s1 leads; cut off with s2 alone, it proposes "a", which reaches s2
 //	    only.
 //	(b) The other three elect s5, which is cut off from everyone before it
-//	    proposes "b", so "b" is on s5 alone.
+//	    replicates anything of its own term, so its "b" is on s5 alone.
 //	(c) Everyone but s5 can talk again. Only s1 or s2 can win the next
-//	    election (the other two have empty logs), and the winner, w,
-//	    brings the other two up to date: "a" is now on four of the five
-//	    nodes, but it is from an earlier term than w's.
+//	    election (the other two have shorter logs), and the winner, w,
+//	    brings one more node, x, up to date: "a" is now on three of the
+//	    five nodes, a majority, but it is from an earlier term than w's.
 //
 // The names follow the paper's servers, though which node plays which part
-// depends on the seed. It returns s1's term, s5's ID and w.
+// depends on the seed.
+//
+// A leader appends a no-op of its own term when it wins (D018) and sends
+// it in the same AppendEntries as the entries it repairs, so a leader can
+// never learn that "a" is on a majority without learning the same of its
+// no-op, which it then commits and "a" with it (D018 explains why that
+// leaves the counting rule to a unit test). The cluster can still reach the
+// state the paper's Figure 8 starts from, "a" on a majority, from an earlier
+// term and uncommitted, but requests have to be lost to get there, as a
+// crash loses them in the paper: in (b) every AppendEntries
+// from the three nodes is lost, so s5 wins with nothing replicated, and in
+// (c) every AppendEntries is lost except those to x, so w's no-op is on w
+// and x only, two of five. The filter stays on when figure8 returns, so w
+// cannot commit anything; the caller lifts it with c.setDrop(nil).
+//
+// It returns s1's term, s5's ID and w.
 func figure8(t *testing.T, c *cluster) (aTerm int, s5 string, w raft.Status) {
 	t.Helper()
-	s1 := c.electLeader()
+	s1 := c.electLeader() // its no-op is index 1, on every node
 	s2 := otherIDs(c.ids, s1.ID)[0]
 	rest := otherIDs(c.ids, s1.ID, s2)
 	c.net.Partition([]string{s1.ID, s2}, rest)
-	c.propose(s1.ID, "a")
+	c.propose(s1.ID, "a") // index 2
 
+	c.setDrop(func(_ string, args raft.AppendEntriesArgs) bool { return slices.Contains(rest, args.LeaderID) })
 	var leader5 raft.Status
 	c.fireUntil(50, "a leader among "+fmt.Sprint(rest), func() bool {
 		var ok bool
@@ -214,40 +227,48 @@ func figure8(t *testing.T, c *cluster) (aTerm int, s5 string, w raft.Status) {
 	})
 	s5 = leader5.ID
 	c.net.Partition([]string{s5}, c.ids)
-	c.propose(s5, "b")
+	c.propose(s5, "b") // index 3, after s5's own no-op at index 2
 
 	c.net.Heal()
 	mid := otherIDs(c.ids, s5)
+	x := otherIDs(rest, s5)[0]
 	c.net.Partition([]string{s5}, mid)
-	c.fireUntil(50, "a leader of "+fmt.Sprint(mid)+" holding \"a\" everywhere", func() bool {
+	c.setDrop(func(to string, _ raft.AppendEntriesArgs) bool { return to != x })
+	c.fireUntil(50, "a leader of "+fmt.Sprint(mid)+" whose \"a\" and no-op reached "+x, func() bool {
 		var ok bool
 		if w, ok = c.leaderAmong(mid, leader5.Term); !ok {
 			return false
 		}
-		for _, id := range mid {
-			if s := c.nodes[id].Status(); s.LastLogIndex != 1 || s.LastLogTerm != s1.Term {
-				return false
-			}
-		}
-		return true
+		s := c.nodes[x].Status()
+		return s.LastLogIndex == 3 && s.LastLogTerm == w.Term
 	})
 	if w.ID != s1.ID && w.ID != s2 {
-		t.Fatalf("leader %s won with an empty log", w.ID)
+		t.Fatalf("leader %s won with a short log", w.ID)
+	}
+	if got := commands(c.nodes[x].Log()); !slices.Equal(got, []string{"", "a", ""}) {
+		t.Fatalf("%s holds %v, want [\"\" a \"\"]: the test needs \"a\" on three nodes", x, got)
 	}
 	return s1.Term, s5, w
 }
 
 // TestClusterFigure8 covers the third acceptance criterion of #7: an entry
 // from an earlier term is not committed by counting replicas (§5.4.2,
-// Figure 8). After figure8, "a" is on four of the five nodes, yet w does
-// not commit it; then s5 rejoins while w is cut off, which is Figure 8
-// (d). If s5 wins (its last entry has the highest term, so it can), it
-// replaces "a" with "b" everywhere, which would break State Machine
-// Safety had "a" been committed. Whether s5 or one of the others wins
+// Figure 8). After figure8, "a" is on three of the five nodes, yet w does
+// not commit it (it cannot commit its own no-op either, which is on two
+// nodes); then s5 rejoins while w is cut off, which is Figure 8 (d). If s5
+// wins (its last entry has the highest term, so it can), it replaces "a"
+// with its own no-op everywhere, which would break State Machine Safety
+// had "a" been committed. Whether s5 or one of the others wins
 // depends on the seed and, for some seeds, on the order in which
 // concurrent RPCs are scheduled; settle checks safety either way. Several
 // seeds reproduce the overwrite on every run, and when all seeds run the
 // test requires at least one of them to.
+//
+// With the no-op (D018) this is a test of the overwrite path and of State
+// Machine Safety (settle), and its CommitIndex check is a check of state,
+// not of the rule: that a leader does not commit an earlier-term entry by
+// counting replicas is pinned by the Figure 8 cases of
+// TestHandleAppendEntriesReply.
 func TestClusterFigure8(t *testing.T) {
 	const seeds = 10
 	ran, overwritten := 0, 0
@@ -260,13 +281,15 @@ func TestClusterFigure8(t *testing.T) {
 			for range 10 {
 				c.fireNext()
 			}
+			// Only the first leader's no-op, at index 1, is committed.
 			for _, id := range c.ids {
-				if s := c.nodes[id].Status(); s.CommitIndex != 0 {
-					t.Fatalf("%s: CommitIndex = %d, want 0: \"a\" is on a majority but from an earlier term", id, s.CommitIndex)
+				if s := c.nodes[id].Status(); s.CommitIndex > 1 {
+					t.Fatalf("%s: CommitIndex = %d, want at most 1: \"a\" is on a majority but from an earlier term", id, s.CommitIndex)
 				}
 			}
 
 			// (d): w is lost and s5 rejoins.
+			c.setDrop(nil)
 			c.net.Heal()
 			c.net.Partition([]string{w.ID}, otherIDs(c.ids, w.ID))
 			c.fireUntil(50, "a new leader without "+w.ID, func() bool {
@@ -274,12 +297,17 @@ func TestClusterFigure8(t *testing.T) {
 				return ok
 			})
 			c.net.Heal()
-			switch got := commands(c.converge())[0]; got {
-			case "b":
-				overwritten++ // s5 won and replaced "a" everywhere
+			final := commands(c.converge())
+			switch got := final[1]; got {
+			case "":
+				// s5 won and replaced "a" with its own no-op, followed by "b".
+				overwritten++
+				if final[2] != "b" {
+					t.Errorf("final log %q, want s5's no-op at index 2 followed by \"b\"", final)
+				}
 			case "a":
 			default:
-				t.Errorf("index 1 holds %q, want \"a\" or \"b\"", got)
+				t.Errorf("index 2 holds %q, want \"a\" or s5's no-op", got)
 			}
 		})
 	}
@@ -291,29 +319,31 @@ func TestClusterFigure8(t *testing.T) {
 }
 
 // TestClusterFigure8CommitThroughCurrentTerm is Figure 8 (e): after
-// figure8, w proposes "c" in its own term. Once "c" is on a majority, w
-// commits it and, with it, "a" before it (Log Matching, §5.3). s5 can now
-// never win, and when it rejoins its conflicting "b" is replaced.
+// figure8, the lost requests get through and w proposes "c" in its own
+// term. Once "c" is on a majority, w commits it and, with it, "a" and w's
+// no-op before it (Log Matching, §5.3). s5 can now never win, and when it
+// rejoins its conflicting entries are replaced.
 func TestClusterFigure8CommitThroughCurrentTerm(t *testing.T) {
 	for seed := range uint64(10) {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
 			c := newCluster(t, 5, seed)
 			aTerm, s5, w := figure8(t, c)
 
-			if index := c.propose(w.ID, "c"); index != 2 {
-				t.Fatalf("\"c\" got index %d, want 2", index)
+			c.setDrop(nil)
+			if index := c.propose(w.ID, "c"); index != 4 {
+				t.Fatalf("\"c\" got index %d, want 4", index)
 			}
-			if s := c.nodes[w.ID].Status(); s.CommitIndex != 2 {
-				t.Fatalf("w CommitIndex = %d, want 2: \"c\" is on a majority and from w's term", s.CommitIndex)
+			if s := c.nodes[w.ID].Status(); s.CommitIndex != 4 {
+				t.Fatalf("w CommitIndex = %d, want 4: \"c\" is on a majority and from w's term", s.CommitIndex)
 			}
-			if got := c.committed[1]; got.Term != aTerm || string(got.Command) != "a" {
-				t.Errorf("committed index 1 = %+v, want \"a\" of term %d", got, aTerm)
+			if got := c.committed[2]; got.Term != aTerm || string(got.Command) != "a" {
+				t.Errorf("committed index 2 = %+v, want \"a\" of term %d", got, aTerm)
 			}
 
 			c.net.Heal()
 			final := c.converge()
-			if got := commands(final)[:2]; !slices.Equal(got, []string{"a", "c"}) {
-				t.Errorf("final log starts %v, want [a c]", got)
+			if got := commands(final)[:4]; !slices.Equal(got, []string{"", "a", "", "c"}) {
+				t.Errorf("final log starts %v, want [\"\" a \"\" c]", got)
 			}
 			if got := commands(c.nodes[s5].Log()); slices.Contains(got, "b") {
 				t.Errorf("s5 (%s) still holds \"b\": %v", s5, got)
@@ -362,8 +392,9 @@ func TestClusterDeposedLeaderEntriesInFlight(t *testing.T) {
 			c.clock.Advance(3 * 50 * time.Millisecond) // several heartbeat intervals at once
 			c.settle()
 			final := c.converge()
-			if got := commands(final)[:2]; !slices.Equal(got, []string{"new1", "new2"}) {
-				t.Errorf("final log starts %v, want the committed [new1 new2]", got)
+			// The old leader's no-op, the replacement's no-op, then its entries.
+			if got := commands(final)[:4]; !slices.Equal(got, []string{"", "", "new1", "new2"}) {
+				t.Errorf("final log starts %v, want the two no-ops and the committed [new1 new2]", got)
 			}
 			for _, cmd := range commands(final) {
 				if cmd == "old1" || cmd == "old2" || cmd == "old3" {

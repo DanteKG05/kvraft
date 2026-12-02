@@ -34,6 +34,10 @@ import (
 // save fails Propose changes nothing and returns ok false, exactly as on a
 // node that is not the leader (DECISIONS.md D016).
 //
+// An empty command is the no-op that a new leader appends to its log
+// (D018); proposing one is allowed and has the same effect, but no caller
+// has a reason to.
+//
 // Propose copies command, so the caller may reuse it. Propose is safe for
 // concurrent use.
 func (n *Node) Propose(command []byte) (index, term int, ok bool) {

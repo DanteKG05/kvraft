@@ -63,34 +63,35 @@ func (c *cluster) waitApplied(id string, index, term int) error {
 // TestClusterAppliesEntriesOnEveryNode checks the apply rule on whole
 // clusters: every node applies every committed entry once and in order,
 // the leader as soon as it commits and the followers once a heartbeat
-// carries the new commit index.
+// carries the new commit index. The first entry is the leader's no-op
+// (D018), which the state machine sees as an empty command.
 func TestClusterAppliesEntriesOnEveryNode(t *testing.T) {
 	for _, size := range []int{3, 5} {
 		for seed := range uint64(5) {
 			t.Run(fmt.Sprintf("%d nodes, seed %d", size, seed), func(t *testing.T) {
 				c, logs := newAppliedCluster(t, size, seed)
 				l := c.electLeader()
-				var want []appliedEntry
+				want := []appliedEntry{{1, ""}}
 				for i := 1; i <= 5; i++ {
 					cmd := fmt.Sprintf("cmd%d", i)
 					c.propose(l.ID, cmd)
-					want = append(want, appliedEntry{i, cmd})
+					want = append(want, appliedEntry{i + 1, cmd})
 				}
-				if err := c.waitApplied(l.ID, 5, l.Term); err != nil {
+				if err := c.waitApplied(l.ID, 6, l.Term); err != nil {
 					t.Fatalf("leader %s: %v", l.ID, err)
 				}
 
-				c.fireNext() // the next heartbeat carries LeaderCommit 5
+				c.fireNext() // the next heartbeat carries LeaderCommit 6
 				for _, id := range c.ids {
-					if err := c.waitApplied(id, 5, l.Term); err != nil {
+					if err := c.waitApplied(id, 6, l.Term); err != nil {
 						t.Fatalf("%s: %v", id, err)
 					}
 					if got := logs[id].get(); !slices.Equal(got, want) {
 						t.Errorf("%s applied %v, want %v", id, got, want)
 					}
 					s := c.nodes[id].Status()
-					if s.LastApplied != 5 || s.CommitIndex != 5 {
-						t.Errorf("%s: Status = %+v, want LastApplied and CommitIndex 5", id, s)
+					if s.LastApplied != 6 || s.CommitIndex != 6 {
+						t.Errorf("%s: Status = %+v, want LastApplied and CommitIndex 6", id, s)
 					}
 					if s.LeaderID != l.ID {
 						t.Errorf("%s: LeaderID = %q, want %q", id, s.LeaderID, l.ID)
@@ -104,10 +105,10 @@ func TestClusterAppliesEntriesOnEveryNode(t *testing.T) {
 // TestClusterWaitAppliedReplacedEntry follows a write that a deposed
 // leader accepted but could not commit. While the leader is cut off its
 // WaitApplied can only time out. The rest of the cluster elects a new
-// leader that commits another command at the same index; once the
-// partition heals, the old leader's entry is overwritten, its waiting
-// WaitApplied ends with ErrEntryReplaced, and the lost command is never
-// applied anywhere.
+// leader, whose no-op (D018) takes the index of the lost entry, and that
+// leader commits another command after it; once the partition heals, the
+// old leader's entry is overwritten, its waiting WaitApplied ends with
+// ErrEntryReplaced, and the lost command is never applied anywhere.
 func TestClusterWaitAppliedReplacedEntry(t *testing.T) {
 	for seed := range uint64(5) {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
@@ -131,8 +132,8 @@ func TestClusterWaitAppliedReplacedEntry(t *testing.T) {
 				next, ok = c.leaderAmong(rest, old.Term)
 				return ok
 			})
-			if index := c.propose(next.ID, "won"); index != lostIndex {
-				t.Fatalf("\"won\" got index %d, want %d, the index of \"lost\"", index, lostIndex)
+			if index := c.propose(next.ID, "won"); index != lostIndex+1 {
+				t.Fatalf("\"won\" got index %d, want %d, after the new leader's no-op at the index of \"lost\"", index, lostIndex+1)
 			}
 
 			c.net.Heal()
@@ -141,12 +142,12 @@ func TestClusterWaitAppliedReplacedEntry(t *testing.T) {
 				t.Errorf("WaitApplied on the old leader = %v, want ErrEntryReplaced", err)
 			}
 			if err := c.waitApplied(old.ID, lostIndex, next.Term); err != nil {
-				t.Errorf("WaitApplied for the new leader's entry on the old leader = %v, want nil", err)
+				t.Errorf("WaitApplied for the new leader's no-op on the old leader = %v, want nil", err)
 			}
 			for _, id := range c.ids {
 				// Applying is asynchronous, so wait for every node before
 				// looking at what it applied.
-				if err := c.waitApplied(id, lostIndex, next.Term); err != nil {
+				if err := c.waitApplied(id, lostIndex+1, next.Term); err != nil {
 					t.Fatalf("%s: %v", id, err)
 				}
 				got := logs[id].get()
@@ -155,8 +156,10 @@ func TestClusterWaitAppliedReplacedEntry(t *testing.T) {
 						t.Errorf("%s applied \"lost\"", id)
 					}
 				}
-				if first := got[0]; first != (appliedEntry{lostIndex, "won"}) {
-					t.Errorf("%s applied %v first, want \"won\" at index %d", id, first, lostIndex)
+				// Index 1 is the old leader's no-op; the new leader's no-op
+				// and "won" follow at the index of "lost" and the next.
+				if want := []appliedEntry{{1, ""}, {lostIndex, ""}, {lostIndex + 1, "won"}}; !slices.Equal(got[:3], want) {
+					t.Errorf("%s applied %v first, want %v", id, got[:3], want)
 				}
 			}
 		})

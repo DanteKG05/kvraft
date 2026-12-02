@@ -175,14 +175,15 @@ func TestClusterWritesReplicate(t *testing.T) {
 			if code, _ := do(t, cl, "DELETE", c.urls[l]+"/kv/a", ""); code != http.StatusNoContent {
 				t.Fatalf("DELETE a: status %d, want 204", code)
 			}
-			// The leader has applied all three before it answered.
-			if got := c.stores[l].LastApplied(); got != 3 {
-				t.Errorf("leader LastApplied = %d, want 3", got)
+			// The leader has applied the three writes, after its no-op at
+			// index 1 (D018), before it answered.
+			if got := c.stores[l].LastApplied(); got != 4 {
+				t.Errorf("leader LastApplied = %d, want 4", got)
 			}
 
 			commit := c.converge()
-			if commit != 3 {
-				t.Fatalf("leader CommitIndex = %d, want 3", commit)
+			if commit != 4 {
+				t.Fatalf("leader CommitIndex = %d, want 4", commit)
 			}
 			for _, id := range c.ids {
 				if got := c.stores[id].LastApplied(); got != commit {
@@ -218,8 +219,12 @@ func TestClusterFollowerRedirectsWrites(t *testing.T) {
 		t.Fatalf("PUT to follower %s: status %d, Location %q; want 307 to %s",
 			follower, resp.StatusCode, resp.Header.Get("Location"), c.urls[l]+"/kv/k")
 	}
-	if got := c.stores[l].LastApplied(); got != 0 {
+	// At most the leader's no-op (D018), which may or may not be applied yet.
+	if got := c.stores[l].LastApplied(); got > 1 {
 		t.Fatalf("the redirected write changed the leader: LastApplied = %d", got)
+	}
+	if _, err := c.stores[l].Get("k"); err == nil {
+		t.Fatal("the redirected write reached the leader's store")
 	}
 
 	if code, _ := do(t, http.DefaultClient, "PUT", c.urls[follower]+"/kv/k", "v"); code != http.StatusNoContent {
@@ -247,8 +252,9 @@ func TestClusterWriteWithoutMajority(t *testing.T) {
 	if code, _ := do(t, http.DefaultClient, "GET", c.urls[l]+"/kv/k", ""); code != http.StatusNotFound {
 		t.Errorf("GET after the failed PUT: status %d, want 404", code)
 	}
-	if got := c.stores[l].LastApplied(); got != 0 {
-		t.Errorf("LastApplied = %d, want 0: nothing was committed", got)
+	// Only the no-op of the leader's term (D018) can have been applied.
+	if got := c.stores[l].LastApplied(); got > 1 {
+		t.Errorf("LastApplied = %d, want at most 1: the write was not committed", got)
 	}
 }
 

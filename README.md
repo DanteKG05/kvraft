@@ -28,6 +28,14 @@ curl localhost:8080/status
 
 `-id` sets the node's Raft ID (default `n1`).
 
+`-data-dir <dir>` keeps the node's term, vote and log in that directory (created if missing; its parent should already exist), so a restarted node resumes from them: it comes back as a follower in the same term with the same log and is elected again at its first timeout. Without it the node keeps everything in memory and a restart starts from nothing.
+
+```bash
+go run ./cmd/kvraft -addr :8080 -data-dir ./data
+```
+
+The key-value map itself is not stored: after a restart it is rebuilt by applying the log, and a restarted leader can only commit its old entries together with a new write (see [D019](DECISIONS.md)), so the first write after a restart is what makes the earlier keys readable again.
+
 ## Architecture
 
 ```
@@ -42,7 +50,7 @@ client ──HTTP──▶ node (leader)
 | Package | Responsibility |
 |---|---|
 | `internal/store` | Deterministic in-memory state machine (the thing being replicated), changed only by applying committed commands, and the encoding of its put/delete commands |
-| `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: leader election, log replication and applying committed entries are done; the `Persister` stores the log as well as the term and vote, and restarted nodes restore all three; the file-backed persister keeps term and vote in one file and the log in an append-only, checksummed file of its own, but the binary does not use it until it has a data-directory flag)* |
+| `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: leader election, log replication and applying committed entries are done; the `Persister` stores the log as well as the term and vote, and restarted nodes restore all three; the file-backed persister keeps term and vote in one file and the log in an append-only, checksummed file of its own, and `-data-dir` gives the binary one)* |
 | `internal/transport` | RPC between nodes: an in-memory network for tests that can partition, drop and delay messages *(a multi-process transport is planned)* |
 | `internal/fakeclock` | Manually advanced clock, so tests fire election timeouts one at a time instead of sleeping |
 | `cmd/kvraft` | Node binary + client-facing HTTP API (`/kv/{key}`, `/status`): writes are proposed to the leader's log and answered once applied |

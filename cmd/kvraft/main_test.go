@@ -61,7 +61,7 @@ func startSingleNode(t *testing.T) (string, *store.Store) {
 	t.Helper()
 	clock := fakeclock.New(time.Unix(1_000_000, 0))
 	s := store.NewWithLogger(slog.New(slog.DiscardHandler))
-	node, err := newSingleNode("n1", clock, s)
+	node, err := newSingleNode("n1", clock, s, &raft.MemoryPersister{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +266,7 @@ func TestStatusEndpointEncodingError(t *testing.T) {
 // elects itself at its first election timeout, and /status says so.
 func TestSingleNodeBecomesLeader(t *testing.T) {
 	clock := fakeclock.New(time.Unix(1_000_000, 0))
-	node, err := newSingleNode("n7", clock, store.New())
+	node, err := newSingleNode("n7", clock, store.New(), &raft.MemoryPersister{})
 	if err != nil {
 		t.Fatal(err)
 	}

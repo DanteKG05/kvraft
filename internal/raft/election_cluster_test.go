@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -108,10 +109,9 @@ type cluster struct {
 	// seen to have committed there, so State Machine Safety is checked
 	// across the whole run too.
 	committed map[int]raft.LogEntry
-	// opts and persisters are what restart needs to build a node again: the
-	// settings startNodes used, and the Persister each node was given.
-	opts       nodeOptions
-	persisters map[string]raft.Persister
+	// opts are the settings startNodes used; restart builds a node again
+	// with them, over the storage opts.openPersister opens for it.
+	opts nodeOptions
 	// restarts counts the restarts of each node, so a restarted node's
 	// random timeouts differ from those of the node it replaces.
 	restarts map[string]int
@@ -153,6 +153,14 @@ func newCluster(t *testing.T, size int, seed uint64) *cluster {
 // by sm (see nodeOptions.sm); nil gives every node a discarding one.
 func newClusterWith(t *testing.T, size int, seed uint64, sm func(id string) raft.StateMachine) *cluster {
 	t.Helper()
+	return startCluster(t, size, seed, nodeOptions{sm: sm})
+}
+
+// startCluster does the work of newCluster. A test that needs something
+// newCluster does not offer sets it in o (sm, openPersister); startCluster
+// fills in the settings every cluster shares.
+func startCluster(t *testing.T, size int, seed uint64, o nodeOptions) *cluster {
+	t.Helper()
 	c := &cluster{
 		t:         t,
 		clock:     fakeclock.New(time.Unix(1_000_000, 0)),
@@ -165,25 +173,24 @@ func newClusterWith(t *testing.T, size int, seed uint64, sm func(id string) raft
 	for i := 1; i <= size; i++ {
 		c.ids = append(c.ids, fmt.Sprintf("n%d", i))
 	}
-	c.persisters = make(map[string]raft.Persister, size)
-	c.opts = nodeOptions{
-		clock:           c.clock,
-		electionTimeout: 150 * time.Millisecond,
-		seed:            &seed,
-		wrap:            func(tr raft.Transport) raft.Transport { return gatedTransport{tr, c.gate, c} },
-		sm:              sm,
-		persisters:      c.persisters,
+	o.clock = c.clock
+	o.electionTimeout = 150 * time.Millisecond
+	o.seed = &seed
+	o.wrap = func(tr raft.Transport) raft.Transport { return gatedTransport{tr, c.gate, c} }
+	if o.openPersister == nil {
+		o.openPersister = memoryStorage(t)
 	}
+	c.opts = o
 	c.nodes = startNodes(t, c.net, c.ids, c.opts)
 	return c
 }
 
 // restart stops node id and replaces it with a new Node built over the
-// same Persister, registered on the network in its place and started, as a
-// process that crashed and came back would be (a stopped Node cannot be
-// started again, D009). The new node resumes as a follower with the term,
-// vote and log it had saved; its commit index and applied index start at 0,
-// and its random timeouts come from a stream of their own, seeded by the
+// same storage, opened again by opts.openPersister, registered on the
+// network in its place and started, as a process that crashed and came back
+// would be (a stopped Node cannot be started again, D009). The new node
+// resumes as a follower with the term, vote and log it had saved; its commit
+// index and applied index start at 0, and its random timeouts come from a stream of their own, seeded by the
 // cluster's seed and the number of times id has restarted (stream 0 is the
 // first start).
 //
@@ -200,13 +207,9 @@ func (c *cluster) restart(id string) {
 	if !ok {
 		c.t.Fatalf("restart: unknown node %q", id)
 	}
-	p, ok := c.persisters[id]
-	if !ok {
-		c.t.Fatalf("restart: no Persister recorded for %q", id)
-	}
 	old.Stop()
 	c.restarts[id]++
-	n := buildNode(c.t, c.net, id, c.ids, p, c.opts, c.restarts[id])
+	n := buildNode(c.t, c.net, id, c.ids, c.opts.openPersister(id), c.opts, c.restarts[id])
 	c.net.Register(id, n)
 	c.nodes[id] = n
 	n.Start()
@@ -228,24 +231,60 @@ type nodeOptions struct {
 	// sm, if set, returns the state machine of the node with the given
 	// ID; nil gives every node a state machine that discards commands.
 	sm func(id string) raft.StateMachine
-	// persisters, if non-nil, is filled with the Persister of every node,
-	// keyed by ID, so that a test can build a node again over it.
-	persisters map[string]raft.Persister
+	// openPersister opens the storage of the node with the given ID; nil
+	// gives every node memory of its own that lasts for this startNodes
+	// call only.
+	openPersister persisterOpener
+}
+
+// persisterOpener returns a Persister over the stable storage of node id, as
+// a process starting up would open it. A node's first start and each of its
+// restarts call it once, and every call for one id must see what the
+// Persisters returned for that id before have saved.
+type persisterOpener func(id string) raft.Persister
+
+// memoryStorage keeps one MemoryPersister per node and hands the same one
+// back at every restart: the object is the storage.
+func memoryStorage(*testing.T) persisterOpener {
+	stored := make(map[string]*raft.MemoryPersister)
+	return func(id string) raft.Persister {
+		if stored[id] == nil {
+			stored[id] = &raft.MemoryPersister{}
+		}
+		return stored[id]
+	}
+}
+
+// fileStorage keeps each node's state and log files in a directory of the
+// test's own. Every open is a new FilePersister on the node's paths, so a
+// restarted node knows only what the files hold.
+func fileStorage(t *testing.T) persisterOpener {
+	dir := t.TempDir()
+	return func(id string) raft.Persister {
+		p := raft.NewFilePersister(filepath.Join(dir, id))
+		// Cleanups run last-registered first, and the node's Stop is
+		// registered after its Persister is opened, so it runs before this.
+		t.Cleanup(func() {
+			if err := p.Close(); err != nil {
+				t.Errorf("closing %s's persister: %v", id, err)
+			}
+		})
+		return p
+	}
 }
 
 // startNodes builds one node per ID, each with every other ID as a peer,
 // registers it on net, starts them all, and stops them when the test
-// ends. Each node gets a MemoryPersister, recorded in o.persisters if that
-// is set.
+// ends. Each node's Persister comes from o.openPersister.
 func startNodes(t *testing.T, net *transport.Network, ids []string, o nodeOptions) map[string]*raft.Node {
 	t.Helper()
 	nodes := make(map[string]*raft.Node, len(ids))
+	open := o.openPersister
+	if open == nil {
+		open = memoryStorage(t)
+	}
 	for _, id := range ids {
-		var p raft.Persister = &raft.MemoryPersister{}
-		if o.persisters != nil {
-			o.persisters[id] = p
-		}
-		n := buildNode(t, net, id, ids, p, o, 0)
+		n := buildNode(t, net, id, ids, open(id), o, 0)
 		net.Register(id, n)
 		nodes[id] = n
 	}

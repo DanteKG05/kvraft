@@ -445,7 +445,7 @@ func TestClusterReplicationWithMessageLoss(t *testing.T) {
 // all nodes agree and that something proposed gets committed everywhere.
 func TestClusterReplicationOnSystemClock(t *testing.T) {
 	ids := []string{"n1", "n2", "n3"}
-	nodes := startNodes(t, transport.NewNetwork(1), ids, nodeOptions{electionTimeout: 5 * time.Millisecond})
+	nodes := startNodes(t, transport.NewNetwork(1), ids, nodeOptions{electionTimeout: 5 * time.Millisecond, openPersister: memoryStorage(t)})
 
 	deadline := time.Now().Add(10 * time.Second)
 	for proposed := 0; proposed < 20; {

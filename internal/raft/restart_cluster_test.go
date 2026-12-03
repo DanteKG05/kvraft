@@ -32,7 +32,7 @@ func runRestartTest(t *testing.T, size int, test func(t *testing.T, c *cluster))
 	t.Helper()
 	for _, storage := range []struct {
 		name string
-		new  func(*testing.T) persisterOpener
+		open func(*testing.T) persisterOpener
 	}{
 		{"memory", memoryStorage},
 		{"file", fileStorage},
@@ -40,7 +40,7 @@ func runRestartTest(t *testing.T, size int, test func(t *testing.T, c *cluster))
 		t.Run(storage.name, func(t *testing.T) {
 			for seed := range uint64(restartSeeds) {
 				t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
-					o := nodeOptions{openPersister: storage.new(t)}
+					o := nodeOptions{openPersister: storage.open(t)}
 					test(t, startCluster(t, size, seed, o))
 				})
 			}

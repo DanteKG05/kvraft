@@ -36,7 +36,7 @@ curl localhost:8080/status
 go run ./cmd/kvraft -addr :8080 -data-dir ./data
 ```
 
-The key-value map itself is not stored: after a restart it is rebuilt by applying the log, and a restarted leader can only commit its old entries together with a new write (see [D019](DECISIONS.md)), so the first write after a restart is what makes the earlier keys readable again.
+The key-value map itself is not stored: after a restart it is rebuilt by applying the log. The earlier entries are committed again once a leader of the new term has committed its no-op ([D018](DECISIONS.md), [D019](DECISIONS.md)), so earlier keys become readable shortly after startup without a new write.
 
 ## Architecture
 

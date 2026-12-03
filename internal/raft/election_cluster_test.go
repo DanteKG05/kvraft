@@ -190,9 +190,9 @@ func startCluster(t *testing.T, size int, seed uint64, o nodeOptions) *cluster {
 // network in its place and started, as a process that crashed and came back
 // would be (a stopped Node cannot be started again, D009). The new node
 // resumes as a follower with the term, vote and log it had saved; its commit
-// index and applied index start at 0, and its random timeouts come from a stream of their own, seeded by the
-// cluster's seed and the number of times id has restarted (stream 0 is the
-// first start).
+// index and applied index start at 0, and its random timeouts come from a
+// stream of their own, seeded by the cluster's seed and the number of times
+// id has restarted (stream 0 is the first start).
 //
 // A restarted node gets its state machine from the same constructor as the
 // first one, so a stateful state machine that the constructor returns again
@@ -231,9 +231,9 @@ type nodeOptions struct {
 	// sm, if set, returns the state machine of the node with the given
 	// ID; nil gives every node a state machine that discards commands.
 	sm func(id string) raft.StateMachine
-	// openPersister opens the storage of the node with the given ID; nil
-	// gives every node memory of its own that lasts for this startNodes
-	// call only.
+	// openPersister opens the storage of the node with the given ID.
+	// startNodes requires it; startCluster fills in memoryStorage if the
+	// test chose none.
 	openPersister persisterOpener
 }
 
@@ -279,12 +279,8 @@ func fileStorage(t *testing.T) persisterOpener {
 func startNodes(t *testing.T, net *transport.Network, ids []string, o nodeOptions) map[string]*raft.Node {
 	t.Helper()
 	nodes := make(map[string]*raft.Node, len(ids))
-	open := o.openPersister
-	if open == nil {
-		open = memoryStorage(t)
-	}
 	for _, id := range ids {
-		n := buildNode(t, net, id, ids, open(id), o, 0)
+		n := buildNode(t, net, id, ids, o.openPersister(id), o, 0)
 		net.Register(id, n)
 		nodes[id] = n
 	}
@@ -371,7 +367,11 @@ func (c *cluster) settle() {
 	for _, id := range c.ids {
 		s := c.nodes[id].Status()
 		log := c.nodes[id].Log()
-		if stored := c.nodes[id].StoredLog(); len(stored) != len(log) || !slices.EqualFunc(stored, log, func(a, b raft.LogEntry) bool {
+		stored, err := c.nodes[id].StoredLog()
+		if err != nil {
+			c.t.Fatalf("%s: reading its stored log: %v", id, err)
+		}
+		if len(stored) != len(log) || !slices.EqualFunc(stored, log, func(a, b raft.LogEntry) bool {
 			return a.Term == b.Term && bytes.Equal(a.Command, b.Command)
 		}) {
 			c.t.Fatalf("%s: stored log %v differs from its log %v", id, stored, log)
@@ -615,7 +615,7 @@ func TestClusterFiveNodesElectALeaderWithMessageLoss(t *testing.T) {
 // Election Safety on every poll.
 func TestClusterOnSystemClock(t *testing.T) {
 	ids := []string{"n1", "n2", "n3"}
-	nodes := startNodes(t, transport.NewNetwork(1), ids, nodeOptions{electionTimeout: 5 * time.Millisecond})
+	nodes := startNodes(t, transport.NewNetwork(1), ids, nodeOptions{electionTimeout: 5 * time.Millisecond, openPersister: memoryStorage(t)})
 
 	leaderOf := make(map[int]string)
 	deadline := time.Now().Add(10 * time.Second)

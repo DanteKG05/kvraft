@@ -31,12 +31,17 @@ func (n *Node) Log() []LogEntry {
 // StoredLog returns the log entries n's Persister holds, in the form Log
 // uses. Cluster tests compare it with Log: the two must always be equal
 // (DECISIONS.md D016).
-func (n *Node) StoredLog() []LogEntry {
+//
+// A FilePersister is read through a second instance on the same paths, as a
+// restarted process would read it. LoadLog on the node's own instance would
+// re-measure the file and overwrite the bookkeeping its next AppendEntries
+// relies on, so looking at the log would repair mistakes in that bookkeeping.
+func (n *Node) StoredLog() ([]LogEntry, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	out, err := n.persister.LoadLog()
-	if err != nil {
-		panic(err)
+	p := n.persister
+	if fp, ok := p.(*FilePersister); ok {
+		p = NewFilePersister(fp.path) // LoadLog leaves no file open
 	}
-	return out
+	return p.LoadLog()
 }

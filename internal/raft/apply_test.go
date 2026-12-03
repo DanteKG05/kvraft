@@ -178,7 +178,7 @@ func TestWaitAppliedEndings(t *testing.T) {
 		}
 	})
 	t.Run("context ends first", func(t *testing.T) {
-		sm := &recordingSM{block: make(chan struct{}), entered: make(chan struct{}, 1)}
+		sm := &recordingSM{block: make(chan struct{}), entered: make(chan struct{}, 8)}
 		n := startSingleNodeLeader(t, sm)
 		t.Cleanup(func() { close(sm.block) })
 		index, term, _ := n.Propose([]byte("a"))

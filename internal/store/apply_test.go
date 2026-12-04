@@ -187,6 +187,159 @@ func TestApply(t *testing.T) {
 	}
 }
 
+// TestApplyRequests applies commands at consecutive indices, as the apply
+// loop does, and checks which of the client requests among them took effect.
+func TestApplyRequests(t *testing.T) {
+	put := func(client string, id uint64, k, v string) []byte {
+		return EncodeRequest(client, id, EncodePut(k, v))
+	}
+	del := func(client string, id uint64, k string) []byte {
+		return EncodeRequest(client, id, EncodeDelete(k))
+	}
+	tests := []struct {
+		name         string
+		commands     [][]byte
+		want         map[string]string
+		wantSessions map[string]uint64
+	}{
+		{
+			name:         "first apply",
+			commands:     [][]byte{put("c1", 1, "a", "1")},
+			want:         map[string]string{"a": "1"},
+			wantSessions: map[string]uint64{"c1": 1},
+		},
+		{
+			name: "a request can delete a key",
+			commands: [][]byte{
+				put("c1", 1, "a", "1"),
+				put("c1", 2, "b", "2"),
+				del("c1", 3, "a"),
+			},
+			want:         map[string]string{"b": "2"},
+			wantSessions: map[string]uint64{"c1": 3},
+		},
+		{
+			name: "a retried put does not undo a write made since",
+			commands: [][]byte{
+				put("c1", 1, "a", "1"),
+				put("c2", 1, "a", "2"),
+				put("c1", 1, "a", "1"),
+			},
+			want:         map[string]string{"a": "2"},
+			wantSessions: map[string]uint64{"c1": 1, "c2": 1},
+		},
+		{
+			name: "a retried delete does not remove a key written since",
+			commands: [][]byte{
+				del("c1", 1, "a"),
+				EncodePut("a", "new"),
+				del("c1", 1, "a"),
+			},
+			want:         map[string]string{"a": "new"},
+			wantSessions: map[string]uint64{"c1": 1},
+		},
+		{
+			name: "interleaved clients are numbered independently",
+			commands: [][]byte{
+				put("c1", 1, "a", "c1-1"),
+				put("c2", 1, "b", "c2-1"),
+				put("c1", 2, "c", "c1-2"),
+				put("c2", 1, "b", "repeat"),
+				put("c1", 2, "c", "repeat"),
+				put("c2", 2, "d", "c2-2"),
+			},
+			want:         map[string]string{"a": "c1-1", "b": "c2-1", "c": "c1-2", "d": "c2-2"},
+			wantSessions: map[string]uint64{"c1": 2, "c2": 2},
+		},
+		{
+			name: "a request ID lower than the last one seen is skipped",
+			commands: [][]byte{
+				put("c1", 5, "a", "five"),
+				put("c1", 3, "a", "three"),
+				put("c1", 3, "b", "three"),
+			},
+			want:         map[string]string{"a": "five"},
+			wantSessions: map[string]uint64{"c1": 5},
+		},
+		{
+			name: "request IDs may skip numbers",
+			commands: [][]byte{
+				put("c1", 2, "a", "1"),
+				put("c1", 9, "b", "2"),
+			},
+			want:         map[string]string{"a": "1", "b": "2"},
+			wantSessions: map[string]uint64{"c1": 9},
+		},
+		{
+			name: "the IDs alone identify a request, not its contents",
+			commands: [][]byte{
+				put("c1", 1, "a", "1"),
+				del("c1", 1, "a"),
+			},
+			want:         map[string]string{"a": "1"},
+			wantSessions: map[string]uint64{"c1": 1},
+		},
+		{
+			name: "request ID 0 is an ordinary first request",
+			commands: [][]byte{
+				put("c1", 0, "a", "1"),
+				put("c1", 0, "a", "repeat"),
+			},
+			want:         map[string]string{"a": "1"},
+			wantSessions: map[string]uint64{"c1": 0},
+		},
+		{
+			name: "commands without a request run every time",
+			commands: [][]byte{
+				EncodePut("a", "1"),
+				EncodePut("a", "2"),
+				EncodePut("a", "1"),
+			},
+			want:         map[string]string{"a": "1"},
+			wantSessions: map[string]uint64{},
+		},
+		{
+			name: "a malformed request does not use up its ID",
+			commands: [][]byte{
+				EncodeRequest("c1", 1, []byte{0x09}),
+				put("c1", 1, "a", "1"),
+			},
+			want:         map[string]string{"a": "1"},
+			wantSessions: map[string]uint64{"c1": 1},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := NewWithLogger(slog.New(slog.DiscardHandler))
+			for i, c := range tt.commands {
+				s.Apply(i+1, c)
+				if got := s.LastApplied(); got != i+1 {
+					t.Fatalf("LastApplied = %d after applying index %d", got, i+1)
+				}
+			}
+			if got := contents(s); !maps.Equal(got, tt.want) {
+				t.Errorf("contents = %v, want %v", got, tt.want)
+			}
+			if !maps.Equal(s.sessions, tt.wantSessions) {
+				t.Errorf("sessions = %v, want %v", s.sessions, tt.wantSessions)
+			}
+		})
+	}
+}
+
+// TestApplyIgnoredIndexRecordsNoRequest checks that a request refused for its
+// log index leaves no trace in the session table, so the same request at a
+// valid index still runs.
+func TestApplyIgnoredIndexRecordsNoRequest(t *testing.T) {
+	s := NewWithLogger(slog.New(slog.DiscardHandler))
+	s.Apply(1, EncodePut("a", "1"))
+	s.Apply(1, EncodeRequest("c1", 1, EncodePut("a", "2")))
+	s.Apply(2, EncodeRequest("c1", 1, EncodePut("a", "2")))
+	if v, err := s.Get("a"); err != nil || v != "2" {
+		t.Fatalf("Get(a) = %q, %v; want 2, nil", v, err)
+	}
+}
+
 // TestApplyDeterministic applies the same sequence, including malformed
 // and out-of-order entries, to two stores and checks they end up
 // identical, as two replicas must.
@@ -198,6 +351,9 @@ func TestApplyDeterministic(t *testing.T) {
 		EncodeDelete("a"),
 		EncodePut("c", "3"),
 		EncodePut("b", "4"),
+		EncodeRequest("c1", 1, EncodePut("d", "5")),
+		EncodeDelete("d"),
+		EncodeRequest("c1", 1, EncodePut("d", "5")), // a retry
 	}
 	var replicas [2]*Store
 	for i := range replicas {
@@ -213,6 +369,12 @@ func TestApplyDeterministic(t *testing.T) {
 	}
 	if want := map[string]string{"b": "4", "c": "3"}; !maps.Equal(a, want) {
 		t.Fatalf("contents = %v, want %v", a, want)
+	}
+	wantSessions := map[string]uint64{"c1": 1}
+	for i, r := range replicas {
+		if !maps.Equal(r.sessions, wantSessions) {
+			t.Fatalf("replica %d sessions = %v, want %v", i, r.sessions, wantSessions)
+		}
 	}
 	if replicas[0].LastApplied() != len(cmds) || replicas[1].LastApplied() != len(cmds) {
 		t.Fatalf("LastApplied = %d, %d, want %d", replicas[0].LastApplied(), replicas[1].LastApplied(), len(cmds))

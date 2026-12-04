@@ -18,6 +18,9 @@ package store
 //     lastApplied and the gap check below stays meaningful.
 //   - A command DecodeCommand rejects is logged and skipped, and index
 //     becomes LastApplied (see "Malformed commands" in the package doc).
+//   - A request (EncodeRequest) whose ID is not higher than the last one
+//     executed for its client is a duplicate: nothing is executed and index
+//     becomes LastApplied (see "Client requests" in the package doc).
 //   - Otherwise the put or delete is executed and index becomes LastApplied.
 //
 // Apply does not retain command.
@@ -54,6 +57,15 @@ func (s *Store) Apply(index int, command []byte) {
 			"index", index, "len", len(command), "err", err)
 		return
 	}
+	if c.ClientID != "" {
+		if last, ok := s.sessions[c.ClientID]; ok && c.RequestID <= last {
+			// Expected whenever a client retries, so not worth more than debug.
+			s.logger.Debug("skipping a request already applied or superseded",
+				"index", index, "client", c.ClientID, "request", c.RequestID, "last_request", last)
+			return
+		}
+		s.sessions[c.ClientID] = c.RequestID
+	}
 	switch c.Op {
 	case OpPut:
 		s.data[c.Key] = c.Value
@@ -68,9 +80,9 @@ func (s *Store) Apply(index int, command []byte) {
 }
 
 // LastApplied returns the index of the last command Apply accepted
-// (executed or skipped as malformed), or 0 if there has been none.
-// Deduplication of client requests (M4) and snapshots (M5) use it to know
-// which prefix of the log the store reflects.
+// (executed, or skipped as a no-op, a duplicate request or malformed), or 0
+// if there has been none. Snapshots (M5) use it to know which prefix of the
+// log the store reflects.
 func (s *Store) LastApplied() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

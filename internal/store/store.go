@@ -8,22 +8,38 @@
 // # Commands
 //
 // Raft replicates commands as opaque bytes (DECISIONS.md D005); this package
-// owns their format. EncodePut and EncodeDelete build a command and Apply,
+// owns their format. EncodePut and EncodeDelete build a command,
+// EncodeRequest wraps one with the client request that sent it, and Apply,
 // which makes *Store a raft.StateMachine, decodes and executes it.
 // DecodeCommand, Command and Op are exported for tests and for tools that
 // inspect a log; the apply loop only needs the encoders. A command
-// is one op byte followed by length-prefixed strings, where each length is
-// an unsigned varint (encoding/binary's Uvarint):
+// is one op byte followed by its fields, where a string is prefixed with its
+// length and each length and number is an unsigned varint (encoding/binary's
+// Uvarint):
 //
-//	put:    0x01 uvarint(len(key)) key uvarint(len(value)) value
-//	delete: 0x02 uvarint(len(key)) key
+//	put:     0x01 uvarint(len(key)) key uvarint(len(value)) value
+//	delete:  0x02 uvarint(len(key)) key
+//	request: 0x03 uvarint(len(clientID)) clientID uvarint(requestID) command
 //
-// Keys and values are arbitrary bytes; nothing requires them to be valid
-// UTF-8. A command must use every byte it is given: an unknown op, a length
-// that runs past the end, or trailing bytes make it malformed. New kinds of
-// command get new op bytes, so existing encodings never change meaning. See
-// DECISIONS.md D013 for why this format and not encoding/gob or JSON, and
-// why a new op may only be proposed once every node can decode it.
+// A request's command is a complete put or delete as above, and its client
+// ID is not empty. Keys, values and client IDs are arbitrary bytes; nothing
+// requires them to be valid UTF-8. A command must use every byte it is given:
+// an unknown op, a length that runs past the end, or trailing bytes make it
+// malformed. New kinds of command get new op bytes, so existing encodings
+// never change meaning. See DECISIONS.md D013 for why this format and not
+// encoding/gob or JSON, and why a new op may only be proposed once every node
+// can decode it.
+//
+// # Client requests
+//
+// A client that does not learn the outcome of a write retries it, and both
+// copies can be committed. Wrapped as a request, the copies carry the same
+// client ID and request ID, and the store remembers the highest request ID it
+// has executed for each client: a request that is not higher changes nothing,
+// though its index still counts as applied (§8). The table is part of the
+// replicated state, built only from the log, so every replica skips the same
+// entries and a replay rebuilds it. This relies on a client having one
+// request outstanding at a time; see DECISIONS.md D020.
 //
 // # Malformed commands
 //
@@ -58,8 +74,12 @@ var ErrNotFound = errors.New("store: key not found")
 type Store struct {
 	logger *slog.Logger
 
-	mu          sync.RWMutex
-	data        map[string]string
+	mu   sync.RWMutex
+	data map[string]string
+	// sessions maps a client ID to the highest request ID executed for it
+	// (DECISIONS.md D020). It is replicated state, like data: a snapshot
+	// has to carry it.
+	sessions    map[string]uint64
 	lastApplied int // index of the last command Apply accepted; 0 if none
 }
 
@@ -75,7 +95,11 @@ func NewWithLogger(logger *slog.Logger) *Store {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Store{logger: logger.With("component", "store"), data: make(map[string]string)}
+	return &Store{
+		logger:   logger.With("component", "store"),
+		data:     make(map[string]string),
+		sessions: make(map[string]uint64),
+	}
 }
 
 // Get returns the value for key, or ErrNotFound.

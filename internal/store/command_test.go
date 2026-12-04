@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"errors"
+	"math"
 	"testing"
 )
 
@@ -21,6 +22,16 @@ func TestCommandRoundTrip(t *testing.T) {
 		{"put invalid UTF-8", EncodePut("\xff\xfe", "\x00\xc3\x28"), Command{Op: OpPut, Key: "\xff\xfe", Value: "\x00\xc3\x28"}},
 		{"delete", EncodeDelete("greeting"), Command{Op: OpDelete, Key: "greeting"}},
 		{"delete empty key", EncodeDelete(""), Command{Op: OpDelete}},
+		{"request put", EncodeRequest("c1", 7, EncodePut("k", "v")),
+			Command{Op: OpPut, Key: "k", Value: "v", ClientID: "c1", RequestID: 7}},
+		{"request delete", EncodeRequest("c1", 8, EncodeDelete("k")),
+			Command{Op: OpDelete, Key: "k", ClientID: "c1", RequestID: 8}},
+		{"request ID 0", EncodeRequest("c1", 0, EncodeDelete("k")),
+			Command{Op: OpDelete, Key: "k", ClientID: "c1"}},
+		{"request largest ID", EncodeRequest("c1", math.MaxUint64, EncodeDelete("k")),
+			Command{Op: OpDelete, Key: "k", ClientID: "c1", RequestID: math.MaxUint64}},
+		{"request long invalid UTF-8 client ID", EncodeRequest("\xff"+long, 1, EncodeDelete("k")),
+			Command{Op: OpDelete, Key: "k", ClientID: "\xff" + long, RequestID: 1}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -48,6 +59,10 @@ func TestCommandEncoding(t *testing.T) {
 		{"put empty", EncodePut("", ""), []byte{0x01, 0, 0}},
 		{"delete", EncodeDelete("ab"), []byte{0x02, 2, 'a', 'b'}},
 		{"put 128-byte value", EncodePut("", string(make([]byte, 128)))[:4], []byte{0x01, 0, 0x80, 0x01}},
+		{"request put", EncodeRequest("c1", 7, EncodePut("a", "x")),
+			[]byte{0x03, 2, 'c', '1', 7, 0x01, 1, 'a', 1, 'x'}},
+		{"request delete with a 2-byte request ID", EncodeRequest("c", 300, EncodeDelete("a")),
+			[]byte{0x03, 1, 'c', 0xac, 0x02, 0x02, 1, 'a'}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -68,7 +83,7 @@ func TestDecodeCommandMalformed(t *testing.T) {
 		{"nil", nil},
 		{"empty", []byte{}},
 		{"unknown op 0", []byte{0x00, 1, 'k'}},
-		{"unknown op 3", []byte{0x03, 1, 'k'}},
+		{"unknown op 4", []byte{0x04, 1, 'k'}},
 		{"put without key length", []byte{0x01}},
 		{"put key truncated", []byte{0x01, 5, 'k', 'e'}},
 		{"put without value length", []byte{0x01, 1, 'k'}},
@@ -82,6 +97,17 @@ func TestDecodeCommandMalformed(t *testing.T) {
 		{"length MaxInt64 past end", []byte{0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f}},
 		// 2^64-1 would become -1 if converted to int before the bounds check.
 		{"length wraps int", []byte{0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01}},
+		{"request without client ID length", []byte{0x03}},
+		{"request client ID truncated", []byte{0x03, 5, 'c'}},
+		{"request empty client ID", EncodeRequest("", 1, del)},
+		{"request without request ID", []byte{0x03, 1, 'c'}},
+		{"request ID varint truncated", []byte{0x03, 1, 'c', 0x80}},
+		{"request ID overflows 64 bits", append(append([]byte{0x03, 1, 'c'}, bytes.Repeat([]byte{0xff}, 9)...), 0x02)},
+		{"request without command", EncodeRequest("c", 1, nil)},
+		{"request with unknown op", EncodeRequest("c", 1, []byte{0x09})},
+		{"request inside a request", EncodeRequest("c", 2, EncodeRequest("c", 1, del))},
+		{"request command truncated", EncodeRequest("c", 1, put[:len(put)-1])},
+		{"request trailing byte", append(EncodeRequest("c", 1, del), 'x')},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -99,7 +125,7 @@ func TestDecodeCommandMalformed(t *testing.T) {
 // TestDecodeCommandDoesNotRetain checks that the decoded strings do not
 // alias the input: raft.StateMachine.Apply must not retain its command.
 func TestDecodeCommandDoesNotRetain(t *testing.T) {
-	b := EncodePut("key", "value")
+	b := EncodeRequest("client", 1, EncodePut("key", "value"))
 	c, err := DecodeCommand(b)
 	if err != nil {
 		t.Fatal(err)
@@ -107,7 +133,7 @@ func TestDecodeCommandDoesNotRetain(t *testing.T) {
 	for i := range b {
 		b[i] = 'z'
 	}
-	if c.Key != "key" || c.Value != "value" {
+	if c.Key != "key" || c.Value != "value" || c.ClientID != "client" {
 		t.Fatalf("after overwriting the input, decoded command is %+v", c)
 	}
 }

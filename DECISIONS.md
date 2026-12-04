@@ -20,7 +20,7 @@ Short, append-only log of design choices. A later entry may add an `(Update: Dnn
 ## D003 — State machine is a plain in-memory map
 
 **Context:** Raft replicates a log of commands applied to a deterministic state machine.
-**Decision:** `internal/store` is a mutex-guarded `map[string]string`. Durability comes from the Raft log + snapshots, not from the store.
+**Decision:** `internal/store` is a mutex-guarded `map[string]string`. Durability comes from the Raft log + snapshots, not from the store. (Update: D020 adds a table of client sessions next to the map.)
 **Consequences:** Store stays trivial; all persistence complexity lives in `internal/raft`.
 
 ## D004 — Raft declares the interfaces it depends on
@@ -146,7 +146,7 @@ Short, append-only log of design choices. A later entry may add an `(Update: Dnn
 **Consequences:**
 - Applying is asynchronous: after a commit, `LastApplied` trails `CommitIndex` for a moment, and a test that wants "applied" calls `WaitApplied` or polls `Status`.
 - A leader cut off from its majority accepts a write and answers `504` after the timeout. If a new leader overwrites the entry, the old leader learns of it only when the new leader's entry at that index is applied there, so that waiter ends at the timeout unless the partition heals first.
-- `PUT` and `DELETE` are idempotent, so clients can retry a `504`; anything else needs M4's deduplication. Reads from a follower or deposed leader can be stale (M4).
+- `PUT` and `DELETE` are idempotent, so clients can retry a `504`; anything else needs M4's deduplication. (Update: D020: a retry is harmless only if no other write was applied between the two copies.) Reads from a follower or deposed leader can be stale (M4).
 - #33's no-op entry will reach this loop and so the store: D013 already says #33 has to pick between passing it through and relaxing the store's gap check.
 - M3 restores `log` from disk, but `lastApplied` starts at 0 with the in-memory store, so a restarted node replays the log, which is what the loop does anyway; M5 will start it from the snapshot's index instead.
 - `Apply` runs outside the lock on a slice of the log that `mergeEntries` never rewrites below `commitIndex`; log compaction (M5) has to keep entries until they are applied.
@@ -240,3 +240,21 @@ Short, append-only log of design choices. A later entry may add an `(Update: Dnn
 - Nothing stops two processes from using one directory, and nothing ties a directory to the node ID that wrote it. Both would corrupt or confuse the state; a lock file and an ID check are follow-ups, not done here.
 - The binary does not close the persister on exit: it has no graceful shutdown, and `log.Fatal` skips deferred calls. The files are fsynced as they are written (D015, D017), so nothing is lost; closing the descriptor with the server is #55.
 - The tests restart a node by building a new one over the same directory in the same process, which the in-process fake clock allows; they do not kill a process. A real kill-and-restart test, with a process that can be killed mid-write, belongs to the fault-injection harness (M6).
+
+## D020 — Client sessions: a request wrapper around put and delete, one request ID remembered per client
+
+**Context:** Issue #39. A client whose write ends in a `504` does not know whether it was applied (D014), so it retries, and both the first attempt and the retry can reach the log. D014 treats `PUT` and `DELETE` as safe to retry because each is idempotent, but that covers only two copies with nothing between them. With `x=1` (first attempt), `x=2` (another client), `x=1` (retry), the retry undoes a later write, and readers see 1, 2, 1 although 1 was written once, which no linearizable history allows. §8 of the paper has clients number their requests and the state machine remember what it has executed.
+**Decision:**
+- A third command, `0x03`, wraps a put or delete with a client ID and a request ID: `0x03 uvarint(len(clientID)) clientID uvarint(requestID) command`. `EncodeRequest` wraps the bytes `EncodePut` or `EncodeDelete` built, so their encodings are unchanged (D013). `DecodeCommand` returns the wrapped operation with `ClientID` and `RequestID` set. Requests do not nest, and an empty client ID is malformed: clients that sent none would otherwise share one session and have their writes dropped.
+- The store remembers one number per client ID: the highest request ID it has executed. `Apply` executes a request only if its ID is higher; otherwise only `LastApplied` advances. The decision is made at apply time, from the log alone, so every replica makes the same one, a new leader needs no hand-over, and a restart rebuilds the table by replaying the log.
+- One number is enough because of what is asked of a client: one request outstanding at a time under a client ID, IDs strictly increasing (gaps allowed), and a retry reusing the ID until the client has an answer or gives the request up for good. Once request n+1 is sent, nobody is waiting for anything up to n. A client that wants several writes in flight uses several client IDs.
+- No response is stored. A put or delete has no result beyond having been applied, so "the outcome of the first attempt" is success: the retry's entry applies without effect, and whoever waits on it (`WaitApplied`) is told the same as for the first. A command with a result, such as compare-and-set, would have to keep it next to the request ID, and `Apply` would need a way to hand it to the waiting caller.
+- A command that is not wrapped runs every time, as before.
+(PR for #39)
+**Alternatives:** Remember every request ID, or a window of the last N, per client: allows concurrent requests under one ID, but the table then grows with the number of requests, or needs a window size that clients must stay within. Have the leader drop duplicates before proposing: saves a log entry, but a leader does not know which entries in its log will commit, and the check would still be needed at apply time. Put the IDs in `raft.LogEntry`: Raft would learn about KV clients, and commands stay opaque to it (D005). Identify a request by a hash of its command: cannot tell a retry from a deliberate repeat. Have clients register through the log and get an ID from the cluster (Ongaro's thesis, §6.3): lets an expired session be refused rather than silently recreated, at the cost of more protocol; worth it once sessions expire.
+**Consequences:**
+- A client that breaks the rules loses writes without being told. If request 2 of a client ID is applied before its request 1, request 1 is skipped, and `WaitApplied` still succeeds for its entry. A client that restarts and counts from the beginning under its old ID has its writes skipped, so it needs a new ID per process or a counter that survives restarts.
+- A request the client gave up on cannot overwrite a later one of the same client: if it lands after that one in the log, it is skipped.
+- Sessions are never dropped, so memory grows with the number of distinct client IDs. Expiring them has to be decided from the log, not from a replica's own clock, or replicas would disagree about whether a request is a duplicate.
+- The table is part of the state machine's state. A snapshot (M5, #41) has to include it, or a replica restored from one would execute a duplicate that the others skip.
+- As D013 says of any new op, a request may be proposed only once every node can decode it. Nothing proposes one yet: the HTTP API is #63.

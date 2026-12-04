@@ -12,6 +12,8 @@ A cluster of 3–5 nodes elects a leader, replicates every write to a majority b
 
 ✅ **Milestone 3 — persistence** is done. Each node saves its term, vote and log before it acts on them, and `-data-dir` keeps them in checksummed files, so a restarted process resumes where it stopped. Cluster tests replace followers and leaders with new nodes over the same storage, in memory and on disk, and check that no term gets two leaders and no committed entry changes. They stop nodes between steps; killing a node in the middle of a write is left to M6. See the [roadmap](#roadmap) and the open issues for what's next.
 
+🚧 **Milestone 4 — linearizable client API** is in progress. The store applies a client request at most once: a command can carry a client ID and a request ID, and a repeat of one already applied changes nothing ([D020](DECISIONS.md)). The HTTP API does not send those IDs yet, so a retried `PUT` or `DELETE` is still a new command, and reads can still be stale.
+
 ## Quick start
 
 ```bash
@@ -51,7 +53,7 @@ client ──HTTP──▶ node (leader)
 
 | Package | Responsibility |
 |---|---|
-| `internal/store` | Deterministic in-memory state machine (the thing being replicated), changed only by applying committed commands, and the encoding of its put/delete commands |
+| `internal/store` | Deterministic in-memory state machine (the thing being replicated), changed only by applying committed commands, the encoding of its put/delete commands, and the per-client session table that skips repeated requests |
 | `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: leader election, log replication, applying committed entries and persistence are done, snapshots are not; the `Persister` stores the log as well as the term and vote, and restarted nodes restore all three; the file-backed persister keeps term and vote in one file and the log in an append-only, checksummed file of its own, and `-data-dir` gives the binary one)* |
 | `internal/transport` | RPC between nodes: an in-memory network for tests that can partition, drop and delay messages *(a multi-process transport is planned)* |
 | `internal/fakeclock` | Manually advanced clock, so tests fire election timeouts one at a time instead of sleeping |

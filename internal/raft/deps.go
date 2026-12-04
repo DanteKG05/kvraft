@@ -31,9 +31,8 @@ type StateMachine interface {
 	// Apply executes the committed command at log index index. It must be
 	// deterministic: every replica applies the same commands in the same
 	// order and must end in the same state. The index lets the state
-	// machine record how far it has applied, which snapshots (M5) and
-	// client request deduplication (M4) need. Apply must not retain or
-	// modify command after it returns.
+	// machine record how far it has applied, which snapshots (M5) need.
+	// Apply must not retain or modify command after it returns.
 	//
 	// An empty command is a no-op that a new leader appends to its log
 	// (§8, DECISIONS.md D018). Apply must treat it as "nothing to execute"

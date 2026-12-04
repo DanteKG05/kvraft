@@ -209,6 +209,16 @@ func TestApplyRequests(t *testing.T) {
 			wantSessions: map[string]uint64{"c1": 1},
 		},
 		{
+			name: "a request can delete a key",
+			commands: [][]byte{
+				put("c1", 1, "a", "1"),
+				put("c1", 2, "b", "2"),
+				del("c1", 3, "a"),
+			},
+			want:         map[string]string{"b": "2"},
+			wantSessions: map[string]uint64{"c1": 3},
+		},
+		{
 			name: "a retried put does not undo a write made since",
 			commands: [][]byte{
 				put("c1", 1, "a", "1"),
@@ -359,6 +369,12 @@ func TestApplyDeterministic(t *testing.T) {
 	}
 	if want := map[string]string{"b": "4", "c": "3"}; !maps.Equal(a, want) {
 		t.Fatalf("contents = %v, want %v", a, want)
+	}
+	wantSessions := map[string]uint64{"c1": 1}
+	for i, r := range replicas {
+		if !maps.Equal(r.sessions, wantSessions) {
+			t.Fatalf("replica %d sessions = %v, want %v", i, r.sessions, wantSessions)
+		}
 	}
 	if replicas[0].LastApplied() != len(cmds) || replicas[1].LastApplied() != len(cmds) {
 		t.Fatalf("LastApplied = %d, %d, want %d", replicas[0].LastApplied(), replicas[1].LastApplied(), len(cmds))

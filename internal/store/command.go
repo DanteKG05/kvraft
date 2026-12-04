@@ -14,8 +14,8 @@ import (
 // exactly one well-formed command.
 var ErrMalformedCommand = errors.New("store: malformed command")
 
-// Op is the operation a Command performs. Its value is the first byte of an
-// encoded put or delete.
+// Op is the operation a Command performs. Its value is the first byte of that
+// operation's encoding.
 type Op uint8
 
 const (
@@ -23,12 +23,13 @@ const (
 	OpPut Op = 1
 	// OpDelete removes Key.
 	OpDelete Op = 2
-
-	// opRequest is the first byte of a put or delete wrapped with the
-	// client request that sent it (EncodeRequest). It is not an operation of
-	// its own, so a decoded Command never has it as its Op.
-	opRequest Op = 3
 )
+
+// requestTag is the first byte of a put or delete wrapped with the client
+// request that sent it (EncodeRequest). It is not an operation, so it is not
+// an Op, but it shares the first byte with the Op values and must differ from
+// all of them.
+const requestTag byte = 3
 
 // String returns "put", "delete", or "Op(n)" for an unknown value.
 func (o Op) String() string {
@@ -87,7 +88,7 @@ func EncodeDelete(key string) []byte {
 // result, so Apply would skip it as malformed.
 func EncodeRequest(clientID string, requestID uint64, command []byte) []byte {
 	b := make([]byte, 0, 1+2*binary.MaxVarintLen64+len(clientID)+len(command))
-	b = append(b, byte(opRequest))
+	b = append(b, requestTag)
 	b = appendString(b, clientID)
 	b = binary.AppendUvarint(b, requestID)
 	return append(b, command...)
@@ -109,7 +110,7 @@ func appendString(b []byte, s string) []byte {
 // that does not wrap a put or a delete. The returned strings are copies, so
 // b is not retained.
 func DecodeCommand(b []byte) (Command, error) {
-	if len(b) == 0 || Op(b[0]) != opRequest {
+	if len(b) == 0 || b[0] != requestTag {
 		return decodeWrite(b)
 	}
 	clientID, rest, err := readString(b[1:])
@@ -123,9 +124,13 @@ func DecodeCommand(b []byte) (Command, error) {
 	if size <= 0 {
 		return Command{}, fmt.Errorf("%w: request ID is missing or overflows 64 bits", ErrMalformedCommand)
 	}
-	c, err := decodeWrite(rest[size:])
+	wrapped := rest[size:]
+	if len(wrapped) > 0 && wrapped[0] == requestTag {
+		return Command{}, fmt.Errorf("%w: request inside a request", ErrMalformedCommand)
+	}
+	c, err := decodeWrite(wrapped)
 	if err != nil {
-		return Command{}, fmt.Errorf("in request %d: %w", requestID, err)
+		return Command{}, fmt.Errorf("%w (in request %d of client %q)", err, requestID, clientID)
 	}
 	c.ClientID, c.RequestID = clientID, requestID
 	return c, nil

@@ -23,11 +23,12 @@
 //
 // A request's command is a complete put or delete as above, and its client
 // ID is not empty. Keys, values and client IDs are arbitrary bytes; nothing
-// requires them to be valid UTF-8. A command must use every byte it is given: an unknown op, a length
-// that runs past the end, or trailing bytes make it malformed. New kinds of
-// command get new op bytes, so existing encodings never change meaning. See
-// DECISIONS.md D013 for why this format and not encoding/gob or JSON, and
-// why a new op may only be proposed once every node can decode it.
+// requires them to be valid UTF-8. A command must use every byte it is given:
+// an unknown op, a length that runs past the end, or trailing bytes make it
+// malformed. New kinds of command get new op bytes, so existing encodings
+// never change meaning. See DECISIONS.md D013 for why this format and not
+// encoding/gob or JSON, and why a new op may only be proposed once every node
+// can decode it.
 //
 // # Client requests
 //
@@ -76,7 +77,8 @@ type Store struct {
 	mu   sync.RWMutex
 	data map[string]string
 	// sessions maps a client ID to the highest request ID executed for it
-	// (DECISIONS.md D020).
+	// (DECISIONS.md D020). It is replicated state, like data: a snapshot
+	// has to carry it.
 	sessions    map[string]uint64
 	lastApplied int // index of the last command Apply accepted; 0 if none
 }

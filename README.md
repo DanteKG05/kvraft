@@ -8,11 +8,11 @@ A cluster of 3–5 nodes elects a leader, replicates every write to a majority b
 
 ✅ **Milestone 1 — leader election** is done. Nodes persist their term and vote, answer RequestVote, and elect a leader: a node that hears nothing for a randomized timeout becomes a candidate and wins with a majority of votes. The leader sends heartbeats (empty AppendEntries) to keep its followers from starting elections; if it is cut off, the majority elects a new leader in a higher term, and the old leader steps down as soon as it hears that term.
 
-✅ **Milestone 2 — log replication** is done. The leader accepts commands (`Node.Propose`), sends each follower the entries it is missing, steps back through a diverged follower's log until the two agree, and commits an entry once a majority stores it, if the entry is from its own term (the Figure 8 rule). Followers check that the leader's entries follow on from a shared entry, delete a conflicting suffix, append what is new, and advance their commit index. Every node then applies committed entries to its state machine in log order, on a goroutine of its own. The store encodes puts and deletes as log commands and executes them in `Store.Apply`, which is its only writer. `PUT` and `DELETE` go through the log: the handler proposes the command to the leader and answers `204` once the command has been committed and applied, a follower answers `307` with the leader's address, and a write that cannot commit in time answers `504`. `GET` reads the node's own store, so on a follower it can be stale until M4. The binary runs a single-node Raft cluster; a test runs three nodes, with an HTTP server each, over an in-memory network.
+✅ **Milestone 2 — log replication** is done. The leader accepts commands (`Node.Propose`), sends each follower the entries it is missing, steps back through a diverged follower's log until the two agree, and commits an entry once a majority stores it, if the entry is from its own term (the Figure 8 rule). Followers check that the leader's entries follow on from a shared entry, delete a conflicting suffix, append what is new, and advance their commit index. Every node then applies committed entries to its state machine in log order, on a goroutine of its own. The store encodes puts and deletes as log commands and executes them in `Store.Apply`, which is its only writer. `PUT` and `DELETE` go through the log: the handler proposes the command to the leader and answers `204` once the command has been committed and applied, a follower answers `307` with the leader's address, and a write that cannot commit in time answers `504`. The binary runs a single-node Raft cluster; a test runs three nodes, with an HTTP server each, over an in-memory network.
 
 ✅ **Milestone 3 — persistence** is done. Each node saves its term, vote and log before it acts on them, and `-data-dir` keeps them in checksummed files, so a restarted process resumes where it stopped. Cluster tests replace followers and leaders with new nodes over the same storage, in memory and on disk, and check that no term gets two leaders and no committed entry changes. They stop nodes between steps; killing a node in the middle of a write is left to M6.
 
-🚧 **Milestone 4 — linearizable client API** is in progress. The store applies a client request at most once: a command can carry a client ID and a request ID, and a repeat of one already applied changes nothing ([D020](DECISIONS.md)). The HTTP API does not send those IDs yet, so a retried `PUT` or `DELETE` is still a new command, and reads can still be stale.
+🚧 **Milestone 4 — linearizable client API** is in progress. Reads are linearizable: before the leader answers a `GET` from its store, it commits and applies a no-op entry through the log, which a deposed leader cannot do, and a follower answers `307` as it does for writes ([D021](DECISIONS.md)). The store applies a client request at most once: a command can carry a client ID and a request ID, and a repeat of one already applied changes nothing ([D020](DECISIONS.md)). The HTTP API does not send those IDs yet, so a retried `PUT` or `DELETE` is still a new command.
 
 See the [roadmap](#roadmap) and the open issues for what's next.
 
@@ -21,16 +21,17 @@ See the [roadmap](#roadmap) and the open issues for what's next.
 ```bash
 go run ./cmd/kvraft -addr :8080
 
+# in another terminal. For the first 150-300ms, until the node has
+# elected itself, requests on /kv/ answer 503.
 curl -X PUT localhost:8080/kv/greeting -d 'hello'
 curl localhost:8080/kv/greeting          # hello
 curl -X DELETE localhost:8080/kv/greeting
 
 curl localhost:8080/status
-# once the first election timeout (150–300ms) has passed:
-# {"id":"n1","role":"leader","term":1,"voted_for":"n1","leader_id":"n1","commit_index":1,...}
+# {"id":"n1","role":"leader","term":1,"voted_for":"n1","leader_id":"n1","commit_index":4,...}
 ```
 
-`commit_index` is 1 before any write because a new leader appends a no-op entry of its own term, which a single node commits at once (§8, [D018](DECISIONS.md)). A client's first write is therefore log index 2.
+`commit_index` is 1 right after the election because a new leader appends a no-op entry of its own term, which a single node commits at once (§8, [D018](DECISIONS.md)). Every write and every `GET` then adds one entry ([D021](DECISIONS.md)), so after the three requests above it is 4.
 
 `-id` sets the node's Raft ID (default `n1`).
 
@@ -40,7 +41,7 @@ curl localhost:8080/status
 go run ./cmd/kvraft -addr :8080 -data-dir ./data
 ```
 
-The key-value map itself is not stored: after a restart it is rebuilt by applying the log. The earlier entries are committed again once a leader of the new term has committed its no-op ([D018](DECISIONS.md), [D019](DECISIONS.md)), so earlier keys become readable shortly after startup without a new write.
+The key-value map itself is not stored: after a restart it is rebuilt by applying the log. The earlier entries are committed again once a leader of the new term has committed its no-op ([D018](DECISIONS.md), [D019](DECISIONS.md)), and a `GET` waits for them to be applied ([D021](DECISIONS.md)), so the first read the restarted node serves already sees the earlier keys.
 
 ## Architecture
 
@@ -59,7 +60,7 @@ client ──HTTP──▶ node (leader)
 | `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: leader election, log replication, applying committed entries and persistence are done, snapshots are not; the `Persister` stores the log as well as the term and vote, and restarted nodes restore all three; the file-backed persister keeps term and vote in one file and the log in an append-only, checksummed file of its own, and `-data-dir` gives the binary one)* |
 | `internal/transport` | RPC between nodes: an in-memory network for tests that can partition, drop and delay messages *(a multi-process transport is planned)* |
 | `internal/fakeclock` | Manually advanced clock, so tests fire election timeouts one at a time instead of sleeping |
-| `cmd/kvraft` | Node binary + client-facing HTTP API (`/kv/{key}`, `/status`): writes are proposed to the leader's log and answered once applied |
+| `cmd/kvraft` | Node binary + client-facing HTTP API (`/kv/{key}`, `/status`): writes are proposed to the leader's log and answered once applied; reads are answered after a no-op has gone through the log |
 
 Design choices and the reasoning behind them are recorded in [DECISIONS.md](DECISIONS.md).
 

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
@@ -16,11 +18,12 @@ import (
 	"github.com/DanteKG05/kvraft/internal/transport"
 )
 
-// Integration tests of the whole write path (#8): HTTP server, Raft node
-// and store on each of three nodes that talk over the in-memory network.
-// Elections and heartbeats run on one fake clock that the test advances;
-// the HTTP requests and the apply loops run in real time, so the test
-// waits for them by polling, with a deadline that only a hang reaches.
+// Integration tests of the whole request path, writes (#8) and reads (#40):
+// HTTP server, Raft node and store on each of three nodes that talk over
+// the in-memory network. Elections and heartbeats run on one fake clock that
+// the test advances; the HTTP requests and the apply loops run in real time,
+// so the test waits for them by polling, with a deadline that only a hang
+// reaches.
 
 // httpCluster is a started 3-node cluster with a server on each node.
 type httpCluster struct {
@@ -35,8 +38,8 @@ type httpCluster struct {
 
 // startHTTPCluster starts nodes n1..n3, each with a store and an HTTP
 // server, and waits until one of them is the leader and the others know
-// it. Writes wait writeTimeout for their command to be applied.
-func startHTTPCluster(t *testing.T, seed uint64, writeTimeout time.Duration) *httpCluster {
+// it. Requests wait commitTimeout for their log entry to be applied.
+func startHTTPCluster(t *testing.T, seed uint64, commitTimeout time.Duration) *httpCluster {
 	t.Helper()
 	c := &httpCluster{
 		t:      t,
@@ -78,7 +81,7 @@ func startHTTPCluster(t *testing.T, seed uint64, writeTimeout time.Duration) *ht
 		}
 		c.net.Register(id, n)
 		c.nodes[id] = n
-		a := &api{store: c.stores[id], node: n, addrs: c.urls, writeTimeout: writeTimeout}
+		a := &api{store: c.stores[id], node: n, addrs: c.urls, commitTimeout: commitTimeout}
 		servers[id].Config.Handler = a.routes()
 	}
 	for _, id := range c.ids {
@@ -185,15 +188,17 @@ func TestClusterWritesReplicate(t *testing.T) {
 			if commit != 4 {
 				t.Fatalf("leader CommitIndex = %d, want 4", commit)
 			}
+			// Each store is read directly: a GET on a follower is redirected
+			// and would only show the leader's.
 			for _, id := range c.ids {
 				if got := c.stores[id].LastApplied(); got != commit {
 					t.Errorf("%s: LastApplied = %d, want the leader's CommitIndex %d", id, got, commit)
 				}
-				if code, body := do(t, cl, "GET", c.urls[id]+"/kv/b", ""); code != http.StatusOK || body != "2" {
-					t.Errorf("%s: GET b = %d %q, want 200 \"2\"", id, code, body)
+				if v, err := c.stores[id].Get("b"); err != nil || v != "2" {
+					t.Errorf("%s: Get(b) = (%q, %v), want \"2\"", id, v, err)
 				}
-				if code, _ := do(t, cl, "GET", c.urls[id]+"/kv/a", ""); code != http.StatusNotFound {
-					t.Errorf("%s: GET a = %d, want 404 (deleted)", id, code)
+				if v, err := c.stores[id].Get("a"); !errors.Is(err, store.ErrNotFound) {
+					t.Errorf("%s: Get(a) = (%q, %v), want ErrNotFound (deleted)", id, v, err)
 				}
 			}
 		})
@@ -208,9 +213,8 @@ func TestClusterFollowerRedirectsWrites(t *testing.T) {
 	l := c.leader()
 	follower := otherNode(c.ids, l)
 
-	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req, _ := http.NewRequest("PUT", c.urls[follower]+"/kv/k", strings.NewReader("v"))
-	resp, err := noRedirect.Do(req)
+	resp, err := noRedirectClient().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,13 +253,142 @@ func TestClusterWriteWithoutMajority(t *testing.T) {
 	if code, _ := do(t, http.DefaultClient, "PUT", c.urls[l]+"/kv/k", "v"); code != http.StatusGatewayTimeout {
 		t.Errorf("PUT without a majority: status %d, want 504", code)
 	}
-	if code, _ := do(t, http.DefaultClient, "GET", c.urls[l]+"/kv/k", ""); code != http.StatusNotFound {
-		t.Errorf("GET after the failed PUT: status %d, want 404", code)
+	if v, err := c.stores[l].Get("k"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("Get(k) after the failed PUT = (%q, %v), want ErrNotFound", v, err)
 	}
 	// Only the no-op of the leader's term (D018) can have been applied.
 	if got := c.stores[l].LastApplied(); got > 1 {
 		t.Errorf("LastApplied = %d, want at most 1: the write was not committed", got)
 	}
+}
+
+// TestClusterFollowerRedirectsReads sends a read to a follower: the
+// follower answers 307 with the leader's address rather than from its own
+// store, and a client that follows it gets the value.
+func TestClusterFollowerRedirectsReads(t *testing.T) {
+	c := startHTTPCluster(t, 1, 10*time.Second)
+	l := c.leader()
+	follower := otherNode(c.ids, l)
+	if code, _ := do(t, http.DefaultClient, "PUT", c.urls[l]+"/kv/k", "v"); code != http.StatusNoContent {
+		t.Fatalf("PUT: status %d, want 204", code)
+	}
+
+	resp, err := noRedirectClient().Get(c.urls[follower] + "/kv/k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTemporaryRedirect || resp.Header.Get("Location") != c.urls[l]+"/kv/k" {
+		t.Fatalf("GET on follower %s: status %d, Location %q; want 307 to %s",
+			follower, resp.StatusCode, resp.Header.Get("Location"), c.urls[l]+"/kv/k")
+	}
+	if code, body := do(t, http.DefaultClient, "GET", c.urls[follower]+"/kv/k", ""); code != http.StatusOK || body != "v" {
+		t.Errorf("GET on a follower, following the redirect = %d %q, want 200 \"v\"", code, body)
+	}
+}
+
+// deposeLeader writes k=old, cuts the leader off, waits for the other two
+// nodes to elect a new one and writes k=new through it. It returns the old
+// leader, which still calls itself leader and still has k=old in its store.
+func (c *httpCluster) deposeLeader() (old, next string) {
+	c.t.Helper()
+	old = c.leader()
+	if code, _ := do(c.t, http.DefaultClient, "PUT", c.urls[old]+"/kv/k", "old"); code != http.StatusNoContent {
+		c.t.Fatalf("PUT old: status %d, want 204", code)
+	}
+	rest := otherIDs(c.ids, old)
+	c.net.Partition([]string{old}, rest)
+	c.eventually("a new leader among the majority", func() { c.clock.AdvanceToNext() }, func() bool {
+		for _, id := range rest {
+			if c.nodes[id].Status().Role == raft.Leader {
+				next = id
+				return true
+			}
+		}
+		return false
+	})
+	if code, _ := do(c.t, http.DefaultClient, "PUT", c.urls[next]+"/kv/k", "new"); code != http.StatusNoContent {
+		c.t.Fatalf("PUT new through %s: status %d, want 204", next, code)
+	}
+	if st := c.nodes[old].Status(); st.Role != raft.Leader {
+		c.t.Fatalf("the cut-off node is %v, want it to still call itself leader", st.Role)
+	}
+	if v, err := c.stores[old].Get("k"); err != nil || v != "old" {
+		c.t.Fatalf("%s: Get(k) = (%q, %v), want the stale \"old\"", old, v, err)
+	}
+	return old, next
+}
+
+// TestClusterReadOnDeposedLeader checks that a leader that has been
+// replaced without knowing it does not serve its stale value: while it is
+// cut off the read times out with a 504, and the new leader serves the
+// current value.
+func TestClusterReadOnDeposedLeader(t *testing.T) {
+	c := startHTTPCluster(t, 1, time.Second)
+	old, next := c.deposeLeader()
+
+	code, body := do(t, noRedirectClient(), "GET", c.urls[old]+"/kv/k", "")
+	if code != http.StatusGatewayTimeout || strings.Contains(body, "old") {
+		t.Errorf("GET on the deposed leader = %d %q, want 504 without the stale value", code, body)
+	}
+	if code, body := do(t, http.DefaultClient, "GET", c.urls[next]+"/kv/k", ""); code != http.StatusOK || body != "new" {
+		t.Errorf("GET on the new leader = %d %q, want 200 \"new\"", code, body)
+	}
+}
+
+// TestClusterReadPendingWhenPartitionHeals reads from a deposed leader and
+// heals the partition while the request waits: the new leader's entry takes
+// the barrier's place and the client gets a 503.
+func TestClusterReadPendingWhenPartitionHeals(t *testing.T) {
+	c := startHTTPCluster(t, 1, 10*time.Second)
+	old, _ := c.deposeLeader()
+
+	type result struct {
+		code int
+		body string
+		err  error
+	}
+	done := make(chan result, 1)
+	before := c.nodes[old].Status().LastLogIndex
+	url := c.urls[old] + "/kv/k"
+	go func() {
+		resp, err := noRedirectClient().Get(url)
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		done <- result{resp.StatusCode, string(b), err}
+	}()
+	// The barrier must be in the old leader's log before it hears of the new
+	// term, or the read would be redirected instead.
+	c.eventually("the read's barrier in the old leader's log", nil, func() bool {
+		return c.nodes[old].Status().LastLogIndex > before
+	})
+	c.net.Heal()
+
+	var got result
+	c.eventually("the read to end", func() { c.clock.AdvanceToNext() }, func() bool {
+		select {
+		case got = <-done:
+			return true
+		default:
+			return false
+		}
+	})
+	if got.err != nil {
+		t.Fatal(got.err)
+	}
+	if got.code != http.StatusServiceUnavailable || strings.Contains(got.body, "old") {
+		t.Errorf("GET on the deposed leader = %d %q, want 503 without the stale value", got.code, got.body)
+	}
+}
+
+// noRedirectClient returns a client that reports a redirect instead of
+// following it.
+func noRedirectClient() *http.Client {
+	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 // otherNode returns an ID in ids other than id.

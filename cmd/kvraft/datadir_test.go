@@ -146,8 +146,8 @@ func (d *diskNode) elect(t *testing.T) raft.Status {
 
 // TestRestartOverDataDirResumes writes through a node, builds a new node
 // over the same directory as a restarted process would, and checks that it
-// has the same term, vote and log, then that its first write brings the old
-// entries back into the store.
+// has the same term, vote and log, and that once elected it serves the old
+// entries and takes new writes.
 func TestRestartOverDataDirResumes(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 
@@ -178,10 +178,13 @@ func TestRestartOverDataDirResumes(t *testing.T) {
 	}
 
 	// A new leader commits entries of earlier terms only together with one of
-	// its own (§5.4.2, D012), so the store is empty until a write lands in
-	// the new term; then replaying the log brings every key back.
+	// its own (§5.4.2, D012), which its no-op is (D018). A read waits for its
+	// barrier, so the first one already sees the replayed log (D021).
 	if got := second.elect(t); got.Term <= led.Term {
 		t.Errorf("re-elected in term %d, want a term above %d", got.Term, led.Term)
+	}
+	if code, body := do(t, http.DefaultClient, "GET", second.url+"/kv/a", ""); code != http.StatusOK || body != "1" {
+		t.Errorf("GET a before any write after the restart = %d %q, want 200 \"1\"", code, body)
 	}
 	if code, body := do(t, http.DefaultClient, "PUT", second.url+"/kv/c", "3"); code != http.StatusNoContent {
 		t.Fatalf("PUT c after the restart: status %d %q, want 204", code, body)

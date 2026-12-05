@@ -12,10 +12,11 @@ package store
 //     reached the store, which breaks the raft.StateMachine contract and
 //     leaves this replica behind the others. Apply logs an error and then
 //     handles the command as usual; it cannot recover the missing entry.
-//   - An empty command is the no-op a new Raft leader appends (§8,
-//     DECISIONS.md D018): nothing is executed, nothing is logged, and index
-//     becomes LastApplied, so that LastApplied keeps matching Raft's own
-//     lastApplied and the gap check below stays meaningful.
+//   - An empty command is a Raft no-op, from an election or a read barrier
+//     (§8, DECISIONS.md D018, D021): nothing is executed, nothing is
+//     logged, and index becomes LastApplied, so that LastApplied keeps
+//     matching Raft's own lastApplied and the gap check below stays
+//     meaningful.
 //   - A command DecodeCommand rejects is logged and skipped, and index
 //     becomes LastApplied (see "Malformed commands" in the package doc).
 //   - A request (EncodeRequest) whose ID is not higher than the last one

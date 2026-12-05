@@ -1,13 +1,14 @@
 // Command kvraft runs a kvraft node.
 //
 // A single node serving the store over HTTP, with a Raft node behind it.
-// PUT and DELETE go through the Raft log: the handler proposes the command
-// to the leader and answers once the command has been committed and
-// applied to the store, and a node that is not the leader redirects the
-// client to the one that is. GET reads the local store, and GET /status
-// reports the Raft node's state. With no peers the Raft node elects itself
-// leader at its first election timeout; the multi-process transport (#14)
-// is what will let a cluster span processes.
+// PUT, DELETE and GET go through the Raft log, and a node that is not the
+// leader redirects the client to the one that is. A write is proposed to the
+// leader's log and answered once it has been committed and applied to the
+// store; a read is answered from the store once a read barrier has gone
+// through the log, which makes it linearizable (DECISIONS.md D021). GET
+// /status reports the Raft node's own state. With no peers the Raft node
+// elects itself leader at its first election timeout; the multi-process
+// transport (#14) is what will let a cluster span processes.
 //
 // With -data-dir the node keeps its term, vote and log in that directory
 // (raft.FilePersister, DECISIONS.md D015 and D017) and a restarted process
@@ -153,9 +154,10 @@ func (noPeers) AppendEntries(context.Context, string, raft.AppendEntriesArgs) (r
 	return raft.AppendEntriesReply{}, errNoPeers
 }
 
-// writeTimeout is how long a write waits for its command to be committed
-// and applied before the client gets a 504.
-const writeTimeout = 5 * time.Second
+// commitTimeout is how long a request waits for its log entry, a write's
+// command or a read's barrier, to be committed and applied before the client
+// gets a 504.
+const commitTimeout = 5 * time.Second
 
 // maxValueBytes is the largest value a PUT accepts. Every value is copied
 // into the log of every node, so it is bounded; a larger body gets a 413
@@ -168,6 +170,7 @@ type raftNode interface {
 	Status() raft.Status
 	Propose(command []byte) (index, term int, ok bool)
 	WaitApplied(ctx context.Context, index, term int) error
+	ReadBarrier(ctx context.Context) error
 }
 
 // api serves the HTTP API of one node. See newHandler.
@@ -175,42 +178,38 @@ type api struct {
 	store *store.Store
 	node  raftNode
 	// addrs maps node IDs to the base URL of their HTTP API, such as
-	// "http://10.0.0.2:8080", for redirecting writes to the leader.
-	addrs        map[string]string
-	writeTimeout time.Duration
+	// "http://10.0.0.2:8080", for redirecting requests to the leader.
+	addrs         map[string]string
+	commitTimeout time.Duration
 }
 
 // newHandler serves GET, PUT and DELETE on /kv/{key} and GET /status.
 //
 // PUT and DELETE are proposed to node as store commands and answer 204
 // once the command has been committed and applied to s, so the node that
-// answered sees the write in its own store. A node that is not the running
-// leader answers 307 with the leader's URL from addrs, which the client
-// repeats the request on, or 503 if it knows no leader or the leader has no
-// entry in addrs. A write that times out, or whose outcome a node that lost
-// leadership cannot know, answers 504, and a write that was overwritten by
-// a later leader's entry answers 503; only the latter is known not to have
-// been applied. GET reads s directly: on a follower, or a leader that has
-// been deposed without knowing it, the value may be stale. Reads that go
-// through the log are M4.
+// answered sees the write in its own store. GET answers 200 or 404 from s
+// after node.ReadBarrier, so it sees every write acknowledged before the
+// request began (linearizability, §8, DECISIONS.md D021). A HEAD request is
+// routed as a GET, so it too adds a barrier entry to the log.
+//
+// All three need the leader. A node that is not the running leader answers
+// 307 with the leader's URL from addrs, which the client repeats the request
+// on, or 503 if it knows no leader or the leader has no entry in addrs. A
+// request whose entry a later leader's replaced answers 503: the write was
+// not applied, or the read was not served. One that times out, as on a
+// leader cut off from its majority, answers 504; such a write may still be
+// applied.
 //
 // GET /status returns node's Status as JSON.
 func newHandler(s *store.Store, node raftNode, addrs map[string]string) http.Handler {
-	a := &api{store: s, node: node, addrs: addrs, writeTimeout: writeTimeout}
+	a := &api{store: s, node: node, addrs: addrs, commitTimeout: commitTimeout}
 	return a.routes()
 }
 
 // routes builds the handler for a.
 func (a *api) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /kv/{key}", func(w http.ResponseWriter, r *http.Request) {
-		v, err := a.store.Get(r.PathValue("key"))
-		if errors.Is(err, store.ErrNotFound) {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
-		_, _ = io.WriteString(w, v)
-	})
+	mux.HandleFunc("GET /kv/{key}", a.read)
 	mux.HandleFunc("PUT /kv/{key}", func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxValueBytes))
 		if err != nil {
@@ -241,6 +240,30 @@ func (a *api) routes() http.Handler {
 	return mux
 }
 
+// read answers a GET from the store, after a read barrier has shown that
+// the store is current.
+func (a *api) read(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), a.commitTimeout)
+	defer cancel()
+	switch err := a.node.ReadBarrier(ctx); {
+	case errors.Is(err, raft.ErrNotLeader):
+		a.notLeader(w, r)
+		return
+	case errors.Is(err, raft.ErrEntryReplaced):
+		http.Error(w, "read not served: another leader took over, retry", http.StatusServiceUnavailable)
+		return
+	case err != nil:
+		http.Error(w, "read not served ("+err.Error()+"), retry", http.StatusGatewayTimeout)
+		return
+	}
+	v, err := a.store.Get(r.PathValue("key"))
+	if errors.Is(err, store.ErrNotFound) {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	_, _ = io.WriteString(w, v)
+}
+
 // write proposes command and answers the request once it has been applied.
 func (a *api) write(w http.ResponseWriter, r *http.Request, command []byte) {
 	index, term, ok := a.node.Propose(command)
@@ -248,7 +271,7 @@ func (a *api) write(w http.ResponseWriter, r *http.Request, command []byte) {
 		a.notLeader(w, r)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), a.writeTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), a.commitTimeout)
 	defer cancel()
 	switch err := a.node.WaitApplied(ctx, index, term); {
 	case err == nil:
@@ -260,7 +283,7 @@ func (a *api) write(w http.ResponseWriter, r *http.Request, command []byte) {
 	}
 }
 
-// notLeader answers a write sent to a node that cannot take it: a redirect
+// notLeader answers a request sent to a node that cannot take it: a redirect
 // to the leader if this node knows it and has its address, otherwise 503.
 func (a *api) notLeader(w http.ResponseWriter, r *http.Request) {
 	st := a.node.Status()
@@ -272,7 +295,7 @@ func (a *api) notLeader(w http.ResponseWriter, r *http.Request) {
 		// It thinks it leads but would not take the write: it is stopped, or
 		// it could not save the entry (raft.Node.Propose, DECISIONS.md D016).
 		// Redirecting to itself would loop, so the client retries instead.
-		http.Error(w, "this node is not accepting writes (stopped or storage error), retry", http.StatusServiceUnavailable)
+		http.Error(w, "this node is not accepting requests (stopped or storage error), retry", http.StatusServiceUnavailable)
 		return
 	}
 	base, ok := a.addrs[st.LeaderID]
@@ -280,6 +303,6 @@ func (a *api) notLeader(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "leader is "+st.LeaderID+", whose address is unknown", http.StatusServiceUnavailable)
 		return
 	}
-	// 307 keeps the method and body, so the client repeats the write as it is.
+	// 307 keeps the method and body, so the client repeats the request as it is.
 	http.Redirect(w, r, base+r.URL.RequestURI(), http.StatusTemporaryRedirect)
 }

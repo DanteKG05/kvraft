@@ -52,7 +52,8 @@
 // # The no-op
 //
 // An empty command is not malformed in Apply: it is the no-op entry that a
-// new Raft leader appends (§8, DECISIONS.md D018). Apply executes nothing
+// Raft leader appends when it is elected (§8, DECISIONS.md D018) and for
+// each read barrier (D021). Apply executes nothing
 // and logs nothing, and the index still counts as applied, so LastApplied
 // stays equal to Raft's own lastApplied. DecodeCommand still rejects empty
 // input, since a client command is never empty.

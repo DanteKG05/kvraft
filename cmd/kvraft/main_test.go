@@ -29,7 +29,7 @@ func TestNoPeersFailsEveryRPC(t *testing.T) {
 }
 
 // stubNode is a raftNode with canned answers that records what the handler
-// proposes.
+// proposes. Its read barrier ends the way its writes do.
 type stubNode struct {
 	status    raft.Status
 	proposeOK bool
@@ -47,9 +47,16 @@ func (s *stubNode) Propose(command []byte) (index, term int, ok bool) {
 	return len(s.proposed), 3, true
 }
 
+func (s *stubNode) ReadBarrier(ctx context.Context) error {
+	if !s.proposeOK {
+		return raft.ErrNotLeader
+	}
+	return s.WaitApplied(ctx, 0, 0)
+}
+
 func (s *stubNode) WaitApplied(ctx context.Context, index, term int) error {
 	if s.waitErr == context.DeadlineExceeded {
-		<-ctx.Done() // a write that never commits
+		<-ctx.Done() // an entry that never commits
 		return ctx.Err()
 	}
 	return s.waitErr
@@ -115,10 +122,11 @@ func TestHTTPRoundTrip(t *testing.T) {
 	if code, _ := do(t, c, "GET", url+"/kv/x", ""); code != http.StatusNotFound {
 		t.Fatalf("GET after delete: want 404, got %d", code)
 	}
-	// Index 1 is the leader's no-op (D018); both writes went through the log
-	// after it, so the store applied indices 1 to 3.
-	if got := s.LastApplied(); got != 3 {
-		t.Errorf("LastApplied = %d, want 3", got)
+	// Index 1 is the leader's no-op (D018). Both writes went through the log
+	// after it, and so did the three reads' barriers (D021), so the store
+	// applied indices 1 to 6.
+	if got := s.LastApplied(); got != 6 {
+		t.Errorf("LastApplied = %d, want 6", got)
 	}
 }
 
@@ -135,8 +143,9 @@ func TestHTTPWriteProposesStoreCommands(t *testing.T) {
 	}
 }
 
-// TestHTTPWriteFailures covers each way a write can end without a 204.
-func TestHTTPWriteFailures(t *testing.T) {
+// TestHTTPFailures covers each way a write can end without a 204, and each
+// way a read can end without being served from the store.
+func TestHTTPFailures(t *testing.T) {
 	addrs := map[string]string{"n2": "http://10.0.0.2:8080"}
 	tests := []struct {
 		name         string
@@ -182,9 +191,13 @@ func TestHTTPWriteFailures(t *testing.T) {
 		},
 	}
 	for _, tt := range tests {
-		for _, method := range []string{"PUT", "DELETE"} {
+		for _, method := range []string{"GET", "PUT", "DELETE"} {
 			t.Run(tt.name+" "+method, func(t *testing.T) {
-				a := &api{store: store.New(), node: tt.node, addrs: addrs, writeTimeout: 20 * time.Millisecond}
+				// The key exists, so a read that skipped its barrier's
+				// error would answer 200 with the value.
+				s := store.New()
+				s.Apply(1, store.EncodePut("k", "stale"))
+				a := &api{store: s, node: tt.node, addrs: addrs, commitTimeout: 20 * time.Millisecond}
 				srv := httptest.NewServer(a.routes())
 				defer srv.Close()
 				noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -194,9 +207,16 @@ func TestHTTPWriteFailures(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				body, err := io.ReadAll(resp.Body)
 				resp.Body.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
 				if resp.StatusCode != tt.wantCode {
 					t.Errorf("status %d, want %d", resp.StatusCode, tt.wantCode)
+				}
+				if strings.Contains(string(body), "stale") {
+					t.Errorf("body %q holds the stored value", body)
 				}
 				if got := resp.Header.Get("Location"); got != tt.wantLocation {
 					t.Errorf("Location = %q, want %q", got, tt.wantLocation)

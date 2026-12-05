@@ -17,7 +17,8 @@ import (
 // heartbeat timer in heartbeat.go, and the leader side of log replication
 // (Propose, nextIndex, matchIndex, advancing commitIndex) in
 // replication.go. The apply loop, which feeds committed entries to the
-// state machine, and WaitApplied are in apply.go. The helpers that change
+// state machine, and WaitApplied are in apply.go; ReadBarrier, which makes
+// reads linearizable, is in read.go. The helpers that change
 // term and vote are at the end of this file.
 //
 // All fields below mu are guarded by mu.

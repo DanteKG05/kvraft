@@ -48,7 +48,8 @@ func TestReadBarrierWaitsForApply(t *testing.T) {
 	}
 }
 
-// TestReadBarrierRefused checks the nodes that cannot take a barrier: they
+// TestReadBarrierRefused checks the nodes that cannot take a barrier, one
+// that is not a running leader and a leader that cannot save the entry: they
 // say so and add nothing to their log.
 func TestReadBarrierRefused(t *testing.T) {
 	tests := []struct {
@@ -57,6 +58,18 @@ func TestReadBarrierRefused(t *testing.T) {
 	}{
 		{"follower", func(t *testing.T) *Node {
 			n, _ := newTimedNode(t, []string{"n2", "n3"}, &scriptedTransport{vote: grantAll}, &MemoryPersister{})
+			return n
+		}},
+		{"leader that cannot save the entry", func(t *testing.T) *Node {
+			p := &recordingPersister{}
+			tr := &scriptedTransport{vote: grantAll, appendEntries: acceptAll}
+			n, clock := newTimedNode(t, []string{"n2", "n3"}, tr, p)
+			fire(t, n, clock)
+			n.WaitForRPCs()
+			if s := n.Status(); s.Role != Leader {
+				t.Fatalf("Status = %+v, want a leader", s)
+			}
+			p.failLog = errors.New("disk full")
 			return n
 		}},
 		{"stopped leader", func(t *testing.T) *Node {

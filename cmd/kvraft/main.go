@@ -6,9 +6,9 @@
 // leader's log and answered once it has been committed and applied to the
 // store; a read is answered from the store once a read barrier has gone
 // through the log, which makes it linearizable (DECISIONS.md D021). GET
-// /status reports the Raft node's own state. With no peers the Raft node elects itself
-// leader at its first election timeout; the multi-process transport (#14)
-// is what will let a cluster span processes.
+// /status reports the Raft node's own state. With no peers the Raft node
+// elects itself leader at its first election timeout; the multi-process
+// transport (#14) is what will let a cluster span processes.
 //
 // With -data-dir the node keeps its term, vote and log in that directory
 // (raft.FilePersister, DECISIONS.md D015 and D017) and a restarted process
@@ -189,7 +189,8 @@ type api struct {
 // once the command has been committed and applied to s, so the node that
 // answered sees the write in its own store. GET answers 200 or 404 from s
 // after node.ReadBarrier, so it sees every write acknowledged before the
-// request began (linearizability, §8, DECISIONS.md D021).
+// request began (linearizability, §8, DECISIONS.md D021). A HEAD request is
+// routed as a GET, so it too adds a barrier entry to the log.
 //
 // All three need the leader. A node that is not the running leader answers
 // 307 with the leader's URL from addrs, which the client repeats the request

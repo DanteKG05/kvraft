@@ -42,6 +42,7 @@
 // its command has taken effect or was replaced by another leader's (§5.3,
 // DECISIONS.md D014). A caller that wants to read the state machine calls
 // ReadBarrier first, which sends a no-op through the log so that a read
-// cannot miss a write committed before it (§8, DECISIONS.md D021). Stop disarms the timers, stops the apply loop and
-// waits for the node's outstanding RPCs (DECISIONS.md D009, D010, D012).
+// cannot miss a write committed before it (§8, DECISIONS.md D021). Stop
+// disarms the timers, stops the apply loop and waits for the node's
+// outstanding RPCs (DECISIONS.md D009, D010, D012).
 package raft

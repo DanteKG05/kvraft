@@ -200,10 +200,8 @@ func TestHTTPFailures(t *testing.T) {
 				a := &api{store: s, node: tt.node, addrs: addrs, commitTimeout: 20 * time.Millisecond}
 				srv := httptest.NewServer(a.routes())
 				defer srv.Close()
-				noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-
 				req, _ := http.NewRequest(method, srv.URL+"/kv/k?x=1", strings.NewReader("v"))
-				resp, err := noRedirect.Do(req)
+				resp, err := noRedirectClient().Do(req)
 				if err != nil {
 					t.Fatal(err)
 				}

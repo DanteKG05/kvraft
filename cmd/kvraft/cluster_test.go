@@ -19,10 +19,11 @@ import (
 )
 
 // Integration tests of the whole request path, writes (#8) and reads (#40):
-// HTTP server, Raft node and store on each of three nodes that talk over the in-memory network.
-// Elections and heartbeats run on one fake clock that the test advances;
-// the HTTP requests and the apply loops run in real time, so the test
-// waits for them by polling, with a deadline that only a hang reaches.
+// HTTP server, Raft node and store on each of three nodes that talk over
+// the in-memory network. Elections and heartbeats run on one fake clock that
+// the test advances; the HTTP requests and the apply loops run in real time,
+// so the test waits for them by polling, with a deadline that only a hang
+// reaches.
 
 // httpCluster is a started 3-node cluster with a server on each node.
 type httpCluster struct {
@@ -212,9 +213,8 @@ func TestClusterFollowerRedirectsWrites(t *testing.T) {
 	l := c.leader()
 	follower := otherNode(c.ids, l)
 
-	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req, _ := http.NewRequest("PUT", c.urls[follower]+"/kv/k", strings.NewReader("v"))
-	resp, err := noRedirect.Do(req)
+	resp, err := noRedirectClient().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

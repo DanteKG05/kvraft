@@ -12,7 +12,7 @@ A cluster of 3–5 nodes elects a leader, replicates every write to a majority b
 
 ✅ **Milestone 3 — persistence** is done. Each node saves its term, vote and log before it acts on them, and `-data-dir` keeps them in checksummed files, so a restarted process resumes where it stopped. Cluster tests replace followers and leaders with new nodes over the same storage, in memory and on disk, and check that no term gets two leaders and no committed entry changes. They stop nodes between steps; killing a node in the middle of a write is left to M6.
 
-🚧 **Milestone 4 — linearizable client API** is in progress. Reads are linearizable: before the leader answers a `GET` from its store, it commits and applies a no-op entry through the log, which a deposed leader cannot do, and a follower answers `307` as it does for writes ([D021](DECISIONS.md)). The store applies a client request at most once: a command can carry a client ID and a request ID, and a repeat of one already applied changes nothing ([D020](DECISIONS.md)). The HTTP API does not send those IDs yet, so a retried `PUT` or `DELETE` is still a new command.
+✅ **Milestone 4 — linearizable client API** is done. Reads are linearizable: before the leader answers a `GET` from its store, it commits and applies a no-op entry through the log, which a deposed leader cannot do, and a follower answers `307` as it does for writes ([D021](DECISIONS.md)). The store applies a client request at most once: a command can carry a client ID and a request ID, and a repeat of one already applied changes nothing ([D020](DECISIONS.md)). `PUT` and `DELETE` take those IDs as headers, so a write retried after a `504` changes the store once ([D022](DECISIONS.md), [usage](#retrying-a-write-safely)); without the headers a retry is still a new command.
 
 See the [roadmap](#roadmap) and the open issues for what's next.
 
@@ -43,6 +43,26 @@ go run ./cmd/kvraft -addr :8080 -data-dir ./data
 
 The key-value map itself is not stored: after a restart it is rebuilt by applying the log. The earlier entries are committed again once a leader of the new term has committed its no-op ([D018](DECISIONS.md), [D019](DECISIONS.md)), and a `GET` waits for them to be applied ([D021](DECISIONS.md)), so the first read the restarted node serves already sees the earlier keys.
 
+### Retrying a write safely
+
+A `504` does not say whether the write was applied. To retry without applying it twice, send a client ID and a request ID on `PUT` and `DELETE`, and repeat the same two values on the retry:
+
+```bash
+curl -X PUT localhost:8080/kv/greeting -d 'hello' \
+     -H 'Kvraft-Client-ID: client-7f3a' -H 'Kvraft-Request-ID: 1'
+# 504? send the identical request again: it is applied once
+curl -X PUT localhost:8080/kv/greeting -d 'hello' \
+     -H 'Kvraft-Client-ID: client-7f3a' -H 'Kvraft-Request-ID: 1'
+```
+
+Send both headers or neither (one alone is a `400`). The client ID is 1 to 128 visible ASCII characters; the request ID is a decimal number from 1 to 2^64-1. `GET` ignores them. The rules for a client ([D020](DECISIONS.md)):
+
+- Keep one request outstanding per client ID. A client that wants several writes in flight uses several client IDs.
+- Number requests with increasing IDs (gaps are fine) and reuse an ID only to retry that same request, until you have an answer or give the request up for good. The store skips any request whose ID is not higher than the last one it applied for that client, and still answers `204`.
+- After a client restarts, use a new client ID or a counter that survives the restart; counting from 1 again under the old ID would have its writes skipped.
+
+A `204` on a retry means the request is applied, not that the value is current: if another client wrote the key in between, it keeps that client's value.
+
 ## Architecture
 
 ```
@@ -70,7 +90,7 @@ Design choices and the reasoning behind them are recorded in [DECISIONS.md](DECI
 - [x] M1 — Raft leader election (terms, RequestVote, randomized timeouts, heartbeats)
 - [x] M2 — Log replication (AppendEntries, commit index, apply loop)
 - [x] M3 — Persistence (write-ahead log, crash recovery)
-- [ ] M4 — Linearizable client API (leader redirect, dedup by client/request ID)
+- [x] M4 — Linearizable client API (leader redirect, dedup by client/request ID)
 - [ ] M5 — Snapshots and log compaction
 - [ ] M6 — Fault-injection test harness (partitions, crashes, message loss)
 - [ ] M7 — Benchmarks, metrics, Docker Compose cluster

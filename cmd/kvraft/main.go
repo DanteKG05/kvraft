@@ -10,6 +10,11 @@
 // elects itself leader at its first election timeout; the multi-process
 // transport (#14) is what will let a cluster span processes.
 //
+// A PUT or DELETE may carry a client ID and a request ID in two headers (see
+// parseRequestIDs and DECISIONS.md D022). The command is then proposed as a
+// store request, which the state machine executes at most once, so a client
+// that retries a write whose outcome it does not know cannot apply it twice.
+//
 // With -data-dir the node keeps its term, vote and log in that directory
 // (raft.FilePersister, DECISIONS.md D015 and D017) and a restarted process
 // resumes from them; without it everything is in memory and a restart
@@ -30,6 +35,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/DanteKG05/kvraft/internal/raft"
@@ -164,6 +170,77 @@ const commitTimeout = 5 * time.Second
 // instead of being cut short.
 const maxValueBytes = 1 << 20
 
+// The headers that make a PUT or DELETE a request the store applies at most
+// once (DECISIONS.md D022). They carry a "Kvraft-" prefix because X-Request-ID
+// is the name proxies and load balancers use for their own tracing IDs, and
+// one inserted on the way would turn every write into a request of some other
+// client.
+const (
+	clientIDHeader  = "Kvraft-Client-ID"
+	requestIDHeader = "Kvraft-Request-ID"
+)
+
+// maxClientIDBytes is the longest client ID a write accepts. The store
+// remembers every client ID for good (D020, #67) and every request carries
+// its ID in the log, so the length is bounded; 128 bytes holds a UUID or a
+// hostname with a process ID with room to spare.
+const maxClientIDBytes = 128
+
+// requestIDs is the client request a write belongs to. The zero value means
+// the write carries no IDs and is proposed as a plain command. client is
+// empty if and only if the write has no IDs: parseRequestIDs never returns an
+// empty client ID together with a request ID.
+type requestIDs struct {
+	client  string
+	request uint64
+}
+
+// parseRequestIDs reads the two request headers of a write.
+//
+// With neither header present it returns the zero requestIDs and no error:
+// the write is not deduplicated, as before D022. With both present it
+// requires each to appear once, a client ID of 1 to maxClientIDBytes bytes of
+// visible ASCII (0x21 to 0x7e, so it can be logged and compared without
+// surprises) and a request ID that is a decimal number from 1 to 2^64-1 (0 is
+// what the store uses for "no request"). Anything else, including only one of
+// the two headers, is an error and must be answered with a 400 before
+// anything is proposed.
+func parseRequestIDs(h http.Header) (requestIDs, error) {
+	clients, requests := h.Values(clientIDHeader), h.Values(requestIDHeader)
+	if len(clients) == 0 && len(requests) == 0 {
+		return requestIDs{}, nil
+	}
+	if len(clients) == 0 || len(requests) == 0 {
+		return requestIDs{}, fmt.Errorf("%s and %s must be sent together or not at all", clientIDHeader, requestIDHeader)
+	}
+	if len(clients) != 1 || len(requests) != 1 {
+		return requestIDs{}, fmt.Errorf("%s and %s must each be sent once", clientIDHeader, requestIDHeader)
+	}
+	client := clients[0]
+	if client == "" || len(client) > maxClientIDBytes {
+		return requestIDs{}, fmt.Errorf("%s must be 1 to %d bytes", clientIDHeader, maxClientIDBytes)
+	}
+	for i := 0; i < len(client); i++ {
+		if c := client[i]; c < 0x21 || c > 0x7e {
+			return requestIDs{}, fmt.Errorf("%s may only hold visible ASCII characters", clientIDHeader)
+		}
+	}
+	request, err := strconv.ParseUint(requests[0], 10, 64)
+	if err != nil || request == 0 {
+		return requestIDs{}, fmt.Errorf("%s must be a decimal number from 1 to 18446744073709551615 (2^64-1)", requestIDHeader)
+	}
+	return requestIDs{client: client, request: request}, nil
+}
+
+// wrap returns command, the encoding of a put or delete, as the request ids
+// name it, or command itself if ids is the zero value.
+func (ids requestIDs) wrap(command []byte) []byte {
+	if ids.client == "" {
+		return command
+	}
+	return store.EncodeRequest(ids.client, ids.request, command)
+}
+
 // raftNode is the part of a *raft.Node the HTTP API needs, so tests can
 // stand in for it.
 type raftNode interface {
@@ -192,6 +269,13 @@ type api struct {
 // request began (linearizability, §8, DECISIONS.md D021). A HEAD request is
 // routed as a GET, so it too adds a barrier entry to the log.
 //
+// PUT and DELETE may carry the Kvraft-Client-ID and Kvraft-Request-ID headers
+// (parseRequestIDs). A write with both is proposed as a request that the
+// store applies at most once, so the client can retry it after a 504 or a
+// lost reply; with neither it is a plain command as before; with only one, or
+// with a malformed value, it is a 400 and nothing is proposed. GET ignores
+// both headers.
+//
 // All three need the leader. A node that is not the running leader answers
 // 307 with the leader's URL from addrs, which the client repeats the request
 // on, or 503 if it knows no leader or the leader has no entry in addrs. A
@@ -211,6 +295,12 @@ func (a *api) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /kv/{key}", a.read)
 	mux.HandleFunc("PUT /kv/{key}", func(w http.ResponseWriter, r *http.Request) {
+		// Check the headers first: a bad request is refused before its body
+		// is read.
+		ids, ok := a.requestIDs(w, r)
+		if !ok {
+			return
+		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxValueBytes))
 		if err != nil {
 			var tooBig *http.MaxBytesError
@@ -221,10 +311,14 @@ func (a *api) routes() http.Handler {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
-		a.write(w, r, store.EncodePut(r.PathValue("key"), string(body)))
+		a.write(w, r, ids.wrap(store.EncodePut(r.PathValue("key"), string(body))))
 	})
 	mux.HandleFunc("DELETE /kv/{key}", func(w http.ResponseWriter, r *http.Request) {
-		a.write(w, r, store.EncodeDelete(r.PathValue("key")))
+		ids, ok := a.requestIDs(w, r)
+		if !ok {
+			return
+		}
+		a.write(w, r, ids.wrap(store.EncodeDelete(r.PathValue("key"))))
 	})
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		// Marshal before writing, so an encoding error can still become a
@@ -238,6 +332,18 @@ func (a *api) routes() http.Handler {
 		_, _ = w.Write(append(body, '\n'))
 	})
 	return mux
+}
+
+// requestIDs reads the request headers of a write with parseRequestIDs. If
+// they are malformed it answers 400 and returns false, and the caller must
+// return without proposing anything.
+func (a *api) requestIDs(w http.ResponseWriter, r *http.Request) (requestIDs, bool) {
+	ids, err := parseRequestIDs(r.Header)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return requestIDs{}, false
+	}
+	return ids, true
 }
 
 // read answers a GET from the store, after a read barrier has shown that
@@ -279,7 +385,7 @@ func (a *api) write(w http.ResponseWriter, r *http.Request, command []byte) {
 	case errors.Is(err, raft.ErrEntryReplaced):
 		http.Error(w, "write lost: another leader replaced it, retry", http.StatusServiceUnavailable)
 	default:
-		http.Error(w, "write not confirmed ("+err.Error()+"); it may still be applied", http.StatusGatewayTimeout)
+		http.Error(w, "write not confirmed ("+err.Error()+"); it may still be applied: to retry it at most once, resend it with the same "+clientIDHeader+" and "+requestIDHeader, http.StatusGatewayTimeout)
 	}
 }
 

@@ -385,6 +385,90 @@ func TestClusterReadPendingWhenPartitionHeals(t *testing.T) {
 	}
 }
 
+// TestClusterRetriedWriteAppliedOnce is the case D020 describes, through the
+// whole stack: client a writes x=1, client b writes x=2, and a retries its
+// write because it did not see the answer. With request IDs the retry is
+// answered 204 and changes nothing, whether it goes to the leader, to a
+// follower that redirects it, or to the leader of a later term; without them
+// it is a new command and puts x back to 1.
+func TestClusterRetriedWriteAppliedOnce(t *testing.T) {
+	c := startHTTPCluster(t, 1, 10*time.Second)
+	l := c.leader()
+	cl := http.DefaultClient
+	idsOf := func(client string) []string { return []string{clientIDHeader, client, requestIDHeader, "1"} }
+	put := func(url, key, value, client string) {
+		t.Helper()
+		var h []string
+		if client != "" {
+			h = idsOf(client)
+		}
+		if code, _ := doWith(t, cl, "PUT", url+"/kv/"+key, value, h...); code != http.StatusNoContent {
+			t.Fatalf("PUT %s=%s (client %q): status %d, want 204", key, value, client, code)
+		}
+	}
+
+	// Without IDs, for contrast: the retry undoes b's write.
+	put(c.urls[l], "y", "1", "")
+	put(c.urls[l], "y", "2", "")
+	put(c.urls[l], "y", "1", "")
+	if v, _ := c.stores[l].Get("y"); v != "1" {
+		t.Fatalf("without IDs: y = %q, want \"1\": the control no longer shows the problem", v)
+	}
+
+	put(c.urls[l], "x", "1", "a")
+	put(c.urls[l], "x", "2", "b")
+	put(c.urls[l], "x", "1", "a") // a retry to the leader
+	if v, _ := c.stores[l].Get("x"); v != "2" {
+		t.Fatalf("after the retry to the leader: x = %q, want \"2\"", v)
+	}
+	follower := otherNode(c.ids, l)
+	put(c.urls[follower], "x", "1", "a") // a retry to a follower, which redirects it with its headers
+	if v, _ := c.stores[l].Get("x"); v != "2" {
+		t.Fatalf("after the retry through a follower: x = %q, want \"2\"", v)
+	}
+	want := c.converge()
+	for _, id := range c.ids {
+		if v, _ := c.stores[id].Get("x"); v != "2" {
+			t.Errorf("%s: x = %q, want \"2\"", id, v)
+		}
+		// Every retry took a log index: the store skipped it, not Raft.
+		if got := c.stores[id].LastApplied(); got != want {
+			t.Errorf("%s: LastApplied = %d, want %d", id, got, want)
+		}
+	}
+
+	// A new leader rebuilt its session table from the log, so it skips the
+	// retry too.
+	rest := otherIDs(c.ids, l)
+	c.net.Partition([]string{l}, rest)
+	var next string
+	c.eventually("a new leader among the majority", func() { c.clock.AdvanceToNext() }, func() bool {
+		for _, id := range rest {
+			if c.nodes[id].Status().Role == raft.Leader {
+				next = id
+				return true
+			}
+		}
+		return false
+	})
+	// The old leader is still partitioned, so only the new leader can answer.
+	put(c.urls[next], "x", "1", "a")
+	for _, id := range rest {
+		id := id
+		c.eventually(id+" to apply the retry", func() { c.clock.AdvanceToNext() }, func() bool {
+			return c.stores[id].LastApplied() >= c.nodes[next].Status().CommitIndex
+		})
+		if v, _ := c.stores[id].Get("x"); v != "2" {
+			t.Errorf("%s after the retry to the new leader %s: x = %q, want \"2\"", id, next, v)
+		}
+	}
+	// A request of a client the new leader has never heard of still applies.
+	put(c.urls[next], "x", "3", "c")
+	if v, _ := c.stores[next].Get("x"); v != "3" {
+		t.Errorf("x = %q after client c's first write, want \"3\"", v)
+	}
+}
+
 // noRedirectClient returns a client that reports a redirect instead of
 // following it.
 func noRedirectClient() *http.Client {

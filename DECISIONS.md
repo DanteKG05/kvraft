@@ -258,7 +258,7 @@ Short, append-only log of design choices. A later entry may add an `(Update: Dnn
 - Sessions are never dropped, so memory grows with the number of distinct client IDs. Expiring them has to be decided from the log, not from a replica's own clock, or replicas would disagree about whether a request is a duplicate.
 - The table is part of the state machine's state. A snapshot (M5, #41) has to include it, or a replica restored from one would execute a duplicate that the others skip.
 - A malformed command is still reported only in the replicas' logs: `WaitApplied` succeeds for its entry. Whatever builds a request has to validate it first.
-- As D013 says of any new op, a request may be proposed only once every node can decode it. Nothing proposes one yet: the HTTP API is #63.
+- As D013 says of any new op, a request may be proposed only once every node can decode it. Nothing proposes one yet: the HTTP API is #63. (Update: D022: the HTTP API now proposes them.)
 
 ## D021 — Linearizable reads go through the log: a no-op per read, not ReadIndex or leases
 
@@ -281,3 +281,20 @@ Short, append-only log of design choices. A later entry may add an `(Update: Dnn
 - Reads also need working storage. A leader whose log save fails answers every `GET` with `503`, and since its heartbeats save nothing it stays leader, so no other node takes over. Read traffic itself can now fill a disk.
 - A `GET` on a follower costs the client a redirect.
 
+## D022 — Request IDs in two headers on PUT and DELETE; both or neither
+
+**Context:** Issue #63. D020 gave the store a command that applies a (client, request) pair at most once, but nothing proposed it: `PUT` and `DELETE` built plain commands, so a client that retried a `504` (D014) still sent a new, unrelated command that could undo a later write. The handlers need a way to learn the IDs from the request, and a rule for requests that have none.
+**Decision:**
+- A client sends `Kvraft-Client-ID` and `Kvraft-Request-ID` on a `PUT` or `DELETE`. With both, the handler proposes `store.EncodeRequest(clientID, requestID, command)` around the put or delete, and the store applies it at most once (D020). A retry sends the same two values. `GET` ignores them: a read changes nothing, so a repeat is harmless.
+- With neither header the write is a plain command, exactly as before, so existing clients keep working and a retry from one is still a new command. With only one of the two, or with any value that fails the checks below, the answer is `400` and nothing is proposed. The headers are checked before the body is read and before the leader check, so a malformed request is a `400` on a follower too instead of a redirect that ends in one.
+- The client ID is 1 to 128 bytes of visible ASCII (0x21 to 0x7e). The store keeps every client ID for good (D020, #67) and each request carries its ID in the log, so the length is bounded; the character set keeps IDs loggable and comparable without surprises. The store itself accepts any non-empty bytes, and the handler is stricter on purpose.
+- The request ID is a decimal number from 1 to 2^64-1 (what `strconv.ParseUint` accepts with base 10, so leading zeros name the same number). Zero is refused because `store.Command.RequestID` uses 0 for "no request". Each header may appear once.
+- The names carry a `Kvraft-` prefix. `X-Request-ID` is what proxies and load balancers add for their own tracing, and one inserted on the way would turn a plain write into a request of some other client, or a 400 for a client that sent a client ID only.
+- The rules D020 puts on a client are unchanged and not checked here: one outstanding request per client ID, increasing request IDs, and a new client ID (or a counter that survives restarts) after a client restarts. The README lists them.
+(PR for #63)
+**Alternatives:** Generate the IDs in the handler (a random client ID per request): the retry would carry a different ID and so be a new request, which defeats the point; the ID has to come from the client. A JSON body or query parameters instead of headers: the body is the value, and query parameters are logged and cached more freely than headers; headers are metadata about the request, which is what these are. Reusing `Idempotency-Key` (IETF draft): one opaque key per request, but D020's table needs a client and a number that increases, and an opaque key would need the server to remember every key. `X-Client-ID` and `X-Request-ID`: shorter, but see the proxy problem above. Answering `409` when a request ID is reused for a different command: the store keeps only the highest number per client (D020), not the command, so it cannot tell a retry from a reuse. Treating a request with only a client ID as unwrapped: it would quietly lose the protection the client asked for.
+**Consequences:**
+- This is the first code that proposes op 0x03. D013 says a new op may only be proposed once every node can decode it; with one process per cluster (the binary runs a single node, the in-memory cluster is one build) that holds. When the multi-process transport (#14) lets nodes of different builds meet, an upgrade has to bring every node to a build that decodes requests before any node's handler sends one.
+- Whoever sends the headers is trusted to follow the client rules. A client that reuses a request ID for a different command has its second command skipped and still sees a `204` (D020): the handler cannot tell, since the store keeps only the number.
+- A `204` for a retry means "this request is applied", not "this value is current": if another client wrote the key in between, the key keeps that client's value. The cluster test shows this with a retry that changes nothing.
+- Limits on the number of distinct client IDs are not enforced; #67 expires sessions.

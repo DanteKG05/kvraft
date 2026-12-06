@@ -303,3 +303,201 @@ func TestSingleNodeBecomesLeader(t *testing.T) {
 		t.Errorf("/status = %+v, want n7 leader of term 1 naming itself", got)
 	}
 }
+
+// doWith is do with extra request headers, given as name, value pairs.
+func doWith(t *testing.T, c *http.Client, method, url, body string, headers ...string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(method, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < len(headers); i += 2 {
+		req.Header.Add(headers[i], headers[i+1])
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, string(b)
+}
+
+// TestParseRequestIDs covers every way the two headers can be absent,
+// present, or wrong.
+func TestParseRequestIDs(t *testing.T) {
+	long := strings.Repeat("c", maxClientIDBytes)
+	tests := []struct {
+		name    string
+		client  []string // values of Kvraft-Client-ID
+		request []string // values of Kvraft-Request-ID
+		want    requestIDs
+		wantErr bool
+	}{
+		{name: "neither header"},
+		{name: "both", client: []string{"c1"}, request: []string{"7"}, want: requestIDs{"c1", 7}},
+		{name: "client ID of the maximum length", client: []string{long}, request: []string{"1"}, want: requestIDs{long, 1}},
+		{name: "largest request ID", client: []string{"c"}, request: []string{"18446744073709551615"}, want: requestIDs{"c", 1<<64 - 1}},
+		{name: "visible ASCII punctuation", client: []string{"a/b:c-d_e.f~g!"}, request: []string{"2"}, want: requestIDs{"a/b:c-d_e.f~g!", 2}},
+		{name: "leading zeros are the same number", client: []string{"c"}, request: []string{"007"}, want: requestIDs{"c", 7}},
+
+		{name: "client ID only", client: []string{"c1"}, wantErr: true},
+		{name: "request ID only", request: []string{"1"}, wantErr: true},
+		{name: "empty client ID", client: []string{""}, request: []string{"1"}, wantErr: true},
+		{name: "client ID too long", client: []string{long + "c"}, request: []string{"1"}, wantErr: true},
+		{name: "client ID with a space", client: []string{"a b"}, request: []string{"1"}, wantErr: true},
+		{name: "client ID with a control character", client: []string{"a\x01b"}, request: []string{"1"}, wantErr: true},
+		{name: "client ID with a non-ASCII byte", client: []string{"caf\xc3\xa9"}, request: []string{"1"}, wantErr: true},
+		{name: "client ID twice", client: []string{"c", "c"}, request: []string{"1"}, wantErr: true},
+		{name: "request ID twice", client: []string{"c"}, request: []string{"1", "1"}, wantErr: true},
+		{name: "empty request ID", client: []string{"c"}, request: []string{""}, wantErr: true},
+		{name: "request ID zero", client: []string{"c"}, request: []string{"0"}, wantErr: true},
+		{name: "negative request ID", client: []string{"c"}, request: []string{"-1"}, wantErr: true},
+		{name: "signed request ID", client: []string{"c"}, request: []string{"+1"}, wantErr: true},
+		{name: "request ID not a number", client: []string{"c"}, request: []string{"abc"}, wantErr: true},
+		{name: "hexadecimal request ID", client: []string{"c"}, request: []string{"0x10"}, wantErr: true},
+		{name: "request ID overflows 64 bits", client: []string{"c"}, request: []string{"18446744073709551616"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := http.Header{}
+			for _, v := range tt.client {
+				h.Add(clientIDHeader, v)
+			}
+			for _, v := range tt.request {
+				h.Add(requestIDHeader, v)
+			}
+			got, err := parseRequestIDs(h)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("parseRequestIDs error = %v, want error: %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("parseRequestIDs = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestHTTPWriteWithRequestIDs checks what a PUT or DELETE proposes with and
+// without the request headers, and that a malformed set of headers is a 400
+// that proposes nothing, on either method.
+func TestHTTPWriteWithRequestIDs(t *testing.T) {
+	put, del := store.EncodePut("k", "v"), store.EncodeDelete("k")
+	tests := []struct {
+		name     string
+		headers  []string
+		wantCode int
+		wantPut  []byte // what a PUT proposes; nil if nothing
+		wantDel  []byte // what a DELETE proposes; nil if nothing
+	}{
+		{"no headers", nil, 204, put, del},
+		{"both headers", []string{clientIDHeader, "c1", requestIDHeader, "3"}, 204,
+			store.EncodeRequest("c1", 3, put), store.EncodeRequest("c1", 3, del)},
+		{"client ID only", []string{clientIDHeader, "c1"}, 400, nil, nil},
+		{"request ID only", []string{requestIDHeader, "3"}, 400, nil, nil},
+		{"client ID twice", []string{clientIDHeader, "c1", clientIDHeader, "c2", requestIDHeader, "3"}, 400, nil, nil},
+		{"client ID with a space", []string{clientIDHeader, "a b", requestIDHeader, "3"}, 400, nil, nil},
+		{"empty client ID", []string{clientIDHeader, "", requestIDHeader, "3"}, 400, nil, nil},
+		{"client ID too long", []string{clientIDHeader, strings.Repeat("c", maxClientIDBytes+1), requestIDHeader, "3"}, 400, nil, nil},
+		{"request ID zero", []string{clientIDHeader, "c1", requestIDHeader, "0"}, 400, nil, nil},
+		{"request ID not a number", []string{clientIDHeader, "c1", requestIDHeader, "x"}, 400, nil, nil},
+	}
+	for _, tt := range tests {
+		for _, method := range []string{"PUT", "DELETE"} {
+			t.Run(tt.name+" "+method, func(t *testing.T) {
+				node := &stubNode{proposeOK: true}
+				srv := httptest.NewServer(newHandler(store.New(), node, nil))
+				defer srv.Close()
+				body, want := "v", tt.wantPut
+				if method == "DELETE" {
+					body, want = "", tt.wantDel
+				}
+				if code, _ := doWith(t, http.DefaultClient, method, srv.URL+"/kv/k", body, tt.headers...); code != tt.wantCode {
+					t.Errorf("status %d, want %d", code, tt.wantCode)
+				}
+				switch {
+				case want == nil && len(node.proposed) != 0:
+					t.Errorf("proposed %q, want nothing", node.proposed)
+				case want != nil && (len(node.proposed) != 1 || !bytes.Equal(node.proposed[0], want)):
+					t.Errorf("proposed %q, want %q", node.proposed, [][]byte{want})
+				}
+			})
+		}
+	}
+}
+
+// TestHTTPWriteRequestIDsCheckedBeforeLeader checks that a malformed request
+// is a 400 even on a node that would redirect it, so a client learns its
+// mistake before it follows the redirect.
+func TestHTTPWriteRequestIDsCheckedBeforeLeader(t *testing.T) {
+	node := &stubNode{status: raft.Status{ID: "n1", LeaderID: "n2"}}
+	srv := httptest.NewServer(newHandler(store.New(), node, map[string]string{"n2": "http://10.0.0.2:8080"}))
+	defer srv.Close()
+	if code, _ := doWith(t, noRedirectClient(), "PUT", srv.URL+"/kv/k", "v", clientIDHeader, "c1"); code != http.StatusBadRequest {
+		t.Errorf("malformed PUT on a follower: status %d, want 400", code)
+	}
+	if code, _ := doWith(t, noRedirectClient(), "PUT", srv.URL+"/kv/k", "v", clientIDHeader, "c1", requestIDHeader, "1"); code != http.StatusTemporaryRedirect {
+		t.Errorf("well-formed PUT on a follower: status %d, want 307", code)
+	}
+}
+
+// TestHTTPReadIgnoresRequestIDs checks that GET does not look at the headers:
+// a read has no effect to repeat, so it needs no request ID.
+func TestHTTPReadIgnoresRequestIDs(t *testing.T) {
+	node := &stubNode{proposeOK: true}
+	srv := httptest.NewServer(newHandler(store.New(), node, nil))
+	defer srv.Close()
+	if code, _ := doWith(t, http.DefaultClient, "GET", srv.URL+"/kv/k", "", clientIDHeader, "c1"); code != http.StatusNotFound {
+		t.Errorf("GET with only a client ID: status %d, want 404 (not found, not a 400)", code)
+	}
+}
+
+// TestHTTPRetryAppliedOnce runs the sequence D020 is about on a real node,
+// with and without IDs: x=1, then x=2 from someone else, then the retry of the
+// first write. A second sequence does the same with a delete, which has its
+// own handler.
+func TestHTTPRetryAppliedOnce(t *testing.T) {
+	url, s := startSingleNode(t)
+	c := http.DefaultClient
+	// send issues one write. With IDs, client a's request 1 is sent twice and
+	// client b sends its own.
+	send := func(method, key, body, client, request string, withIDs bool) {
+		t.Helper()
+		var h []string
+		if withIDs {
+			h = []string{clientIDHeader, client, requestIDHeader, request}
+		}
+		if code, _ := doWith(t, c, method, url+"/kv/"+key, body, h...); code != http.StatusNoContent {
+			t.Fatalf("%s %s=%s: status %d, want 204", method, key, body, code)
+		}
+	}
+	for _, withIDs := range []bool{true, false} {
+		key := map[bool]string{true: "with", false: "without"}[withIDs]
+		send("PUT", key, "1", "a", "1", withIDs)
+		send("PUT", key, "2", "b", "1", withIDs)
+		send("PUT", key, "1", "a", "1", withIDs) // the retry
+	}
+	if v, _ := s.Get("with"); v != "2" {
+		t.Errorf("with IDs: the retry changed the value to %q, want it to stay \"2\"", v)
+	}
+	if v, _ := s.Get("without"); v != "1" {
+		t.Errorf("without IDs: value %q, want \"1\": the retry is a new command that undoes b's write", v)
+	}
+
+	// A retried delete must not remove a value written after the first one.
+	for _, withIDs := range []bool{true, false} {
+		key := map[bool]string{true: "del-with", false: "del-without"}[withIDs]
+		send("DELETE", key, "", "a", "2", withIDs)
+		send("PUT", key, "3", "b", "2", withIDs)
+		send("DELETE", key, "", "a", "2", withIDs) // the retry
+	}
+	if v, err := s.Get("del-with"); err != nil || v != "3" {
+		t.Errorf("with IDs: Get = (%q, %v) after the retried delete, want \"3\"", v, err)
+	}
+	if _, err := s.Get("del-without"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("without IDs: Get err = %v, want ErrNotFound: the retried delete is a new command", err)
+	}
+}

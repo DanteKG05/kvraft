@@ -451,6 +451,7 @@ func TestClusterRetriedWriteAppliedOnce(t *testing.T) {
 		}
 		return false
 	})
+	// The old leader is still partitioned, so only the new leader can answer.
 	put(c.urls[next], "x", "1", "a")
 	for _, id := range rest {
 		id := id

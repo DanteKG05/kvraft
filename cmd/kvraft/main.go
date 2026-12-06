@@ -32,7 +32,6 @@ import (
 	"io/fs"
 	"log"
 	"log/slog"
-	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -188,7 +187,9 @@ const (
 const maxClientIDBytes = 128
 
 // requestIDs is the client request a write belongs to. The zero value means
-// the write carries no IDs and is proposed as a plain command.
+// the write carries no IDs and is proposed as a plain command. client is
+// empty if and only if the write has no IDs: parseRequestIDs never returns an
+// empty client ID together with a request ID.
 type requestIDs struct {
 	client  string
 	request uint64
@@ -226,7 +227,7 @@ func parseRequestIDs(h http.Header) (requestIDs, error) {
 	}
 	request, err := strconv.ParseUint(requests[0], 10, 64)
 	if err != nil || request == 0 {
-		return requestIDs{}, fmt.Errorf("%s must be a decimal number from 1 to %d", requestIDHeader, uint64(math.MaxUint64))
+		return requestIDs{}, fmt.Errorf("%s must be a decimal number from 1 to 18446744073709551615 (2^64-1)", requestIDHeader)
 	}
 	return requestIDs{client: client, request: request}, nil
 }
@@ -296,9 +297,8 @@ func (a *api) routes() http.Handler {
 	mux.HandleFunc("PUT /kv/{key}", func(w http.ResponseWriter, r *http.Request) {
 		// Check the headers first: a bad request is refused before its body
 		// is read.
-		ids, err := parseRequestIDs(r.Header)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+		ids, ok := a.requestIDs(w, r)
+		if !ok {
 			return
 		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxValueBytes))
@@ -314,9 +314,8 @@ func (a *api) routes() http.Handler {
 		a.write(w, r, ids.wrap(store.EncodePut(r.PathValue("key"), string(body))))
 	})
 	mux.HandleFunc("DELETE /kv/{key}", func(w http.ResponseWriter, r *http.Request) {
-		ids, err := parseRequestIDs(r.Header)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+		ids, ok := a.requestIDs(w, r)
+		if !ok {
 			return
 		}
 		a.write(w, r, ids.wrap(store.EncodeDelete(r.PathValue("key"))))
@@ -333,6 +332,18 @@ func (a *api) routes() http.Handler {
 		_, _ = w.Write(append(body, '\n'))
 	})
 	return mux
+}
+
+// requestIDs reads the request headers of a write with parseRequestIDs. If
+// they are malformed it answers 400 and returns false, and the caller must
+// return without proposing anything.
+func (a *api) requestIDs(w http.ResponseWriter, r *http.Request) (requestIDs, bool) {
+	ids, err := parseRequestIDs(r.Header)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return requestIDs{}, false
+	}
+	return ids, true
 }
 
 // read answers a GET from the store, after a read barrier has shown that
@@ -374,7 +385,7 @@ func (a *api) write(w http.ResponseWriter, r *http.Request, command []byte) {
 	case errors.Is(err, raft.ErrEntryReplaced):
 		http.Error(w, "write lost: another leader replaced it, retry", http.StatusServiceUnavailable)
 	default:
-		http.Error(w, "write not confirmed ("+err.Error()+"); it may still be applied", http.StatusGatewayTimeout)
+		http.Error(w, "write not confirmed ("+err.Error()+"); it may still be applied: to retry it at most once, resend it with the same "+clientIDHeader+" and "+requestIDHeader, http.StatusGatewayTimeout)
 	}
 }
 

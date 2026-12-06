@@ -12,7 +12,7 @@ A cluster of 3–5 nodes elects a leader, replicates every write to a majority b
 
 ✅ **Milestone 3 — persistence** is done. Each node saves its term, vote and log before it acts on them, and `-data-dir` keeps them in checksummed files, so a restarted process resumes where it stopped. Cluster tests replace followers and leaders with new nodes over the same storage, in memory and on disk, and check that no term gets two leaders and no committed entry changes. They stop nodes between steps; killing a node in the middle of a write is left to M6.
 
-✅ **Milestone 4 — linearizable client API** is done. Reads are linearizable: before the leader answers a `GET` from its store, it commits and applies a no-op entry through the log, which a deposed leader cannot do, and a follower answers `307` as it does for writes ([D021](DECISIONS.md)). The store applies a client request at most once: a command can carry a client ID and a request ID, and a repeat of one already applied changes nothing ([D020](DECISIONS.md)). `PUT` and `DELETE` take those IDs as headers, so a write retried after a `504` changes the store once ([D022](DECISIONS.md), [usage](#retrying-a-write-safely)); without the headers a retry is still a new command.
+✅ **Milestone 4 — linearizable client API** is done. Reads are linearizable: before the leader answers a `GET` from its store, it commits and applies a no-op entry through the log, which a deposed leader cannot do, and a follower answers `307` as it does for writes ([D021](DECISIONS.md)). The store applies a client request at most once: a command can carry a client ID and a request ID, and a repeat of one already applied changes nothing ([D020](DECISIONS.md)). `PUT` and `DELETE` take those IDs as headers, so a write retried after a `504` changes the store once ([D022](DECISIONS.md), [usage](#retrying-a-write-safely)); without the headers a retry is still a new command. Expiring old client sessions (#67) and a canonical command encoding (#68) remain as follow-ups.
 
 See the [roadmap](#roadmap) and the open issues for what's next.
 
@@ -60,6 +60,8 @@ Send both headers or neither (one alone is a `400`). The client ID is 1 to 128 v
 - Keep one request outstanding per client ID. A client that wants several writes in flight uses several client IDs.
 - Number requests with increasing IDs (gaps are fine) and reuse an ID only to retry that same request, until you have an answer or give the request up for good. The store skips any request whose ID is not higher than the last one it applied for that client, and still answers `204`.
 - After a client restarts, use a new client ID or a counter that survives the restart; counting from 1 again under the old ID would have its writes skipped.
+
+If a write is redirected (`307`), a client must repeat it with the same body and both headers; Go's `net/http` and `curl -L` do. The server keeps every client ID it has seen for good until [#67](https://github.com/DanteKG05/kvraft/issues/67) expires sessions, so use a small, stable set of client IDs rather than a fresh one for every request.
 
 A `204` on a retry means the request is applied, not that the value is current: if another client wrote the key in between, it keeps that client's value.
 

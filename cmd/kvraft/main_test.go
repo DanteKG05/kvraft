@@ -398,6 +398,8 @@ func TestHTTPWriteWithRequestIDs(t *testing.T) {
 			store.EncodeRequest("c1", 3, put), store.EncodeRequest("c1", 3, del)},
 		{"client ID only", []string{clientIDHeader, "c1"}, 400, nil, nil},
 		{"request ID only", []string{requestIDHeader, "3"}, 400, nil, nil},
+		{"client ID twice", []string{clientIDHeader, "c1", clientIDHeader, "c2", requestIDHeader, "3"}, 400, nil, nil},
+		{"client ID with a space", []string{clientIDHeader, "a b", requestIDHeader, "3"}, 400, nil, nil},
 		{"empty client ID", []string{clientIDHeader, "", requestIDHeader, "3"}, 400, nil, nil},
 		{"client ID too long", []string{clientIDHeader, strings.Repeat("c", maxClientIDBytes+1), requestIDHeader, "3"}, 400, nil, nil},
 		{"request ID zero", []string{clientIDHeader, "c1", requestIDHeader, "0"}, 400, nil, nil},
@@ -455,29 +457,47 @@ func TestHTTPReadIgnoresRequestIDs(t *testing.T) {
 
 // TestHTTPRetryAppliedOnce runs the sequence D020 is about on a real node,
 // with and without IDs: x=1, then x=2 from someone else, then the retry of the
-// first write.
+// first write. A second sequence does the same with a delete, which has its
+// own handler.
 func TestHTTPRetryAppliedOnce(t *testing.T) {
 	url, s := startSingleNode(t)
 	c := http.DefaultClient
-	retry := func(key string, withIDs bool) {
+	// send issues one write. With IDs, client a's request 1 is sent twice and
+	// client b sends its own.
+	send := func(method, key, body, client, request string, withIDs bool) {
 		t.Helper()
-		for _, step := range []struct{ client, body string }{{"a", "1"}, {"b", "2"}, {"a", "1"}} {
-			var h []string
-			if withIDs {
-				// Client a's request 1 is sent twice; client b sends its own.
-				h = []string{clientIDHeader, step.client, requestIDHeader, "1"}
-			}
-			if code, _ := doWith(t, c, "PUT", url+"/kv/"+key, step.body, h...); code != http.StatusNoContent {
-				t.Fatalf("PUT %s=%s: status %d, want 204", key, step.body, code)
-			}
+		var h []string
+		if withIDs {
+			h = []string{clientIDHeader, client, requestIDHeader, request}
+		}
+		if code, _ := doWith(t, c, method, url+"/kv/"+key, body, h...); code != http.StatusNoContent {
+			t.Fatalf("%s %s=%s: status %d, want 204", method, key, body, code)
 		}
 	}
-	retry("with", true)
-	retry("without", false)
+	for _, withIDs := range []bool{true, false} {
+		key := map[bool]string{true: "with", false: "without"}[withIDs]
+		send("PUT", key, "1", "a", "1", withIDs)
+		send("PUT", key, "2", "b", "1", withIDs)
+		send("PUT", key, "1", "a", "1", withIDs) // the retry
+	}
 	if v, _ := s.Get("with"); v != "2" {
 		t.Errorf("with IDs: the retry changed the value to %q, want it to stay \"2\"", v)
 	}
 	if v, _ := s.Get("without"); v != "1" {
 		t.Errorf("without IDs: value %q, want \"1\": the retry is a new command that undoes b's write", v)
+	}
+
+	// A retried delete must not remove a value written after the first one.
+	for _, withIDs := range []bool{true, false} {
+		key := map[bool]string{true: "del-with", false: "del-without"}[withIDs]
+		send("DELETE", key, "", "a", "2", withIDs)
+		send("PUT", key, "3", "b", "2", withIDs)
+		send("DELETE", key, "", "a", "2", withIDs) // the retry
+	}
+	if v, err := s.Get("del-with"); err != nil || v != "3" {
+		t.Errorf("with IDs: Get = (%q, %v) after the retried delete, want \"3\"", v, err)
+	}
+	if _, err := s.Get("del-without"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("without IDs: Get err = %v, want ErrNotFound: the retried delete is a new command", err)
 	}
 }

@@ -78,7 +78,7 @@ client ──HTTP──▶ node (leader)
 
 | Package | Responsibility |
 |---|---|
-| `internal/store` | Deterministic in-memory state machine (the thing being replicated), changed only by applying committed commands, the encoding of its put/delete commands, and the per-client session table that skips repeated requests |
+| `internal/store` | Deterministic in-memory state machine (the thing being replicated), changed only by applying committed commands, the encoding of its put/delete commands, the per-client session table that skips repeated requests, and `Snapshot`/`Restore` ([D023](DECISIONS.md)) |
 | `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: leader election, log replication, applying committed entries and persistence are done, snapshots are not; the `Persister` stores the log as well as the term and vote, and restarted nodes restore all three; the file-backed persister keeps term and vote in one file and the log in an append-only, checksummed file of its own, and `-data-dir` gives the binary one)* |
 | `internal/transport` | RPC between nodes: an in-memory network for tests that can partition, drop and delay messages *(a multi-process transport is planned)* |
 | `internal/fakeclock` | Manually advanced clock, so tests fire election timeouts one at a time instead of sleeping |

@@ -41,6 +41,27 @@
 // entries and a replay rebuilds it. This relies on a client having one
 // request outstanding at a time; see DECISIONS.md D020.
 //
+// # Snapshots
+//
+// Snapshot returns the replicated state as bytes and Restore loads it back
+// (DECISIONS.md D023). The state is the map, the table of client sessions
+// above and LastApplied; the sessions are included because a replica restored
+// without them would execute a duplicate request that the others skip. The
+// encoding uses the same strings and unsigned varints as commands, and is
+// deterministic: keys and client IDs are in increasing byte order, so equal
+// states have equal bytes.
+//
+//	snapshot: 0x01 uvarint(lastApplied)
+//	          uvarint(n) n times (string(key) string(value))
+//	          uvarint(m) m times (string(clientID) uvarint(requestID))
+//
+// where string(x) is uvarint(len(x)) followed by x. Restore requires every
+// byte to be used, every number in its shortest form, the keys strictly
+// increasing and the client IDs strictly increasing and non-empty, so each
+// state has exactly one valid encoding and a damaged snapshot is rejected
+// instead of half loaded. The bytes carry no checksum: whatever stores them
+// on disk is expected to add one.
+//
 // # Malformed commands
 //
 // A command Apply cannot decode is logged and skipped, and its index still

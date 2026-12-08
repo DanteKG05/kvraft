@@ -56,11 +56,11 @@
 //	          uvarint(m) m times (string(clientID) uvarint(requestID))
 //
 // where string(x) is uvarint(len(x)) followed by x. Restore requires every
-// byte to be used, the keys to be strictly increasing and the client IDs to
-// be strictly increasing, non-empty and paired with a request ID of at least
-// 1, so each state has exactly one valid encoding and a damaged snapshot is
-// rejected instead of half loaded. The bytes carry no checksum: whatever
-// stores them on disk is expected to add one.
+// byte to be used, every number in its shortest form, the keys strictly
+// increasing and the client IDs strictly increasing and non-empty, so each
+// state has exactly one valid encoding and a damaged snapshot is rejected
+// instead of half loaded. The bytes carry no checksum: whatever stores them
+// on disk is expected to add one.
 //
 // # Malformed commands
 //

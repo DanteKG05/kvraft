@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"reflect"
 	"strings"
 	"sync"
@@ -97,6 +98,9 @@ func TestSnapshotRoundTrip(t *testing.T) {
 		{"session whose key was deleted", func(s *Store) {
 			request(s, "alice", 1, "x", "1")
 			s.Apply(s.LastApplied()+1, EncodeRequest("alice", 2, EncodeDelete("x")))
+		}},
+		{"request ID 0, which Apply records", func(s *Store) {
+			request(s, "alice", 0, "x", "1")
 		}},
 		{"binary client ID", func(s *Store) {
 			request(s, "\x00\xff", 18446744073709551615, "k", "v")
@@ -267,6 +271,7 @@ func TestRestoreRejectsMalformed(t *testing.T) {
 	}{
 		{"nil", nil},
 		{"empty", []byte{}},
+		{"version in a longer form", []byte{0x81, 0x00, 0, 0, 0}},
 		{"unknown version", newRaw(2).u(0).u(0).u(0).bytes()},
 		{"version 0", newRaw(0).u(0).u(0).u(0).bytes()},
 		{"only the version", []byte{1}},
@@ -290,7 +295,12 @@ func TestRestoreRejectsMalformed(t *testing.T) {
 		{"clients out of order", newRaw(1).u(0).u(0).u(2).s("b").u(1).s("a").u(1).bytes()},
 		{"duplicate client", newRaw(1).u(0).u(0).u(2).s("a").u(1).s("a").u(2).bytes()},
 		{"empty client ID", newRaw(1).u(0).u(0).u(1).s("").u(1).bytes()},
-		{"request ID 0", newRaw(1).u(0).u(0).u(1).s("a").u(0).bytes()},
+		{"non-empty state with last applied 0", newRaw(1).u(0).u(1).s("a").s("1").u(0).bytes()},
+		{"sessions with last applied 0", newRaw(1).u(0).u(0).u(1).s("a").u(1).bytes()},
+		{"last applied not in shortest form", newRaw(1).raw(0x81, 0x00).u(0).u(0).bytes()},
+		{"key count not in shortest form", newRaw(1).u(0).raw(0x80, 0x00).u(0).bytes()},
+		{"key length not in shortest form", newRaw(1).u(1).u(1).raw(0x81, 0x00, 'a').s("1").u(0).bytes()},
+		{"request ID not in shortest form", newRaw(1).u(1).u(0).u(1).s("a").raw(0x81, 0x00).bytes()},
 	}
 
 	// The store is non-empty so that "unchanged" means something.
@@ -403,7 +413,7 @@ func TestSnapshotDuringApply(t *testing.T) {
 		return last
 	}
 
-	last := 0
+	last, distinct := 0, 0
 	for stop := false; !stop; {
 		select {
 		case <-done:
@@ -413,10 +423,14 @@ func TestSnapshotDuringApply(t *testing.T) {
 		if got := check(s.Snapshot()); got < last {
 			t.Fatalf("a later snapshot is at index %d, before an earlier one at %d", got, last)
 		} else {
+			if got > last {
+				distinct++
+			}
 			last = got
 		}
 	}
 	wg.Wait()
+	t.Logf("%d snapshots at distinct indices were taken while Apply ran", distinct)
 	if last != n {
 		t.Errorf("the last snapshot, taken after Apply finished, is at index %d, want %d", last, n)
 	}
@@ -452,4 +466,73 @@ func TestRestoreDuringReads(t *testing.T) {
 	if v, _ := s.Get("a"); v != "1" {
 		t.Errorf("a = %q after the restores", v)
 	}
+}
+
+// TestRestoreOfSnapshotAlwaysSucceeds applies random commands, the kinds
+// DecodeCommand accepts (request ID 0 and an empty key included) next to ones
+// it does not, and checks that whatever Apply could reach, Restore accepts the
+// snapshot and the restored store snapshots to the same bytes.
+func TestRestoreOfSnapshotAlwaysSucceeds(t *testing.T) {
+	for seed := range uint64(30) {
+		rng := rand.New(rand.NewPCG(seed, 1))
+		pick := func(options ...string) string { return options[rng.IntN(len(options))] }
+		s := New()
+		for range 1 + rng.IntN(60) {
+			key := pick("", "a", "b", "\x00", "long-"+strings.Repeat("k", rng.IntN(200)))
+			value := pick("", "v", "\xff\x00", strings.Repeat("x", rng.IntN(300)))
+			var command []byte
+			switch rng.IntN(5) {
+			case 0:
+				command = EncodePut(key, value)
+			case 1:
+				command = EncodeDelete(key)
+			case 2:
+				command = EncodeRequest(pick("a", "b", "\x00", "client-"+strings.Repeat("c", rng.IntN(200))),
+					rng.Uint64N(4)*rng.Uint64N(1<<(1+rng.UintN(63))), EncodePut(key, value))
+			case 3:
+				command = nil // a no-op
+			default:
+				command = []byte{0xff, 1, 2} // malformed
+			}
+			s.Apply(s.LastApplied()+1, command)
+		}
+		data := s.Snapshot()
+		r := New()
+		if err := r.Restore(data); err != nil {
+			t.Fatalf("seed %d: Restore(Snapshot()) = %v", seed, err)
+		}
+		if got := r.Snapshot(); !bytes.Equal(got, data) {
+			t.Fatalf("seed %d: restored store snapshots to different bytes", seed)
+		}
+	}
+}
+
+// FuzzRestore checks two things about arbitrary input: Restore does not
+// panic, and if it accepts the bytes, Snapshot gives them back exactly (one
+// encoding per state), whatever the store held before.
+func FuzzRestore(f *testing.F) {
+	s := New()
+	f.Add(s.Snapshot())
+	put(s, "a", "1")
+	request(s, "alice", 3, "b", "\x00\xff")
+	request(s, "bob", 0, "c", "")
+	f.Add(s.Snapshot())
+	f.Add([]byte{})
+	f.Add([]byte{1, 0x80, 0, 0, 0})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		dst := New()
+		put(dst, "before", "x")
+		if err := dst.Restore(data); err != nil {
+			if !errors.Is(err, ErrMalformedSnapshot) {
+				t.Fatalf("error %v does not wrap ErrMalformedSnapshot", err)
+			}
+			if v, _ := dst.Get("before"); v != "x" || dst.LastApplied() != 1 {
+				t.Fatal("a rejected snapshot changed the store")
+			}
+			return
+		}
+		if got := dst.Snapshot(); !bytes.Equal(got, data) {
+			t.Fatalf("accepted % x but Snapshot gives % x", data, got)
+		}
+	})
 }

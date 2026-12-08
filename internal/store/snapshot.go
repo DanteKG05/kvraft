@@ -31,12 +31,15 @@ func (s *Store) Snapshot() []byte {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	// An upper bound, so that encoding does not reallocate while the lock is
+	// held. A length or a request ID takes at most MaxVarintLen64 bytes, and
+	// usually one or two.
 	size := 1 + 3*binary.MaxVarintLen64
 	for k, v := range s.data {
-		size += len(k) + len(v) + 2*binary.MaxVarintLen64
+		size += len(k) + len(v) + 2*binary.MaxVarintLen32
 	}
 	for id := range s.sessions {
-		size += len(id) + 2*binary.MaxVarintLen64
+		size += len(id) + binary.MaxVarintLen32 + binary.MaxVarintLen64
 	}
 	b := make([]byte, 0, size)
 	b = append(b, snapshotVersion)
@@ -63,15 +66,19 @@ func (s *Store) Snapshot() []byte {
 //
 // Restore is strict, as DecodeCommand is: it returns an error wrapping
 // ErrMalformedSnapshot, and leaves the store as it was, for an unknown
-// version, a truncated or oversized length or number, bytes left over, keys or
-// client IDs that are not in strictly increasing order (so each state has
-// exactly one encoding), an empty client ID or a request ID of 0 (Apply never
-// records either), or a LastApplied that does not fit an int. data is not
-// retained.
+// version, a truncated or oversized length or number, a number written with
+// more bytes than it needs, bytes left over, keys or client IDs that are not
+// in strictly increasing order, an empty client ID (Apply never records one),
+// a non-empty state with a LastApplied of 0, or a LastApplied that does not
+// fit an int. Each state therefore has exactly one valid encoding. data is
+// not retained.
 func (s *Store) Restore(data []byte) error {
 	r := snapshotReader{b: data}
+	if len(data) == 0 {
+		return fmt.Errorf("%w: empty", ErrMalformedSnapshot)
+	}
 	if r.byte() != snapshotVersion {
-		return fmt.Errorf("%w: unknown version", ErrMalformedSnapshot)
+		return fmt.Errorf("%w: unknown version %d", ErrMalformedSnapshot, data[0])
 	}
 	lastApplied := r.uvarint("last applied")
 	if lastApplied > math.MaxInt {
@@ -109,8 +116,6 @@ func (s *Store) Restore(data []byte) error {
 		switch {
 		case id == "":
 			return fmt.Errorf("%w: empty client ID", ErrMalformedSnapshot)
-		case req == 0:
-			return fmt.Errorf("%w: client %q has request ID 0", ErrMalformedSnapshot, id)
 		case i > 0 && id <= prev:
 			return fmt.Errorf("%w: client %q after %q: client IDs must be strictly increasing", ErrMalformedSnapshot, id, prev)
 		}
@@ -123,6 +128,9 @@ func (s *Store) Restore(data []byte) error {
 	}
 	if len(r.b) != 0 {
 		return fmt.Errorf("%w: %d trailing bytes", ErrMalformedSnapshot, len(r.b))
+	}
+	if lastApplied == 0 && (len(kv) != 0 || len(sessions) != 0) {
+		return fmt.Errorf("%w: last applied is 0 but the state is not empty", ErrMalformedSnapshot)
 	}
 
 	s.mu.Lock()
@@ -151,6 +159,9 @@ func (r *snapshotReader) byte() byte {
 	return c
 }
 
+// uvarint reads an unsigned varint. It refuses one written with more bytes
+// than its value needs (binary.Uvarint accepts those), so that a snapshot has
+// one encoding.
 func (r *snapshotReader) uvarint(what string) uint64 {
 	if r.err != nil {
 		return 0
@@ -162,6 +173,9 @@ func (r *snapshotReader) uvarint(what string) uint64 {
 		return 0
 	case size < 0:
 		r.err = fmt.Errorf("%s overflows 64 bits", what)
+		return 0
+	case size != len(binary.AppendUvarint(nil, n)):
+		r.err = fmt.Errorf("%s is not in its shortest form", what)
 		return 0
 	}
 	r.b = r.b[size:]
@@ -179,15 +193,19 @@ func (r *snapshotReader) count(what string) uint64 {
 	return n
 }
 
+// string reads a uvarint length and that many bytes, and returns them as a
+// new string.
 func (r *snapshotReader) string(what string) string {
+	n := r.uvarint(what + " length")
 	if r.err != nil {
 		return ""
 	}
-	s, rest, err := readString(r.b)
-	if err != nil {
-		r.err = fmt.Errorf("%s: %v", what, err)
+	// Compare as uint64 so a huge length cannot wrap when converted to int.
+	if n > uint64(len(r.b)) {
+		r.err = fmt.Errorf("%s length %d exceeds the %d bytes left", what, n, len(r.b))
 		return ""
 	}
-	r.b = rest
+	s := string(r.b[:n])
+	r.b = r.b[n:]
 	return s
 }

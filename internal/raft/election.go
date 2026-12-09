@@ -249,6 +249,6 @@ func (n *Node) appendNoOp() error {
 	if err := n.persister.AppendEntries(n.lastLogIndex()+1, []LogEntry{noop}); err != nil {
 		return err
 	}
-	n.log = append(n.log, noop)
+	n.appendToLog(noop)
 	return nil
 }

@@ -127,7 +127,7 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 	// Receiver rule 2 (§5.3): the entries can only follow on from an entry
 	// both logs share. The sentinel at index 0 (term 0) matches every
 	// leader's PrevLogIndex 0 (DECISIONS.md D005).
-	if args.PrevLogIndex > n.lastLogIndex() || n.termAt(args.PrevLogIndex) != args.PrevLogTerm {
+	if !n.matchesAt(args.PrevLogIndex, args.PrevLogTerm) {
 		n.logger.Debug("rejecting AppendEntries: log does not match",
 			"term", n.currentTerm, "role", n.role.String(), "leader", args.LeaderID,
 			"prev_log_index", args.PrevLogIndex, "prev_log_term", args.PrevLogTerm,
@@ -153,12 +153,29 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 	return AppendEntriesReply{Term: n.currentTerm, Success: true}
 }
 
+// matchesAt reports whether the log has the entry that an AppendEntries
+// names with prevIndex and prevTerm (receiver rule 2, §5.3). An index below
+// baseIndex has been compacted, so its term is not known, but it is
+// covered by a snapshot, which holds only applied and so committed entries.
+// A leader's log contains every committed entry (§5.4.3) and the request
+// comes from a leader of the current term, so its entry at that index is
+// the one this node had: it matches. The caller must hold n.mu.
+func (n *Node) matchesAt(prevIndex, prevTerm int) bool {
+	if prevIndex < n.baseIndex {
+		return true
+	}
+	term, ok := n.termAt(prevIndex)
+	return ok && term == prevTerm
+}
+
 // mergeEntries stores entries, which follow on from the entry at
 // prevIndex, in the log (receiver rules 3 and 4, §5.3). It skips the
-// entries the log already has with the same term; at the first one that is
-// missing or conflicts, it deletes that index and everything after it and
-// appends the rest. A log that already holds every entry is left
-// unchanged, including any entries after them.
+// entries the log already has with the same term, and those at or below
+// baseIndex, which are committed and so already agree with the leader's
+// (see matchesAt); at the first one that is missing or conflicts, it
+// deletes that index and everything after it and appends the rest. A log
+// that already holds every entry is left unchanged, including any entries
+// after them.
 //
 // If the first conflict is at or below commitIndex, mergeEntries changes
 // nothing and returns an error: a committed entry is never deleted.
@@ -174,7 +191,13 @@ func (n *Node) mergeEntries(prevIndex int, entries []LogEntry) error {
 	i := 0
 	for ; i < len(entries); i++ {
 		index := prevIndex + 1 + i
-		if index > n.lastLogIndex() || n.termAt(index) != entries[i].Term {
+		if index < n.baseIndex {
+			continue // compacted, so committed: the leader has the same entry
+		}
+		// At baseIndex the sentinel's term is compared like any other, and
+		// a difference there is a conflict with a committed entry, which
+		// is refused below.
+		if term, ok := n.termAt(index); !ok || term != entries[i].Term {
 			break
 		}
 	}
@@ -189,7 +212,7 @@ func (n *Node) mergeEntries(prevIndex int, entries []LogEntry) error {
 		// this entry and everything after it differ from the leader's log,
 		// but a committed entry is never deleted.
 		return fmt.Errorf("entry %d has term %d but the leader sent term %d, and commitIndex is %d",
-			index, n.termAt(index), entries[i].Term, n.commitIndex)
+			index, n.mustTermAt(index), entries[i].Term, n.commitIndex)
 	}
 	// Save before changing n.log: the reply that follows tells the leader
 	// this node holds the entries (Figure 2: persistent state is on stable
@@ -200,24 +223,20 @@ func (n *Node) mergeEntries(prevIndex int, entries []LogEntry) error {
 		return fmt.Errorf("saving entries from index %d: %w", index, err)
 	}
 
-	// Slicing at index works because log[i] is the entry at index i
-	// (DECISIONS.md D005).
-	kept := n.log[:index]
 	if conflict {
 		n.logger.Info("deleting conflicting log entries",
 			"term", n.currentTerm, "role", n.role.String(),
 			"from_index", index, "last_log_index", n.lastLogIndex(),
-			"old_term", n.termAt(index), "new_term", entries[i].Term)
-		// Truncating into a new array (the capacity limit makes append
-		// reallocate) means the deleted entries are never overwritten in
+			"old_term", n.mustTermAt(index), "new_term", entries[i].Term)
+		// truncateLog keeps the deleted entries from being overwritten in
 		// place, so a slice of the old log still held elsewhere, such as
 		// the Entries of an AppendEntries a deposed leader has in flight
 		// (sendAppendEntriesTo), keeps its contents.
-		kept = kept[:index:index]
+		n.truncateLog(index)
 	}
-	// Rule 4. append copies the entries into n.log's own array, so n.log
-	// never aliases the caller's slice.
-	n.log = append(kept, entries[i:]...)
+	// Rule 4. appendToLog copies the entries into n.log's own array, so
+	// n.log never aliases the caller's slice.
+	n.appendToLog(entries[i:]...)
 	return nil
 }
 

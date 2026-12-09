@@ -51,7 +51,7 @@ func (n *Node) Propose(command []byte) (index, term int, ok bool) {
 			"term", n.currentTerm, "role", n.role.String(), "index", n.lastLogIndex()+1, "err", err)
 		return 0, 0, false
 	}
-	n.log = append(n.log, entry)
+	n.appendToLog(entry)
 	index, term = n.lastLogIndex(), n.currentTerm
 	n.logger.Debug("proposed entry", "term", n.currentTerm, "role", n.role.String(), "index", index)
 	// The leader's own copy counts towards a majority, so in a single-node
@@ -89,17 +89,24 @@ func (n *Node) sendAppendEntries() {
 // (DECISIONS.md D011).
 func (n *Node) sendAppendEntriesTo(peer string) {
 	next := n.nextIndex[peer]
+	if next <= n.baseIndex {
+		// The entry before next, which the request has to name, has been
+		// compacted away, so the leader cannot say what follows it: this
+		// peer needs a snapshot (§7, InstallSnapshot), which is a later
+		// issue. Nothing is sent until nextIndex rises again. Unreachable
+		// while baseIndex is 0, since nextIndex is at least 1.
+		n.logger.Warn("cannot send entries: the peer needs entries this log no longer holds",
+			"term", n.currentTerm, "role", n.role.String(), "peer", peer,
+			"next_index", next, "base_index", n.baseIndex)
+		return
+	}
 	args := AppendEntriesArgs{
 		Term:         n.currentTerm,
 		LeaderID:     n.id,
 		PrevLogIndex: next - 1,
-		PrevLogTerm:  n.termAt(next - 1),
+		PrevLogTerm:  n.mustTermAt(next - 1), // next-1 >= baseIndex, and next <= lastLogIndex+1
 		LeaderCommit: n.commitIndex,
-	}
-	if last := n.lastLogIndex(); next <= last {
-		// Slicing at next works because log[i] is the entry at index i
-		// (DECISIONS.md D005).
-		args.Entries = n.log[next : last+1 : last+1]
+		Entries:      n.entriesFrom(next),
 	}
 	ctx := n.leaderCtx
 	n.wg.Add(1)
@@ -217,7 +224,7 @@ func (n *Node) advanceCommitIndex() {
 	slices.Sort(matches)
 	slices.Reverse(matches)
 	majority := matches[n.quorum()-1]
-	if majority <= n.commitIndex || n.termAt(majority) != n.currentTerm {
+	if majority <= n.commitIndex || n.mustTermAt(majority) != n.currentTerm {
 		return
 	}
 	n.setCommitIndex(majority)

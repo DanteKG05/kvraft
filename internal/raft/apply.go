@@ -19,6 +19,12 @@ var (
 	// on any node, because only a committed entry is ever applied and the
 	// proposed one was overwritten before it committed.
 	ErrEntryReplaced = errors.New("raft: entry was replaced by another leader's before it committed")
+	// ErrEntryCompacted is returned by WaitApplied when the entry has been
+	// applied but a snapshot has since discarded the log up to and past
+	// it, so the node can no longer tell whether the entry at that index
+	// is the proposed one. Like a timeout, it leaves the outcome unknown.
+	// Nothing discards entries yet, so no caller sees it today.
+	ErrEntryCompacted = errors.New("raft: entry was compacted before its outcome could be checked")
 	// ErrStopped is returned by WaitApplied when the node is stopped
 	// before the entry has been applied.
 	ErrStopped = errors.New("raft: node stopped")
@@ -66,9 +72,9 @@ func (n *Node) applyLoop() {
 			continue
 		}
 		index := n.lastApplied + 1
-		// Slicing at index works because log[i] is the entry at index i
-		// (DECISIONS.md D005), and index <= commitIndex <= lastLogIndex.
-		command := n.log[index].Command
+		// index <= commitIndex <= lastLogIndex, and index > lastApplied >=
+		// baseIndex, so the entry is in the log.
+		command := n.commandAt(index)
 		n.mu.Unlock()
 
 		n.sm.Apply(index, command)
@@ -98,7 +104,11 @@ func (n *Node) applyLoop() {
 // node is stopped first (Stop wakes a waiter that is already blocked). In
 // both cases the outcome is unknown: the entry may still commit later. A
 // deposed leader cannot know sooner whether its entry survives, since it
-// commits if the new leader happens to have it.
+// commits if the new leader happens to have it. It returns
+// ErrEntryCompacted if a snapshot has discarded the entry's term before
+// WaitApplied could look: index is applied, but whether the entry there is
+// the proposed one can no longer be told, so the outcome is unknown here
+// too.
 //
 // index and term must be what Propose returned on this node (so index is
 // at least 1). WaitApplied is safe for concurrent use.
@@ -106,9 +116,12 @@ func (n *Node) WaitApplied(ctx context.Context, index, term int) error {
 	for {
 		n.mu.Lock()
 		if n.lastApplied >= index {
-			same := n.termAt(index) == term
+			t, held := n.termAt(index)
 			n.mu.Unlock()
-			if !same {
+			if !held {
+				return ErrEntryCompacted
+			}
+			if t != term {
 				return ErrEntryReplaced
 			}
 			return nil

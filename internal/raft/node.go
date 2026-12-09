@@ -113,7 +113,8 @@ type Node struct {
 	// change here once the save succeeded, so they always equal the last
 	// saved PersistentState. The log is saved through persister.AppendEntries
 	// before n.log changes (Propose, mergeEntries), so n.log[1:] always equals
-	// the stored log (D016), as long as baseIndex is 0.
+	// the stored log (D016), as long as baseIndex is 0; D024 says what
+	// changes when snapshots raise it.
 
 	// currentTerm is the latest term this node has seen, starting at 0 and
 	// increasing monotonically.

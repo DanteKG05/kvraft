@@ -18,8 +18,9 @@ package raft
 func (n *Node) WaitForRPCs() { n.wg.Wait() }
 
 // Log returns a copy of n's log entries after the sentinel, so entry i of
-// the result is the entry at index baseIndex+i+1 (index i+1 while baseIndex is 0). Cluster tests use it to check that
-// logs converge and that committed entries never change.
+// the result is the entry at index baseIndex+i+1 (index i+1 while baseIndex
+// is 0). Cluster tests use it to check that logs converge and that
+// committed entries never change.
 func (n *Node) Log() []LogEntry {
 	n.mu.Lock()
 	defer n.mu.Unlock()

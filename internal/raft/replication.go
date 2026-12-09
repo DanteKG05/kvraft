@@ -94,8 +94,10 @@ func (n *Node) sendAppendEntriesTo(peer string) {
 		// compacted away, so the leader cannot say what follows it: this
 		// peer needs a snapshot (§7, InstallSnapshot), which is a later
 		// issue. Nothing is sent until nextIndex rises again. Unreachable
-		// while baseIndex is 0, since nextIndex is at least 1.
-		n.logger.Warn("cannot send entries: the peer needs entries this log no longer holds",
+		// while baseIndex is 0, since nextIndex is at least 1. Debug, not
+		// Warn: once logs are compacted this fires on every heartbeat for
+		// a peer that is behind, until InstallSnapshot replaces it.
+		n.logger.Debug("cannot send entries: the peer needs entries this log no longer holds",
 			"term", n.currentTerm, "role", n.role.String(), "peer", peer,
 			"next_index", next, "base_index", n.baseIndex)
 		return

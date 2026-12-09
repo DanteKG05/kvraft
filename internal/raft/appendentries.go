@@ -125,8 +125,9 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 	n.resetElectionTimer()
 
 	// Receiver rule 2 (§5.3): the entries can only follow on from an entry
-	// both logs share. The sentinel at index 0 (term 0) matches every
-	// leader's PrevLogIndex 0 (DECISIONS.md D005).
+	// both logs share. The sentinel stands for the entry at baseIndex, so
+	// with baseIndex 0 (term 0) it matches every leader's PrevLogIndex 0
+	// (DECISIONS.md D005); what happens at and below it is in matchesAt.
 	if !n.matchesAt(args.PrevLogIndex, args.PrevLogTerm) {
 		n.logger.Debug("rejecting AppendEntries: log does not match",
 			"term", n.currentTerm, "role", n.role.String(), "leader", args.LeaderID,
@@ -170,9 +171,10 @@ func (n *Node) matchesAt(prevIndex, prevTerm int) bool {
 
 // mergeEntries stores entries, which follow on from the entry at
 // prevIndex, in the log (receiver rules 3 and 4, §5.3). It skips the
-// entries the log already has with the same term, and those at or below
+// entries the log already has with the same term, and those below
 // baseIndex, which are committed and so already agree with the leader's
-// (see matchesAt); at the first one that is missing or conflicts, it
+// (see matchesAt); an entry at baseIndex is compared with the sentinel's
+// term like any other. At the first one that is missing or conflicts, it
 // deletes that index and everything after it and appends the rest. A log
 // that already holds every entry is left unchanged, including any entries
 // after them.

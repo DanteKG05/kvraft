@@ -189,6 +189,14 @@ func TestHTTPFailures(t *testing.T) {
 			node:     &stubNode{proposeOK: true, waitErr: raft.ErrStopped},
 			wantCode: http.StatusGatewayTimeout,
 		},
+		{
+			// Applied, but the node can no longer tell whether the entry
+			// is the proposed one: unknown, like a timeout, so a client
+			// may retry with the same IDs (not a "lost" 503).
+			name:     "entry compacted before its outcome was checked",
+			node:     &stubNode{proposeOK: true, waitErr: raft.ErrEntryCompacted},
+			wantCode: http.StatusGatewayTimeout,
+		},
 	}
 	for _, tt := range tests {
 		for _, method := range []string{"GET", "PUT", "DELETE"} {

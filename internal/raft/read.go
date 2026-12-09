@@ -28,8 +28,9 @@ var ErrNotLeader = errors.New("raft: node is not accepting entries as leader")
 // Any error means the state machine must not be treated as current.
 // ReadBarrier returns ErrNotLeader if the node did not take the entry,
 // ErrEntryReplaced if another leader's entry took its place, ctx.Err() if
-// ctx ends first and ErrStopped if the node is stopped first (see
-// WaitApplied). It is safe for concurrent use.
+// ctx ends first, ErrStopped if the node is stopped first and
+// ErrEntryCompacted if a snapshot discarded the entry before it could be
+// checked (see WaitApplied). It is safe for concurrent use.
 func (n *Node) ReadBarrier(ctx context.Context) error {
 	index, term, ok := n.Propose(nil)
 	if !ok {

@@ -113,7 +113,8 @@ type Node struct {
 	// change here once the save succeeded, so they always equal the last
 	// saved PersistentState. The log is saved through persister.AppendEntries
 	// before n.log changes (Propose, mergeEntries), so n.log[1:] always equals
-	// the stored log (D016).
+	// the stored log (D016), as long as baseIndex is 0; D024 says what
+	// changes when snapshots raise it.
 
 	// currentTerm is the latest term this node has seen, starting at 0 and
 	// increasing monotonically.
@@ -122,15 +123,28 @@ type Node struct {
 	// currentTerm, or "" if it has not voted.
 	votedFor string
 	// log holds the log entries. It is 1-indexed like the paper: log[0]
-	// is a sentinel entry with Term 0 that is never applied, so the entry
-	// at index i is log[i] and a log with no real entries has
+	// is a sentinel that is never applied, and the entry at index
+	// baseIndex+i is log[i]. While baseIndex is 0 the sentinel has Term 0,
+	// the entry at index i is log[i], and a log with no real entries has
 	// lastLogIndex 0. The sentinel lets "the entry before index 1" be
 	// checked like any other entry in AppendEntries' consistency check
 	// (§5.3). See DECISIONS.md D005.
 	//
+	// Nothing outside logindex.go may use a log index as a position in
+	// log: that file's helpers (lastLogIndex, termAt, commandAt,
+	// entriesFrom, appendToLog, truncateLog) do the translation, so that a
+	// snapshot (M5) can discard a prefix by raising baseIndex (D024).
+	//
 	// Invariant: len(log) >= 1. Code that trims the log (snapshots, M5)
 	// must keep a sentinel in place.
 	log []LogEntry
+	// baseIndex is the log index of the sentinel, log[0]: 0 until a
+	// snapshot discards a prefix of the log, then the last index the
+	// snapshot includes, whose term the sentinel keeps. A node always
+	// starts with baseIndex 0 today: the Persister stores the whole log
+	// (D016), and nothing discards entries yet. Invariant: baseIndex <=
+	// lastApplied <= commitIndex.
+	baseIndex int
 
 	// Volatile state on all servers (Figure 2).
 
@@ -305,7 +319,8 @@ func NewNode(cfg Config) (*Node, error) {
 		progress:          make(chan struct{}),
 		currentTerm:       ps.CurrentTerm,
 		votedFor:          ps.VotedFor,
-		// The sentinel at index 0 (see Node.log), then the stored entries.
+		// The sentinel at index 0 (see Node.log; baseIndex is 0), then the
+		// stored entries.
 		log: append([]LogEntry{{Term: 0}}, entries...),
 	}, nil
 }
@@ -405,28 +420,6 @@ func (n *Node) Status() Status {
 		LastLogIndex: n.lastLogIndex(),
 		LastLogTerm:  n.lastLogTerm(),
 	}
-}
-
-// lastLogIndex returns the index of the last entry in the log, or 0 if the
-// log holds only the sentinel. The caller must hold n.mu.
-func (n *Node) lastLogIndex() int {
-	return len(n.log) - 1
-}
-
-// lastLogTerm returns the term of the last entry in the log, or 0 if the
-// log holds only the sentinel. Used by the election restriction (§5.4.1).
-// The caller must hold n.mu.
-func (n *Node) lastLogTerm() int {
-	return n.termAt(n.lastLogIndex())
-}
-
-// termAt returns the term of the entry at index, which must be between 0
-// (the sentinel, term 0) and lastLogIndex. Together with lastLogIndex it is
-// where a log index is mapped to a position in n.log for reading, so that
-// snapshots (M5) only need to add their offset here (DECISIONS.md D005).
-// The caller must hold n.mu.
-func (n *Node) termAt(index int) int {
-	return n.log[index].Term
 }
 
 // setTermAndVote makes term and votedFor the node's currentTerm and

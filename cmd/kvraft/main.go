@@ -385,6 +385,8 @@ func (a *api) write(w http.ResponseWriter, r *http.Request, command []byte) {
 	case errors.Is(err, raft.ErrEntryReplaced):
 		http.Error(w, "write lost: another leader replaced it, retry", http.StatusServiceUnavailable)
 	default:
+		// Includes raft.ErrEntryCompacted: applied, but whether it is the
+		// proposed entry is unknown, so this is not the "lost" case above.
 		http.Error(w, "write not confirmed ("+err.Error()+"); it may still be applied: to retry it at most once, resend it with the same "+clientIDHeader+" and "+requestIDHeader, http.StatusGatewayTimeout)
 	}
 }

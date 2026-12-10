@@ -18,8 +18,9 @@
 // With -data-dir the node keeps its term, vote and log in that directory
 // (raft.FilePersister, DECISIONS.md D015 and D017) and a restarted process
 // resumes from them; without it everything is in memory and a restart
-// starts from nothing. The key-value map itself is never stored: it is
-// rebuilt by applying the log again (D003, D014).
+// starts from nothing. The persister can also keep a snapshot there (D025),
+// but the node does not take one yet, so the key-value map is not stored: it
+// is rebuilt by applying the log again (D003, D014).
 package main
 
 import (
@@ -73,16 +74,18 @@ func main() {
 }
 
 // stateFileName is the name of the term-and-vote file inside the data
-// directory. raft.FilePersister keeps the log next to it, in a file named
-// stateFileName+".log" (D017), so the directory holds exactly these two.
+// directory. raft.FilePersister keeps the log and the snapshot next to it, in
+// files named stateFileName+".log" (D017) and stateFileName+".snapshot"
+// (D025), so the directory holds at most these three. The snapshot file
+// appears only once a snapshot is saved, which the node does not do yet.
 const stateFileName = "raft-state"
 
 // openPersister returns the raft.Persister for dataDir. An empty dataDir
 // gives a raft.MemoryPersister. Otherwise the directory is created if it is
 // missing (mode 0700) and the result is a raft.FilePersister over the files
-// stateFileName and stateFileName+".log" in it; the files themselves are
-// created by the persister when the node first saves something, and a
-// directory that already holds them resumes the node they belong to.
+// stateFileName, stateFileName+".log" and stateFileName+".snapshot" in it;
+// each file is created by the persister when something is first saved to it,
+// and a directory that already holds them resumes the node they belong to.
 //
 // raft.NewFilePersister requires an existing directory and leaves its
 // durability to the caller (D015), so when this function creates the
@@ -124,7 +127,7 @@ func syncDir(path string) error {
 }
 
 // newSingleNode builds a one-node Raft cluster on clock whose committed
-// commands go to sm and whose term, vote and log are kept in p. Its own
+// commands go to sm and whose persistent state is kept in p. Its own
 // vote is a majority, so once started it becomes leader at its first
 // election timeout. It has no peers, so it never sends an RPC (noPeers)
 // until the multi-process transport (#14).

@@ -16,8 +16,9 @@ import (
 // This file holds the Persister dependency and its two implementations:
 // MemoryPersister for tests and simulated restarts, which keeps everything
 // in memory, and FilePersister, which keeps currentTerm and votedFor in one
-// file and the log in another (DECISIONS.md D008, D015, D016, D017). The
-// state file's code is here, the log file's is in logfile.go.
+// file, the log in another and the snapshot in a third (DECISIONS.md D008,
+// D015, D016, D017, D025). The state file's code is here, the log file's is
+// in logfile.go and the snapshot file's in snapshotfile.go.
 
 // PersistentState is the part of Figure 2's "persistent state on all
 // servers" that is a small record that is rewritten as a whole: currentTerm
@@ -38,10 +39,39 @@ type PersistentState struct {
 	VotedFor string
 }
 
+// Snapshot is the state machine's state after every entry up to and
+// including LastIncludedIndex has been applied: what a node keeps in place of
+// those entries once it discards them (§7). The zero value means no
+// snapshot.
+type Snapshot struct {
+	// LastIncludedIndex is the index of the last entry the snapshot covers
+	// (§7, "last included index").
+	LastIncludedIndex int
+	// LastIncludedTerm is that entry's term, which the AppendEntries
+	// consistency check and the election restriction (§5.4.1) still need
+	// once the entry is gone.
+	LastIncludedTerm int
+	// Data is the state machine's serialized state. Raft does not interpret
+	// it.
+	Data []byte
+}
+
+// checkSnapshot returns an error if s is not a snapshot of a log: the last
+// entry it includes is a real one, so its index and term are at least 1.
+func checkSnapshot(s Snapshot) error {
+	if s.LastIncludedIndex < 1 || s.LastIncludedTerm < 1 {
+		return fmt.Errorf("raft: invalid snapshot: last included index %d and term %d must both be at least 1",
+			s.LastIncludedIndex, s.LastIncludedTerm)
+	}
+	return nil
+}
+
 // Persister keeps a node's persistent state (Figure 2) on stable storage, so
 // that a restarted node resumes from the term, vote and log it last saved:
 // currentTerm and votedFor as one small record (SaveState, LoadState) and
-// the log as a sequence of incremental writes (AppendEntries, LoadLog).
+// the log as a sequence of incremental writes (AppendEntries, LoadLog). It
+// also keeps the latest snapshot (SaveSnapshot, LoadSnapshot; §7), which a
+// Node does not use yet.
 //
 // A Node calls SaveState and AppendEntries with its mutex held, before it
 // replies to the RPC that changed the state, and only changes its in-memory
@@ -72,6 +102,21 @@ type Persister interface {
 	// or no entries if nothing has been stored. The caller may keep and
 	// modify the result; it shares nothing with the Persister.
 	LoadLog() ([]LogEntry, error)
+
+	// SaveSnapshot replaces the stored snapshot with s, whose last included
+	// index and term must both be at least 1. When it returns nil, s must
+	// survive a crash of the process. The replacement is atomic: after an
+	// error or a crash the stored snapshot is the previous one or s, never a
+	// mixture, and after an error it is the previous one (an implementation
+	// that cannot promise that must say what it does promise). It does not
+	// compare s with the snapshot it replaces and it leaves the stored log
+	// alone. It must not keep s.Data: the caller may reuse it.
+	SaveSnapshot(s Snapshot) error
+	// LoadSnapshot returns the most recently saved snapshot, or the zero
+	// Snapshot if none has been saved. Empty Data is returned as nil. The
+	// caller may keep and modify the result; it shares nothing with the
+	// Persister.
+	LoadSnapshot() (Snapshot, error)
 }
 
 // cloneEntries returns a copy of entries that shares no memory with it,
@@ -88,7 +133,8 @@ func cloneEntries(entries []LogEntry) []LogEntry {
 	return out
 }
 
-// MemoryPersister is a Persister that keeps the state and the log in memory.
+// MemoryPersister is a Persister that keeps the state, the log and the
+// snapshot in memory.
 // It does not survive a process crash, so it is only for tests and for
 // simulated restarts within one process (build a new Node with the same
 // MemoryPersister). FilePersister is the durable implementation.
@@ -99,7 +145,8 @@ type MemoryPersister struct {
 	mu    sync.Mutex
 	state PersistentState
 	// log holds the entries from index 1: log[i] is the entry at index i+1.
-	log []LogEntry
+	log      []LogEntry
+	snapshot Snapshot
 }
 
 // SaveState stores s. It never fails.
@@ -137,6 +184,29 @@ func (p *MemoryPersister) LoadLog() ([]LogEntry, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return cloneEntries(p.log), nil
+}
+
+// SaveSnapshot stores a copy of s. It fails, and changes nothing, only for a
+// last included index or term below 1.
+func (p *MemoryPersister) SaveSnapshot(s Snapshot) error {
+	if err := checkSnapshot(s); err != nil {
+		return err
+	}
+	// Appending to nil copies, and leaves empty data as nil.
+	s.Data = append([]byte(nil), s.Data...)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.snapshot = s
+	return nil
+}
+
+// LoadSnapshot returns a copy of the stored snapshot.
+func (p *MemoryPersister) LoadSnapshot() (Snapshot, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.snapshot
+	s.Data = bytes.Clone(s.Data)
+	return s, nil
 }
 
 // File format of a FilePersister, all integers big-endian (D015):
@@ -210,8 +280,8 @@ func decodeState(b []byte) (PersistentState, error) {
 	return PersistentState{CurrentTerm: int(term), VotedFor: string(body[stateHeaderSize:])}, nil
 }
 
-// FilePersister is a Persister that keeps the state and the log in files,
-// so that they survive a crash of the process or the machine.
+// FilePersister is a Persister that keeps the state, the log and the snapshot
+// in files, so that they survive a crash of the process or the machine.
 //
 // The state is one small record in the file at the path given to
 // NewFilePersister. SaveState writes it to a temporary file next to the
@@ -227,6 +297,11 @@ func decodeState(b []byte) (PersistentState, error) {
 // respect to a crash and a half-written last record is dropped when the log
 // is loaded (D017; the format is in logfile.go).
 //
+// The snapshot is one record in the file at the same path plus ".snapshot",
+// replaced the way the state file is (D025; the format is in
+// snapshotfile.go). It has a lock of its own, so that writing a large
+// snapshot does not make a save of the state or the log wait for it.
+//
 // The directory of the path must already exist. It assumes a POSIX
 // file system, where a directory can be fsynced. A FilePersister is safe
 // for concurrent use by one process; two processes must not share a path.
@@ -241,13 +316,15 @@ type FilePersister struct {
 	logValid  int64   // length of the header and the complete records
 	logOnDisk int64   // length of the file when it was last read or written
 	logBroken error   // set when a failed write could not be rolled back
+
+	snapshotMu sync.Mutex // serializes the snapshot file's operations
 }
 
 var _ Persister = (*FilePersister)(nil)
 
 // NewFilePersister returns a FilePersister that stores its state record at
-// path and its log at path+".log". It touches no file until one of its
-// methods is called.
+// path, its log at path+".log" and its snapshot at path+".snapshot". It
+// touches no file until one of its methods is called.
 func NewFilePersister(path string) *FilePersister {
 	return &FilePersister{path: path}
 }
@@ -265,11 +342,23 @@ func (p *FilePersister) SaveState(s PersistentState) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err := replaceFile(p.path, data); err != nil {
+		return fmt.Errorf("raft: saving state: %w", err)
+	}
+	return nil
+}
 
-	tmpPath := p.path + ".tmp"
+// replaceFile durably replaces the contents of the file at path with data: it
+// writes path+".tmp", fsyncs it, renames it over path and fsyncs the
+// directory. The rename is atomic, so after a crash path holds its old
+// contents or data. An error leaves path as it was, except an error from the
+// directory fsync, which comes after the rename. Calls for one path must not
+// overlap, since they share the temporary file.
+func replaceFile(path string, data []byte) error {
+	tmpPath := path + ".tmp"
 	tmp, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
-		return fmt.Errorf("raft: saving state: %w", err)
+		return err
 	}
 	// Until the rename succeeds, a failure closes and removes the temporary
 	// file so that a half-written one does not stay behind. A second Close
@@ -283,23 +372,23 @@ func (p *FilePersister) SaveState(s PersistentState) error {
 	}()
 	// O_TRUNC keeps the mode of a leftover file from a crash; set it again.
 	if err := tmp.Chmod(0o600); err != nil {
-		return fmt.Errorf("raft: saving state: %w", err)
+		return err
 	}
 	if _, err := tmp.Write(data); err != nil {
-		return fmt.Errorf("raft: saving state: %w", err)
+		return err
 	}
 	if err := tmp.Sync(); err != nil {
-		return fmt.Errorf("raft: saving state: syncing %s: %w", tmpPath, err)
+		return fmt.Errorf("syncing %s: %w", tmpPath, err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("raft: saving state: %w", err)
+		return err
 	}
-	if err := os.Rename(tmpPath, p.path); err != nil {
-		return fmt.Errorf("raft: saving state: %w", err)
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
 	}
 	renamed = true
-	if err := syncDir(filepath.Dir(p.path)); err != nil {
-		return fmt.Errorf("raft: saving state: syncing directory: %w", err)
+	if err := syncDir(filepath.Dir(path)); err != nil {
+		return fmt.Errorf("syncing directory: %w", err)
 	}
 	return nil
 }

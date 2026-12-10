@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -81,10 +82,20 @@ func TestOpenPersister(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { closePersister(p) })
-		for _, name := range []string{stateFileName, stateFileName + ".log"} {
-			if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
-				t.Errorf("expected %s in the data directory: %v", name, err)
-			}
+		if err := p.SaveSnapshot(raft.Snapshot{LastIncludedIndex: 1, LastIncludedTerm: 1}); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		want := []string{stateFileName, stateFileName + ".log", stateFileName + ".snapshot"}
+		if !slices.Equal(names, want) {
+			t.Errorf("data directory holds %q, want %q", names, want)
 		}
 	})
 }

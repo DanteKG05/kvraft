@@ -40,7 +40,7 @@ var errCorruptSnapshot = errors.New("corrupt snapshot file")
 // that checkSnapshot refuses.
 func encodeSnapshot(s Snapshot) ([]byte, error) {
 	if err := checkSnapshot(s); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("raft: %w", err)
 	}
 	b := make([]byte, 0, snapshotHeaderSize+len(s.Data)+snapshotTrailer)
 	b = append(b, snapshotMagic...)
@@ -99,9 +99,8 @@ func (p *FilePersister) snapshotPath() string { return p.path + ".snapshot" }
 // replaces the state: a temporary file, an fsync, a rename and an fsync of
 // the directory. An error before the rename leaves the previous snapshot in
 // place. If the directory fsync after the rename fails, the file may already
-// hold s although the call returned an error. A caller that treats the save
-// as failed, and so keeps the log s covers, loses nothing by that: s is made
-// of applied entries, which the log it kept still holds.
+// hold s although the call returned an error. Finding it after a restart is
+// still safe, since a snapshot covers only committed entries (D025).
 func (p *FilePersister) SaveSnapshot(s Snapshot) error {
 	data, err := encodeSnapshot(s)
 	if err != nil {

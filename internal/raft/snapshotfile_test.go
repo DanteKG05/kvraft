@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Tests of snapshot persistence (DECISIONS.md D025): the Persister's snapshot
@@ -312,6 +313,32 @@ func TestFilePersisterFailedSnapshotSaveKeepsOld(t *testing.T) {
 			t.Errorf("LoadSnapshot = %+v, want the zero Snapshot", got)
 		}
 	})
+}
+
+// TestFilePersisterSnapshotDoesNotWaitForLog holds the lock that state and
+// log writes take and checks that the snapshot methods still complete (D025).
+func TestFilePersisterSnapshotDoesNotWaitForLog(t *testing.T) {
+	p := NewFilePersister(statePath(t))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		err := p.SaveSnapshot(snapshot(1, 1, "x"))
+		if err == nil {
+			_, err = p.LoadSnapshot()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	// Only a failing run waits this long.
+	case <-time.After(10 * time.Second):
+		t.Fatal("a snapshot save or load waited for the state and log lock")
+	}
 }
 
 // TestFilePersisterConcurrentSnapshots checks, under -race, that snapshot

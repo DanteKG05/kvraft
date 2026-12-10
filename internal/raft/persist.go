@@ -60,7 +60,7 @@ type Snapshot struct {
 // entry it includes is a real one, so its index and term are at least 1.
 func checkSnapshot(s Snapshot) error {
 	if s.LastIncludedIndex < 1 || s.LastIncludedTerm < 1 {
-		return fmt.Errorf("raft: invalid snapshot: last included index %d and term %d must both be at least 1",
+		return fmt.Errorf("invalid snapshot: last included index %d and term %d must both be at least 1",
 			s.LastIncludedIndex, s.LastIncludedTerm)
 	}
 	return nil
@@ -75,9 +75,12 @@ func checkSnapshot(s Snapshot) error {
 //
 // A Node calls SaveState and AppendEntries with its mutex held, before it
 // replies to the RPC that changed the state, and only changes its in-memory
-// state if the call succeeded. Implementations should be fast, since their
-// cost is paid with the node's mutex held (a durable one pays for its
-// fsyncs there, D015), and must not call back into the Node.
+// state if the call succeeded. Those two should be fast, since their cost is
+// paid with the node's mutex held (a durable implementation pays for its
+// fsyncs there, D015). SaveSnapshot takes longer the larger the state is, so
+// the snapshot methods must be safe to call while the others run, which
+// leaves a Node free to call them without its mutex. No implementation may
+// call back into the Node.
 type Persister interface {
 	// SaveState replaces the stored state with s. When SaveState returns
 	// nil, s must survive a crash of the process (for an on-disk
@@ -190,7 +193,7 @@ func (p *MemoryPersister) LoadLog() ([]LogEntry, error) {
 // last included index or term below 1.
 func (p *MemoryPersister) SaveSnapshot(s Snapshot) error {
 	if err := checkSnapshot(s); err != nil {
-		return err
+		return fmt.Errorf("raft: %w", err)
 	}
 	// Appending to nil copies, and leaves empty data as nil.
 	s.Data = append([]byte(nil), s.Data...)

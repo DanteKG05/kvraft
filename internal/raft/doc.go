@@ -13,8 +13,8 @@
 // Why the interfaces live here: a Node depends on four things it does not
 // own, a Transport to reach peers, a StateMachine to apply committed
 // commands to, a Clock for timeouts, and a Persister that keeps its term,
-// vote, log and snapshot across restarts. Each is declared in this package, next to
-// the code that consumes it, so implementations (for example
+// vote, log and snapshot across restarts. Each is declared in this package,
+// next to the code that consumes it, so implementations (for example
 // internal/transport) can import raft's message types without creating an
 // import cycle (see DECISIONS.md D004 and, for the Persister, D008 and
 // D016).

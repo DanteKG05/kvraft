@@ -46,7 +46,7 @@ import (
 func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address")
 	id := flag.String("id", "n1", "Raft node ID")
-	dataDir := flag.String("data-dir", "", "directory for the node's persistent state: term, vote, log and snapshot (created if missing); empty keeps it in memory, so a restart forgets everything")
+	dataDir := flag.String("data-dir", "", "directory for the node's term, vote and log (created if missing); empty keeps them in memory, so a restart forgets everything")
 	flag.Parse()
 
 	// The store's log lines carry the node ID, as the Raft node's do

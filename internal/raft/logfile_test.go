@@ -239,7 +239,8 @@ func TestFilePersisterBadHeader(t *testing.T) {
 		{"header only", "KVRL\x01", false},
 		{"wrong magic", "XVRL\x01", true},
 		{"wrong magic, short", "XV", true},
-		{"wrong version", "KVRL\x02", true},
+		{"wrong version", "KVRL\x03", true},
+		{"compacted header cut short", "KVRL\x02", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -108,7 +108,7 @@ func (p *FilePersister) SaveSnapshot(s Snapshot) error {
 	}
 	p.snapshotMu.Lock()
 	defer p.snapshotMu.Unlock()
-	if err := replaceFile(p.snapshotPath(), data); err != nil {
+	if err := replaceFile(p.snapshotPath(), data, p.syncDir); err != nil {
 		return fmt.Errorf("raft: saving snapshot: %w", err)
 	}
 	return nil

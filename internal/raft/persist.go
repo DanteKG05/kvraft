@@ -70,8 +70,13 @@ func checkSnapshot(s Snapshot) error {
 // that a restarted node resumes from the term, vote and log it last saved:
 // currentTerm and votedFor as one small record (SaveState, LoadState) and
 // the log as a sequence of incremental writes (AppendEntries, LoadLog). It
-// also keeps the latest snapshot (SaveSnapshot, LoadSnapshot; §7), which a
-// Node does not use yet.
+// also keeps the latest snapshot (SaveSnapshot, LoadSnapshot; §7) and can
+// discard the prefix of the log that a snapshot covers (CompactLog,
+// LoadLogBase). A Node takes no snapshot and compacts nothing yet.
+//
+// The stored log starts after its base: the index and term of the last
+// entry CompactLog discarded, both 0 until it has discarded one. The first
+// stored entry is the one at base index+1.
 //
 // A Node calls SaveState and AppendEntries with its mutex held, before it
 // replies to the RPC that changed the state, and only changes its in-memory
@@ -92,19 +97,36 @@ type Persister interface {
 
 	// AppendEntries deletes the stored log entries at index from and after,
 	// then stores entries as the entries at index from, from+1, and so on.
-	// Indices are the paper's (D005): the first entry is at index 1, and
-	// the sentinel at index 0 is never stored. from must be between 1 and
-	// one past the last stored index, so the stored log never has a gap;
+	// Indices are the paper's (D005): the log's first entry has index 1, and
+	// the sentinel at index 0 is never stored. from must be after the base
+	// and at most one past the last stored index (the base index, if no
+	// entry is stored), so the stored log never has a gap;
 	// with no entries the call only truncates. When it returns nil the
 	// entries must survive a crash of the process; when it returns an error
 	// the stored log is unchanged (an on-disk implementation that cannot
 	// promise that must say what it does promise). It must copy entries,
 	// including their commands: the caller keeps using them.
 	AppendEntries(from int, entries []LogEntry) error
-	// LoadLog returns every stored log entry in order, the first at index 1,
-	// or no entries if nothing has been stored. The caller may keep and
+	// LoadLog returns every stored log entry in order, the first at the
+	// base index+1, or no entries if none is stored. The caller may keep and
 	// modify the result; it shares nothing with the Persister.
 	LoadLog() ([]LogEntry, error)
+
+	// CompactLog discards the stored entries up to and including index and
+	// makes index, with the term of the entry there, the new base. The
+	// entries after it keep their indices. An index at or below the base is
+	// already discarded and changes nothing; a negative index, or one past
+	// the last stored entry, is an error. When it returns nil the result
+	// must survive a crash of the process. A crash or an error leaves the
+	// log either as it was or compacted, never anything else, and an
+	// implementation that cannot tell which refuses every later
+	// AppendEntries and CompactLog. It does not look at the snapshot: the
+	// caller must first have saved one that covers index, since the
+	// discarded entries cannot be recovered (§7).
+	CompactLog(index int) error
+	// LoadLogBase returns the index and term of the last entry CompactLog
+	// discarded, or 0 and 0 if it has discarded none.
+	LoadLogBase() (index, term int, err error)
 
 	// SaveSnapshot replaces the stored snapshot with s, whose last included
 	// index and term must both be at least 1. When it returns nil, s must
@@ -147,9 +169,11 @@ func cloneEntries(entries []LogEntry) []LogEntry {
 type MemoryPersister struct {
 	mu    sync.Mutex
 	state PersistentState
-	// log holds the entries from index 1: log[i] is the entry at index i+1.
-	log      []LogEntry
-	snapshot Snapshot
+	// log holds the entries after base: log[i] is the entry at index
+	// base+i+1.
+	log            []LogEntry
+	base, baseTerm int
+	snapshot       Snapshot
 }
 
 // SaveState stores s. It never fails.
@@ -169,17 +193,60 @@ func (p *MemoryPersister) LoadState() (PersistentState, error) {
 }
 
 // AppendEntries implements Persister. It fails, and changes nothing, if from
-// is below 1 or leaves a gap after the last stored entry.
+// is at or below the base or leaves a gap after the last stored entry.
 func (p *MemoryPersister) AppendEntries(from int, entries []LogEntry) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if from < 1 || from > len(p.log)+1 {
-		return fmt.Errorf("raft: cannot store entries from index %d: the stored log has %d entries", from, len(p.log))
+	if err := checkAppendFrom(from, p.base, len(p.log)); err != nil {
+		return err
 	}
 	// p.log is this persister's own array (every entry went through
 	// cloneEntries), so cutting it back and appending in place is safe.
-	p.log = append(p.log[:from-1], cloneEntries(entries)...)
+	p.log = append(p.log[:from-p.base-1], cloneEntries(entries)...)
 	return nil
+}
+
+// checkAppendFrom returns an error unless entries may be stored from index
+// from in a log of n entries after base.
+func checkAppendFrom(from, base, n int) error {
+	if from <= base || from > base+n+1 {
+		return fmt.Errorf("raft: cannot store entries from index %d: the stored log has %d entries after index %d", from, n, base)
+	}
+	return nil
+}
+
+// checkCompactIndex returns an error unless CompactLog(index) is a valid
+// call on a log of n entries after base.
+func checkCompactIndex(index, base, n int) error {
+	if index < 0 || index > base+n {
+		return fmt.Errorf("raft: cannot compact the log up to index %d: the stored log has %d entries after index %d", index, n, base)
+	}
+	return nil
+}
+
+// CompactLog implements Persister. It fails, and changes nothing, only for a
+// negative index or one past the last stored entry.
+func (p *MemoryPersister) CompactLog(index int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := checkCompactIndex(index, p.base, len(p.log)); err != nil {
+		return err
+	}
+	if index <= p.base {
+		return nil
+	}
+	n := index - p.base // entries to discard
+	p.base, p.baseTerm = index, p.log[n-1].Term
+	// A new array, so that the discarded entries can be freed.
+	p.log = append([]LogEntry(nil), p.log[n:]...)
+	return nil
+}
+
+// LoadLogBase returns the base of the stored log. It never fails.
+func (p *MemoryPersister) LoadLogBase() (index, term int, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.base, p.baseTerm, nil
 }
 
 // LoadLog returns a copy of the stored entries.
@@ -295,10 +362,11 @@ func decodeState(b []byte) (PersistentState, error) {
 // temporary file from a crash is ignored by LoadState and overwritten by
 // the next SaveState.
 //
-// The log is an append-only file at the same path plus ".log", one
-// checksummed record per AppendEntries call, so a call is atomic with
+// The log is a file at the same path plus ".log", with one checksummed
+// record appended per AppendEntries call, so a call is atomic with
 // respect to a crash and a half-written last record is dropped when the log
-// is loaded (D017; the format is in logfile.go).
+// is loaded (D017; the format is in logfile.go). CompactLog replaces the
+// whole file the way the state file is replaced (D026).
 //
 // The snapshot is one record in the file at the same path plus ".snapshot",
 // replaced the way the state file is (D025; the format is in
@@ -313,12 +381,18 @@ type FilePersister struct {
 	mu   sync.Mutex // serializes SaveState (all saves use the same temporary file) and the log file's operations
 
 	// The log file's bookkeeping, all guarded by mu (see logfile.go).
-	logF      logFile // open on the first write
-	logKnown  bool    // logLen has been read from the file
-	logLen    int     // entries stored
-	logValid  int64   // length of the header and the complete records
-	logOnDisk int64   // length of the file when it was last read or written
-	logBroken error   // set when a failed write could not be rolled back
+	logF        logFile // open on the first write
+	logKnown    bool    // logLen has been read from the file
+	logLen      int     // entries stored
+	logBase     int     // index of the last discarded entry
+	logBaseTerm int     // term of the entry at logBase
+	logValid    int64   // length of the header and the complete records
+	logOnDisk   int64   // length of the file when it was last read or written
+	logBroken   error   // set when the file's state is unknown after a failure
+
+	// syncDir makes a rename in a directory durable. It is the function of
+	// the same name except in tests, which make it fail.
+	syncDir func(dir string) error
 
 	snapshotMu sync.Mutex // serializes the snapshot file's operations
 }
@@ -329,7 +403,7 @@ var _ Persister = (*FilePersister)(nil)
 // path, its log at path+".log" and its snapshot at path+".snapshot". It
 // touches no file until one of its methods is called.
 func NewFilePersister(path string) *FilePersister {
-	return &FilePersister{path: path}
+	return &FilePersister{path: path, syncDir: syncDir}
 }
 
 // SaveState durably replaces the stored state with s. If it returns an
@@ -345,19 +419,24 @@ func (p *FilePersister) SaveState(s PersistentState) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err := replaceFile(p.path, data); err != nil {
+	if err := replaceFile(p.path, data, p.syncDir); err != nil {
 		return fmt.Errorf("raft: saving state: %w", err)
 	}
 	return nil
 }
 
+// errRenameNotSynced is wrapped by the error replaceFile returns when the
+// new file is in place but the rename may not survive a crash.
+var errRenameNotSynced = errors.New("file replaced, but the rename may not be durable")
+
 // replaceFile durably replaces the contents of the file at path with data: it
 // writes path+".tmp", fsyncs it, renames it over path and fsyncs the
-// directory. The rename is atomic, so after a crash path holds its old
-// contents or data. An error leaves path as it was, except an error from the
-// directory fsync, which comes after the rename. Calls for one path must not
-// overlap, since they share the temporary file.
-func replaceFile(path string, data []byte) error {
+// directory with sync. The rename is atomic, so after a crash path holds its
+// old contents or data. An error leaves path as it was, except an error from
+// the directory fsync, which comes after the rename and wraps
+// errRenameNotSynced. Calls for one path must not overlap, since they share
+// the temporary file.
+func replaceFile(path string, data []byte, sync func(dir string) error) error {
 	tmpPath := path + ".tmp"
 	tmp, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -390,8 +469,8 @@ func replaceFile(path string, data []byte) error {
 		return err
 	}
 	renamed = true
-	if err := syncDir(filepath.Dir(path)); err != nil {
-		return fmt.Errorf("syncing directory: %w", err)
+	if err := sync(filepath.Dir(path)); err != nil {
+		return fmt.Errorf("%w: syncing directory: %w", errRenameNotSynced, err)
 	}
 	return nil
 }

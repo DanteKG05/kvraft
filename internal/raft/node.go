@@ -141,9 +141,9 @@ type Node struct {
 	// baseIndex is the log index of the sentinel, log[0]: 0 until a
 	// snapshot discards a prefix of the log, then the last index the
 	// snapshot includes, whose term the sentinel keeps. A node always
-	// starts with baseIndex 0 today: the Persister stores the whole log
-	// (D016), and nothing discards entries yet. Invariant: baseIndex <=
-	// lastApplied <= commitIndex.
+	// starts with baseIndex 0 today: nothing discards entries yet, and
+	// NewNode refuses a stored log that has been compacted (D026).
+	// Invariant: baseIndex <= lastApplied <= commitIndex.
 	baseIndex int
 
 	// Volatile state on all servers (Figure 2).
@@ -240,7 +240,9 @@ const DefaultElectionTimeout = 150 * time.Millisecond
 // nil pointer wrapped in a non-nil interface (for example a nil
 // *MyTransport) is not detected. It also returns an error if the Persister
 // fails to load or holds an impossible state (a negative term, a vote in
-// term 0, or a log whose terms are below 1, decrease, or exceed the term).
+// term 0, or a log whose terms are below 1, decrease, or exceed the term),
+// or a compacted log (Persister.CompactLog), which a node cannot start from
+// yet.
 //
 // NewNode does not start any goroutines or timers; call Start for that.
 func NewNode(cfg Config) (*Node, error) {
@@ -299,6 +301,16 @@ func NewNode(cfg Config) (*Node, error) {
 	entries, err := cfg.Persister.LoadLog()
 	if err != nil {
 		return nil, fmt.Errorf("raft: loading log: %w", err)
+	}
+	// A node cannot restore a snapshot yet, so it could not rebuild the
+	// state that a discarded prefix of the log produced. Refuse such a log
+	// rather than start with a state machine that silently lacks it.
+	base, _, err := cfg.Persister.LoadLogBase()
+	if err != nil {
+		return nil, fmt.Errorf("raft: loading log base: %w", err)
+	}
+	if base != 0 {
+		return nil, fmt.Errorf("raft: the stored log starts after index %d, and restoring from a snapshot is not supported yet", base)
 	}
 	if err := checkStoredLog(entries, ps.CurrentTerm); err != nil {
 		return nil, fmt.Errorf("raft: loaded log is corrupt: %w", err)

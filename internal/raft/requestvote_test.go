@@ -63,6 +63,8 @@ func (loadFailPersister) AppendEntries(int, []LogEntry) error { return nil }
 func (loadFailPersister) LoadLog() ([]LogEntry, error)        { return nil, nil }
 func (loadFailPersister) SaveSnapshot(Snapshot) error         { return nil }
 func (loadFailPersister) LoadSnapshot() (Snapshot, error)     { return Snapshot{}, nil }
+func (loadFailPersister) CompactLog(int) error                { return nil }
+func (loadFailPersister) LoadLogBase() (int, int, error)      { return 0, 0, nil }
 
 var _ Persister = (*recordingPersister)(nil)
 

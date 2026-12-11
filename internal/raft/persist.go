@@ -97,7 +97,7 @@ type Persister interface {
 
 	// AppendEntries deletes the stored log entries at index from and after,
 	// then stores entries as the entries at index from, from+1, and so on.
-	// Indices are the paper's (D005): the first entry is at index 1, and
+	// Indices are the paper's (D005): the log's first entry has index 1, and
 	// the sentinel at index 0 is never stored. from must be after the base
 	// and at most one past the last stored index (the base index, if no
 	// entry is stored), so the stored log never has a gap;
@@ -381,14 +381,14 @@ type FilePersister struct {
 	mu   sync.Mutex // serializes SaveState (all saves use the same temporary file) and the log file's operations
 
 	// The log file's bookkeeping, all guarded by mu (see logfile.go).
-	logF      logFile // open on the first write
-	logKnown  bool    // logLen has been read from the file
-	logLen    int     // entries stored
-	logBase   int     // index of the last discarded entry
-	logTerm   int     // term of the entry at logBase
-	logValid  int64   // length of the header and the complete records
-	logOnDisk int64   // length of the file when it was last read or written
-	logBroken error   // set when the file's state is unknown after a failure
+	logF        logFile // open on the first write
+	logKnown    bool    // logLen has been read from the file
+	logLen      int     // entries stored
+	logBase     int     // index of the last discarded entry
+	logBaseTerm int     // term of the entry at logBase
+	logValid    int64   // length of the header and the complete records
+	logOnDisk   int64   // length of the file when it was last read or written
+	logBroken   error   // set when the file's state is unknown after a failure
 
 	// syncDir makes a rename in a directory durable. It is the function of
 	// the same name except in tests, which make it fail.

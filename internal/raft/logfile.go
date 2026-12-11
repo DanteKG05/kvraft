@@ -20,7 +20,7 @@ import (
 //
 //	file    = header record*
 //	header  = "KVRL" 0x01                      (magic and format version)
-//	        | "KVRL" 0x02 base term length crc (a compacted log, see below)
+//	        | "KVRL" 0x02 base term crc        (a compacted log, see below)
 //	record  = n       4 bytes   length of payload
 //	          lenCRC  4 bytes   CRC-32 (IEEE) of the 4 length bytes
 //	          payload n bytes
@@ -44,13 +44,12 @@ import (
 //
 //	base    8 bytes   index of the last discarded entry, at least 1
 //	term    8 bytes   term of that entry, at least 1
-//	length  8 bytes   length of the file as CompactLog wrote it
 //	crc     4 bytes   CRC-32 (IEEE) of everything before it
 //
-// followed by one record with the entries kept, if there are any. Records
-// then name indices after base. CompactLog puts the file in place by
-// renaming a complete, synced one, so no crash can leave the first length
-// bytes incomplete: anything wrong in them is damage.
+// followed by one record with the entries kept, which is there even if none
+// are. Records name indices after base. CompactLog puts the file in place by
+// renaming a complete, synced one, so no crash can leave the header or that
+// first record incomplete: anything wrong in them is damage.
 //
 // The extra CRC on the length is what tells damage from a crash. A crash can
 // only cut the end of the file, so a record that runs past the end of the
@@ -64,10 +63,9 @@ const (
 	logMagic      = "KVRL"
 	logVersion    = 1
 	logHeaderSize = len(logMagic) + 1
-	// The header of a compacted log: magic, version, base, term, length and
-	// CRC.
+	// The header of a compacted log: magic, version, base, term and CRC.
 	compactedVersion    = 2
-	compactedHeaderSize = logHeaderSize + 8 + 8 + 8 + 4
+	compactedHeaderSize = logHeaderSize + 8 + 8 + 4
 	// A record's length and its checksum, before the payload.
 	recordPrefixSize = 4 + 4
 	// The checksum after the payload.
@@ -192,19 +190,15 @@ func encodeCompactedLog(base, term int, entries []LogEntry) ([]byte, error) {
 	if base < 1 || term < 1 {
 		return nil, fmt.Errorf("raft: cannot compact the log up to index %d, term %d", base, term)
 	}
-	var record []byte
-	if len(entries) > 0 {
-		var err error
-		if record, err = encodeLogRecord(base+1, entries); err != nil {
-			return nil, err
-		}
+	record, err := encodeLogRecord(base+1, entries)
+	if err != nil {
+		return nil, err
 	}
 	b := make([]byte, 0, compactedHeaderSize+len(record))
 	b = append(b, logMagic...)
 	b = append(b, compactedVersion)
 	b = binary.BigEndian.AppendUint64(b, uint64(base))
 	b = binary.BigEndian.AppendUint64(b, uint64(term))
-	b = binary.BigEndian.AppendUint64(b, uint64(compactedHeaderSize+len(record)))
 	b = binary.BigEndian.AppendUint32(b, crc32.ChecksumIEEE(b))
 	return append(b, record...), nil
 }
@@ -219,23 +213,22 @@ type logContents struct {
 }
 
 // decodeCompactedHeader reads the version 2 header at the start of data and
-// returns the base, its term and the length of the file as it was written.
-func decodeCompactedHeader(data []byte) (base, term, length int, err error) {
+// returns the base and its term, both at least 1.
+func decodeCompactedHeader(data []byte) (base, term int, err error) {
 	if len(data) < compactedHeaderSize {
-		return 0, 0, 0, fmt.Errorf("the header of a compacted log is %d bytes, the file has %d", compactedHeaderSize, len(data))
+		return 0, 0, fmt.Errorf("the header of a compacted log is %d bytes, the file has %d", compactedHeaderSize, len(data))
 	}
 	body, sum := data[:compactedHeaderSize-4], binary.BigEndian.Uint32(data[compactedHeaderSize-4:])
 	if got := crc32.ChecksumIEEE(body); got != sum {
-		return 0, 0, 0, fmt.Errorf("header checksum %08x, header says %08x", got, sum)
+		return 0, 0, fmt.Errorf("header checksum %08x, header says %08x", got, sum)
 	}
 	fields := body[logHeaderSize:]
 	b := binary.BigEndian.Uint64(fields)
 	t := binary.BigEndian.Uint64(fields[8:])
-	n := binary.BigEndian.Uint64(fields[16:])
-	if b < 1 || b > math.MaxInt || t < 1 || t > math.MaxInt || n < uint64(compactedHeaderSize) || n > math.MaxInt {
-		return 0, 0, 0, fmt.Errorf("base %d, term %d or length %d is out of range", b, t, n)
+	if b < 1 || b > math.MaxInt || t < 1 || t > math.MaxInt {
+		return 0, 0, fmt.Errorf("base %d or term %d is out of range", b, t)
 	}
-	return int(b), int(t), int(n), nil
+	return int(b), int(t), nil
 }
 
 // replayLog returns the log that data, the contents of a log file, stores.
@@ -259,12 +252,11 @@ func replayLog(data []byte) (logContents, error) {
 		return corrupt("bad magic %q", data[:len(logMagic)])
 	}
 	pos := logHeaderSize
-	written := 0 // the bytes a compaction wrote, which must all be valid
 	switch v := data[len(logMagic)]; v {
 	case logVersion:
 	case compactedVersion:
 		var err error
-		if c.base, c.term, written, err = decodeCompactedHeader(data); err != nil {
+		if c.base, c.term, err = decodeCompactedHeader(data); err != nil {
 			return corrupt("%v", err)
 		}
 		pos = compactedHeaderSize
@@ -272,12 +264,18 @@ func replayLog(data []byte) (logContents, error) {
 		return corrupt("unsupported version %d", v)
 	}
 
+	// In a compacted log the record at this offset was written by the
+	// compaction, and has to be there.
+	compacted, first := c.base > 0, pos
 	for pos < len(data) {
 		rest := data[pos:]
 		if len(rest) < recordPrefixSize {
 			break // the crash cut the length itself
 		}
 		if got, want := crc32.ChecksumIEEE(rest[:4]), binary.BigEndian.Uint32(rest[4:]); got != want {
+			if compacted && pos == first {
+				return corrupt("record at offset %d: the length fails its checksum; the record holds what the last compaction kept, so cutting the file back cannot repair it", pos)
+			}
 			return corrupt("record at offset %d: the length fails its checksum; the valid records end at offset %d, and the file can be cut back to that length by hand",
 				pos, pos)
 		}
@@ -305,21 +303,22 @@ func replayLog(data []byte) (logContents, error) {
 		c.entries = append(c.entries[:from-c.base-1], entries...)
 		pos += int(total)
 	}
-	if pos < written {
-		return corrupt("the %d bytes written by the last compaction are valid only up to offset %d", written, pos)
+	if compacted && pos == first {
+		return corrupt("the record at offset %d, written by the last compaction, is incomplete or damaged", pos)
 	}
 	c.valid = pos
 	return c, nil
 }
 
 // readLogLocked reads and replays the log file, and remembers where the log
-// starts and how long the file's valid part is. It does not create or change
-// the file. The caller holds p.mu.
+// starts, how many entries it holds and how long the file's valid part is.
+// It does not create or change the file. The caller holds p.mu.
 func (p *FilePersister) readLogLocked() ([]LogEntry, error) {
 	data, err := os.ReadFile(p.logPath())
 	if errors.Is(err, fs.ErrNotExist) {
 		p.logValid, p.logOnDisk = 0, 0
-		p.logBase, p.logTerm = 0, 0
+		p.logBase, p.logBaseTerm = 0, 0
+		p.logLen, p.logKnown = 0, true
 		return nil, nil
 	}
 	if err != nil {
@@ -331,7 +330,8 @@ func (p *FilePersister) readLogLocked() ([]LogEntry, error) {
 	}
 	p.logValid = int64(c.valid)
 	p.logOnDisk = int64(len(data))
-	p.logBase, p.logTerm = c.base, c.term
+	p.logBase, p.logBaseTerm = c.base, c.term
+	p.logLen, p.logKnown = len(c.entries), true
 	return c.entries, nil
 }
 
@@ -339,31 +339,27 @@ func (p *FilePersister) readLogLocked() ([]LogEntry, error) {
 func (p *FilePersister) logPath() string { return p.path + ".log" }
 
 // LoadLog returns the stored log, first entry at the base index+1. It reads
-// the file afresh, drops the unfinished record a crash may have left at its end (the
-// file itself is repaired by the next AppendEntries), and fails, naming the
-// file, if the file is damaged anywhere else.
+// the file afresh, drops the unfinished record a crash may have left at its
+// end (the file itself is repaired by the next AppendEntries), and fails,
+// naming the file, if the file is damaged anywhere else.
 func (p *FilePersister) LoadLog() ([]LogEntry, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	log, err := p.readLogLocked()
-	if err != nil {
-		return nil, err
-	}
-	// The first AppendEntries does not need to read the file again.
-	p.logLen, p.logKnown = len(log), true
-	return log, nil
+	return p.readLogLocked()
 }
 
-// LoadLogBase implements Persister. Like LoadLog it reads the file afresh.
+// LoadLogBase implements Persister. It reads the file only if nothing has
+// read it yet, or if the log is broken and what is remembered may be out of
+// date, so that a LoadLog followed by LoadLogBase reads it once.
 func (p *FilePersister) LoadLogBase() (index, term int, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	log, err := p.readLogLocked()
-	if err != nil {
-		return 0, 0, err
+	if !p.logKnown || p.logBroken != nil {
+		if _, err := p.readLogLocked(); err != nil {
+			return 0, 0, err
+		}
 	}
-	p.logLen, p.logKnown = len(log), true
-	return p.logBase, p.logTerm, nil
+	return p.logBase, p.logBaseTerm, nil
 }
 
 // CompactLog implements Persister: it reads the log, and replaces the file
@@ -383,7 +379,6 @@ func (p *FilePersister) CompactLog(index int) error {
 	if err != nil {
 		return err
 	}
-	p.logLen, p.logKnown = len(log), true
 	if err := checkCompactIndex(index, p.logBase, len(log)); err != nil {
 		return err
 	}
@@ -410,7 +405,7 @@ func (p *FilePersister) CompactLog(index int) error {
 		}
 		return err
 	}
-	p.logBase, p.logTerm, p.logLen = index, term, len(kept)
+	p.logBase, p.logBaseTerm, p.logLen = index, term, len(kept)
 	p.logValid, p.logOnDisk = int64(len(data)), int64(len(data))
 	return nil
 }
@@ -452,12 +447,9 @@ func (p *FilePersister) AppendEntries(from int, entries []LogEntry) error {
 		return p.logBroken
 	}
 	if !p.logKnown {
-		log, err := p.readLogLocked()
-		if err != nil {
+		if _, err := p.readLogLocked(); err != nil {
 			return err
 		}
-		p.logLen = len(log)
-		p.logKnown = true
 	}
 	if err := checkAppendFrom(from, p.logBase, p.logLen); err != nil {
 		return err

@@ -143,8 +143,7 @@ type Node struct {
 	// snapshot includes, whose term the sentinel keeps. A node always
 	// starts with baseIndex 0 today: nothing discards entries yet, and
 	// NewNode refuses a stored log that has been compacted (D026).
-	// Invariant: baseIndex <=
-	// lastApplied <= commitIndex.
+	// Invariant: baseIndex <= lastApplied <= commitIndex.
 	baseIndex int
 
 	// Volatile state on all servers (Figure 2).
@@ -299,6 +298,10 @@ func NewNode(cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("raft: loaded persistent state has a vote for %q in term 0", ps.VotedFor)
 	}
 
+	entries, err := cfg.Persister.LoadLog()
+	if err != nil {
+		return nil, fmt.Errorf("raft: loading log: %w", err)
+	}
 	// A node cannot restore a snapshot yet, so it could not rebuild the
 	// state that a discarded prefix of the log produced. Refuse such a log
 	// rather than start with a state machine that silently lacks it.
@@ -308,10 +311,6 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 	if base != 0 {
 		return nil, fmt.Errorf("raft: the stored log starts after index %d, and restoring from a snapshot is not supported yet", base)
-	}
-	entries, err := cfg.Persister.LoadLog()
-	if err != nil {
-		return nil, fmt.Errorf("raft: loading log: %w", err)
 	}
 	if err := checkStoredLog(entries, ps.CurrentTerm); err != nil {
 		return nil, fmt.Errorf("raft: loaded log is corrupt: %w", err)

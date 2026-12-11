@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"os"
 	"strings"
@@ -112,7 +113,6 @@ func TestCompactedLogLayout(t *testing.T) {
 		'K', 'V', 'R', 'L', 2,
 		0, 0, 0, 0, 0, 0, 0, 3, // base
 		0, 0, 0, 0, 0, 0, 0, 2, // term of the entry at base
-		0, 0, 0, 0, 0, 0, 0, byte(33 + len(record)), // length as written
 	}
 	want = binary.BigEndian.AppendUint32(want, crc32.ChecksumIEEE(want))
 	want = append(want, record...)
@@ -161,12 +161,9 @@ func TestFilePersisterReopensCompactedLog(t *testing.T) {
 
 // TestFilePersisterCompactedLogDamage: what a compaction wrote was synced
 // before it was put in place, so a changed or missing byte there is damage
-// and never an unfinished write, even in the last record.
+// and never an unfinished write, even in the last record. Cutting such a file
+// back cannot repair it, so the error must not suggest that.
 func TestFilePersisterCompactedLogDamage(t *testing.T) {
-	good, err := encodeCompactedLog(7, 2, []LogEntry{entry(2, "h"), entry(3, "i")})
-	if err != nil {
-		t.Fatal(err)
-	}
 	check := func(t *testing.T, what string, data []byte) {
 		t.Helper()
 		path := statePath(t)
@@ -177,6 +174,8 @@ func TestFilePersisterCompactedLogDamage(t *testing.T) {
 		_, err := p.LoadLog()
 		if !errors.Is(err, errCorruptLog) || !strings.Contains(err.Error(), path+".log") {
 			t.Errorf("%s: LoadLog error = %v, want errCorruptLog naming the file", what, err)
+		} else if strings.Contains(err.Error(), "by hand") {
+			t.Errorf("%s: LoadLog error = %v, which advises cutting a file that cannot be cut", what, err)
 		}
 		if err := p.AppendEntries(10, []LogEntry{entry(3, "x")}); !errors.Is(err, errCorruptLog) {
 			t.Errorf("%s: AppendEntries error = %v, want errCorruptLog", what, err)
@@ -188,22 +187,76 @@ func TestFilePersisterCompactedLogDamage(t *testing.T) {
 			t.Errorf("%s: the damaged file was modified", what)
 		}
 	}
-	for i := range good {
-		flipped := bytes.Clone(good)
-		flipped[i] ^= 0x80
-		check(t, "flip", flipped)
-		if t.Failed() {
-			t.Fatalf("first failure at byte %d", i)
+	for _, kept := range [][]LogEntry{{entry(2, "h"), entry(3, "i")}, nil} {
+		good, err := encodeCompactedLog(7, 2, kept)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range good {
+			flipped := bytes.Clone(good)
+			flipped[i] ^= 0x80
+			check(t, "flip", flipped)
+			if t.Failed() {
+				t.Fatalf("%d entries kept: first failure at byte %d", len(kept), i)
+			}
+		}
+		// Below logHeaderSize bytes a cut file cannot be told from a new one
+		// whose header a crash interrupted (D017).
+		for n := logHeaderSize; n < len(good); n++ {
+			check(t, "cut", good[:n])
+			if t.Failed() {
+				t.Fatalf("%d entries kept: first failure when cut to %d bytes", len(kept), n)
+			}
 		}
 	}
-	// Below logHeaderSize bytes a cut file cannot be told from a new one
-	// whose header a crash interrupted (D017).
-	for n := logHeaderSize; n < len(good); n++ {
-		check(t, "cut", good[:n])
-		if t.Failed() {
-			t.Fatalf("first failure when cut to %d bytes", n)
-		}
+}
+
+// TestFilePersisterDamagedAppendAfterCompaction: a record appended after a
+// compaction is damaged and repaired like any record, so the error still says
+// where the file can be cut back to.
+func TestFilePersisterDamagedAppendAfterCompaction(t *testing.T) {
+	path := statePath(t)
+	p := NewFilePersister(path)
+	mustAppend(t, p, 1, entry(1, "a"), entry(1, "b"))
+	mustCompact(t, p, 1)
+	written := len(readFile(t, path+".log"))
+	mustAppend(t, p, 3, entry(2, "c"))
+	data := readFile(t, path+".log")
+	data[written] ^= 0x80 // the appended record's length
+	if err := os.WriteFile(path+".log", data, 0o600); err != nil {
+		t.Fatal(err)
 	}
+
+	_, err := NewFilePersister(path).LoadLog()
+	advice := fmt.Sprintf("valid records end at offset %d, and the file can be cut back", written)
+	if !errors.Is(err, errCorruptLog) || !strings.Contains(err.Error(), advice) {
+		t.Fatalf("LoadLog error = %v, want errCorruptLog saying %q", err, advice)
+	}
+	if err := os.WriteFile(path+".log", data[:written], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkLog(t, NewFilePersister(path), 1, 1, entry(1, "b"))
+}
+
+// TestFilePersisterCompactsOverTornRecord: a crash can leave a torn record
+// that is still there when the restarted process compacts, before it has
+// appended anything. The compaction drops it.
+func TestFilePersisterCompactsOverTornRecord(t *testing.T) {
+	path := statePath(t)
+	p := NewFilePersister(path)
+	a, b, c := entry(1, "a"), entry(1, "b"), entry(2, "c")
+	mustAppend(t, p, 1, a, b)
+	mustAppend(t, p, 3, c)
+	data := readFile(t, path+".log")
+	if err := os.WriteFile(path+".log", data[:len(data)-3], 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	q := NewFilePersister(path)
+	mustCompact(t, q, 1)
+	checkLog(t, NewFilePersister(path), 1, 1, b)
+	mustAppend(t, q, 3, c)
+	checkLog(t, NewFilePersister(path), 1, 1, b, c)
 }
 
 // TestFilePersisterCompactedLogRecordRange: records of a compacted log may

@@ -2,6 +2,7 @@ package raft_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -31,6 +32,40 @@ func (a *appliedLog) Apply(index int, command []byte) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.entries = append(a.entries, appliedEntry{index, string(command)})
+}
+
+// appliedRecord is appliedEntry as it appears in a snapshot.
+type appliedRecord struct {
+	Index int
+	Cmd   string
+}
+
+func (a *appliedLog) Snapshot() []byte {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	records := make([]appliedRecord, len(a.entries))
+	for i, e := range a.entries {
+		records[i] = appliedRecord{e.index, e.cmd}
+	}
+	data, err := json.Marshal(records)
+	if err != nil {
+		panic(err)
+	}
+	return data
+}
+
+func (a *appliedLog) Restore(data []byte) error {
+	var records []appliedRecord
+	if err := json.Unmarshal(data, &records); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.entries = nil
+	for _, r := range records {
+		a.entries = append(a.entries, appliedEntry{r.Index, r.Cmd})
+	}
+	return nil
 }
 
 func (a *appliedLog) get() []appliedEntry {

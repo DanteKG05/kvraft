@@ -26,7 +26,8 @@ type Transport interface {
 // StateMachine is the deterministic service that Raft replicates, in this
 // project the key-value store. Raft calls Apply once per committed entry,
 // in log order, on every node (§5.3: "apply log[lastApplied] to state
-// machine").
+// machine"). Snapshot and Restore let a node keep the state in place of the
+// entries that produced it (§7).
 type StateMachine interface {
 	// Apply executes the committed command at log index index. It must be
 	// deterministic: every replica applies the same commands in the same
@@ -41,6 +42,16 @@ type StateMachine interface {
 	// no gaps. Raft produces an empty command only for these; callers of
 	// Propose should not propose one.
 	Apply(index int, command []byte)
+	// Snapshot returns the whole state that the entries applied so far
+	// produced, in a form Restore reads back. The node calls it only between
+	// two calls to Apply, on the goroutine that calls Apply.
+	Snapshot() []byte
+	// Restore replaces the state with the one a Snapshot returned, so that
+	// the next Apply is for the entry after the last one that snapshot
+	// covers. It changes nothing and returns an error if data is not a
+	// snapshot. NewNode calls it before the node applies anything. It must
+	// not retain data.
+	Restore(data []byte) error
 }
 
 // Clock abstracts time so election and heartbeat timeouts can be driven

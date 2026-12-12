@@ -18,9 +18,11 @@
 // With -data-dir the node keeps its term, vote and log in that directory
 // (raft.FilePersister, DECISIONS.md D015 and D017) and a restarted process
 // resumes from them; without it everything is in memory and a restart
-// starts from nothing. The persister can also keep a snapshot there (D025),
-// but the node does not take one yet, so the key-value map is not stored: it
-// is rebuilt by applying the log again (D003, D014).
+// starts from nothing. With -snapshot-threshold the node also saves a snapshot
+// of the key-value map every so many log entries and discards the entries it
+// covers (D027); a restart loads the snapshot and applies the log after it.
+// Without a snapshot the map is rebuilt by applying the whole log (D003,
+// D014).
 package main
 
 import (
@@ -47,6 +49,7 @@ func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address")
 	id := flag.String("id", "n1", "Raft node ID")
 	dataDir := flag.String("data-dir", "", "directory for the node's term, vote and log (created if missing); empty keeps them in memory, so a restart forgets everything")
+	snapshotThreshold := flag.Int("snapshot-threshold", 0, "save a snapshot and compact the log every this many log entries; 0 never does")
 	flag.Parse()
 
 	// The store's log lines carry the node ID, as the Raft node's do
@@ -56,7 +59,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	node, err := newSingleNode(*id, raft.SystemClock{}, s, p)
+	node, err := newSingleNode(*id, raft.SystemClock{}, s, p, *snapshotThreshold)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -76,8 +79,9 @@ func main() {
 // stateFileName is the name of the term-and-vote file inside the data
 // directory. raft.FilePersister keeps the log and the snapshot next to it, in
 // files named stateFileName+".log" (D017) and stateFileName+".snapshot"
-// (D025), so the directory holds at most these three. The snapshot file
-// appears only once a snapshot is saved, which the node does not do yet.
+// (D025), so the directory holds at most these three, plus temporary files.
+// The snapshot file appears only once a snapshot is saved, which takes
+// -snapshot-threshold.
 const stateFileName = "raft-state"
 
 // openPersister returns the raft.Persister for dataDir. An empty dataDir
@@ -135,14 +139,16 @@ func syncDir(path string) error {
 // p is required (DECISIONS.md D008). A node built over a persister that
 // already holds state resumes from it: it starts as a follower in the saved
 // term, with the saved vote and log, and is elected again at its first
-// election timeout in the next term.
-func newSingleNode(id string, clock raft.Clock, sm raft.StateMachine, p raft.Persister) (*raft.Node, error) {
+// election timeout in the next term. snapshotThreshold is
+// raft.Config.SnapshotThreshold.
+func newSingleNode(id string, clock raft.Clock, sm raft.StateMachine, p raft.Persister, snapshotThreshold int) (*raft.Node, error) {
 	return raft.NewNode(raft.Config{
-		ID:           id,
-		Transport:    noPeers{},
-		StateMachine: sm,
-		Persister:    p,
-		Clock:        clock,
+		ID:                id,
+		Transport:         noPeers{},
+		StateMachine:      sm,
+		Persister:         p,
+		Clock:             clock,
+		SnapshotThreshold: snapshotThreshold,
 	})
 }
 

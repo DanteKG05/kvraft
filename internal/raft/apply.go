@@ -19,11 +19,11 @@ var (
 	// on any node, because only a committed entry is ever applied and the
 	// proposed one was overwritten before it committed.
 	ErrEntryReplaced = errors.New("raft: entry was replaced by another leader's before it committed")
-	// ErrEntryCompacted is returned by WaitApplied when the entry has been
-	// applied but a snapshot has since discarded the log up to and past
-	// it, so the node can no longer tell whether the entry at that index
-	// is the proposed one. Like a timeout, it leaves the outcome unknown.
-	// Nothing discards entries yet, so no caller sees it today.
+	// ErrEntryCompacted is returned by WaitApplied when the entry had been
+	// discarded before the node was built, so the node cannot tell whether
+	// the entry at that index is the proposed one. Like a timeout, it leaves
+	// the outcome unknown. A caller that passes what Propose returned on this
+	// node never sees it (DECISIONS.md D027).
 	ErrEntryCompacted = errors.New("raft: entry was compacted before its outcome could be checked")
 	// ErrStopped is returned by WaitApplied when the node is stopped
 	// before the entry has been applied.
@@ -56,7 +56,9 @@ func (n *Node) setCommitIndex(index int) {
 // entry cannot change under it, because a committed entry is never
 // deleted (D011). lastApplied rises only after Apply returns, so
 // Status.LastApplied and WaitApplied never claim an entry whose effects
-// are not yet visible.
+// are not yet visible. It is also the only code that takes snapshots, between
+// two entries, so the state it saves is that of exactly lastApplied
+// (snapshot.go).
 func (n *Node) applyLoop() {
 	defer n.applyWG.Done()
 	for {
@@ -85,6 +87,7 @@ func (n *Node) applyLoop() {
 		term, role := n.currentTerm, n.role
 		n.mu.Unlock()
 		n.logger.Debug("applied entry", "term", term, "role", role.String(), "index", index)
+		n.maybeSnapshot(index)
 	}
 }
 
@@ -105,10 +108,8 @@ func (n *Node) applyLoop() {
 // both cases the outcome is unknown: the entry may still commit later. A
 // deposed leader cannot know sooner whether its entry survives, since it
 // commits if the new leader happens to have it. It returns
-// ErrEntryCompacted if a snapshot has discarded the entry's term before
-// WaitApplied could look: index is applied, but whether the entry there is
-// the proposed one can no longer be told, so the outcome is unknown here
-// too.
+// ErrEntryCompacted if the entry was discarded before this node was built,
+// so its term is not known here; the outcome is unknown then too.
 //
 // index and term must be what Propose returned on this node (so index is
 // at least 1). WaitApplied is safe for concurrent use.
@@ -116,9 +117,9 @@ func (n *Node) WaitApplied(ctx context.Context, index, term int) error {
 	for {
 		n.mu.Lock()
 		if n.lastApplied >= index {
-			t, held := n.termAt(index)
+			t, known := n.appliedTermAt(index)
 			n.mu.Unlock()
-			if !held {
+			if !known {
 				return ErrEntryCompacted
 			}
 			if t != term {

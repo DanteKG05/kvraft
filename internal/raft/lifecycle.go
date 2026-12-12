@@ -32,7 +32,8 @@ func (n *Node) Start() {
 
 // Stop stops the election and heartbeat timers, cancels the RPCs the node
 // has in flight, and waits for the goroutines sending them to return. It
-// also stops the apply loop, letting an Apply call that is running finish.
+// also stops the apply loop, letting an Apply call that is running finish,
+// and the snapshot that follows it if one is due.
 // After Stop the node starts no more elections, sends no more heartbeats
 // and applies no more entries, but it keeps its state (a leader keeps its
 // role) and still answers RPCs, so a test can inspect it. Stop is

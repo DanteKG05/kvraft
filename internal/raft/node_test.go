@@ -29,7 +29,9 @@ func (nopTransport) AppendEntries(context.Context, string, AppendEntriesArgs) (A
 
 type nopStateMachine struct{}
 
-func (nopStateMachine) Apply(int, []byte) {}
+func (nopStateMachine) Apply(int, []byte)    {}
+func (nopStateMachine) Snapshot() []byte     { return nil }
+func (nopStateMachine) Restore([]byte) error { return nil }
 
 // Compile-time checks that the doubles and SystemClock satisfy the
 // interfaces.

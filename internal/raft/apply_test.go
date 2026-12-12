@@ -2,6 +2,7 @@ package raft
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"runtime"
@@ -18,6 +19,7 @@ type recordingSM struct {
 	mu      sync.Mutex
 	indices []int
 	cmds    []string
+	calls   []int // the indices Apply was called with; Restore adds none
 	block   chan struct{}
 	entered chan struct{} // receives once per Apply that has started
 }
@@ -36,6 +38,34 @@ func (r *recordingSM) Apply(index int, command []byte) {
 	defer r.mu.Unlock()
 	r.indices = append(r.indices, index)
 	r.cmds = append(r.cmds, string(command))
+	r.calls = append(r.calls, index)
+}
+
+// recordedState is the snapshot form of a recordingSM.
+type recordedState struct {
+	Indices []int
+	Cmds    []string
+}
+
+func (r *recordingSM) Snapshot() []byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, err := json.Marshal(recordedState{r.indices, r.cmds})
+	if err != nil {
+		panic(err)
+	}
+	return data
+}
+
+func (r *recordingSM) Restore(data []byte) error {
+	var s recordedState
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.indices, r.cmds = s.Indices, s.Cmds
+	return nil
 }
 
 func (r *recordingSM) applied() (indices []int, cmds []string) {

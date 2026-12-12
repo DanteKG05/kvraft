@@ -10,14 +10,14 @@ import "fmt"
 //
 // Node.log holds a sentinel followed by the entries after it. The sentinel
 // stands for the entry at index baseIndex, which the node no longer holds:
-// its Term is that entry's term and its Command is unused. Today baseIndex
-// is always 0 (nothing discards entries), so the sentinel is the paper's
-// "entry 0" with term 0. After a snapshot it will be the last entry the
-// snapshot includes (§7: "last included index" and "last included term").
+// its Term is that entry's term and its Command is unused. Until a node
+// discards entries, baseIndex is 0 and the sentinel is the paper's "entry 0"
+// with term 0. Afterwards it is the last entry discarded, which a snapshot
+// covers, though the snapshot may reach further (snapshot.go).
 //
 // The indices a node can name are therefore:
 //
-//	index < baseIndex          compacted: not held, and its term is not known
+//	index < baseIndex          compacted: not held; only appliedTermAt knows its term
 //	index == baseIndex         the sentinel: its term is known, nothing else
 //	baseIndex < index <= last  held: term and command are known
 //	index > last               not in the log yet
@@ -112,4 +112,47 @@ func (n *Node) truncateLog(index int) {
 	}
 	keep := index - n.baseIndex
 	n.log = n.log[:keep:keep]
+}
+
+// termRun is a run of discarded entries of one term: it starts at index first
+// and ends where the next run starts, or at baseIndex.
+type termRun struct {
+	first, term int
+}
+
+// discardLogPrefix removes the entries up to and including index, which must
+// be after the sentinel and at most lastLogIndex, and makes the entry at
+// index the sentinel. The rest moves to a new array, so the memory is freed
+// and a slice of the old log held elsewhere keeps its contents (D011). The
+// discarded terms are remembered for appliedTermAt. The caller has already
+// compacted the Persister's log, and must hold n.mu.
+func (n *Node) discardLogPrefix(index int) {
+	for i := n.baseIndex + 1; i <= index; i++ {
+		term := n.mustTermAt(i)
+		if len(n.discarded) == 0 || n.discarded[len(n.discarded)-1].term != term {
+			n.discarded = append(n.discarded, termRun{first: i, term: term})
+		}
+	}
+	rest := n.entriesFrom(index + 1)
+	log := make([]LogEntry, 1, 1+len(rest))
+	log[0] = LogEntry{Term: n.mustTermAt(index)}
+	n.log = append(log, rest...)
+	n.baseIndex = index
+}
+
+// appliedTermAt is termAt for an index at or below lastApplied that may have
+// been discarded: it also answers for entries discardLogPrefix removed. It
+// returns false only for an entry discarded before the node was built. The
+// term of an applied entry never changes, since the entry is committed. The
+// caller must hold n.mu.
+func (n *Node) appliedTermAt(index int) (term int, ok bool) {
+	if index >= n.baseIndex {
+		return n.termAt(index)
+	}
+	for i := len(n.discarded) - 1; i >= 0; i-- {
+		if run := n.discarded[i]; run.first <= index {
+			return run.term, true
+		}
+	}
+	return 0, false
 }

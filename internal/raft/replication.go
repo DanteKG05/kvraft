@@ -94,9 +94,9 @@ func (n *Node) sendAppendEntriesTo(peer string) {
 		// compacted away, so the leader cannot say what follows it: this
 		// peer needs a snapshot (§7, InstallSnapshot), which is a later
 		// issue. Unreachable today: a node discards only entries every peer
-		// has stored (D027), and the back-off stops above baseIndex. Debug,
-		// not Warn: without that rule this would fire on every heartbeat for
-		// a peer that is behind.
+		// has stored (D027), and both the back-off and compaction keep
+		// nextIndex above baseIndex. Debug, not Warn: without those rules
+		// this would fire on every heartbeat for a peer that is behind.
 		n.logger.Debug("cannot send entries: the peer needs entries this log no longer holds",
 			"term", n.currentTerm, "role", n.role.String(), "peer", peer,
 			"next_index", next, "base_index", n.baseIndex)
@@ -143,8 +143,8 @@ func (n *Node) sendAppendEntriesTo(peer string) {
 //     (receiver rule 2), so nextIndex steps back by one (Figure 2,
 //     Leaders: "If AppendEntries fails because of log inconsistency:
 //     decrement nextIndex and retry"), never to or below matchIndex or
-//     baseIndex. The retry goes out at once, so a peer that is k entries behind catches
-//     up in k round trips instead of k heartbeat intervals.
+//     baseIndex. The retry goes out at once, so a peer that is k entries
+//     behind catches up in k round trips instead of k heartbeat intervals.
 //
 // A failed RPC is not retried here: the next heartbeat or Propose sends
 // the same entries again.
@@ -177,7 +177,6 @@ func (n *Node) handleAppendEntriesReply(peer string, args AppendEntriesArgs, rep
 		if match+1 > n.nextIndex[peer] {
 			n.nextIndex[peer] = match + 1
 		}
-		n.advanceStoredOnAll()
 		n.advanceCommitIndex()
 		return
 	}
@@ -233,8 +232,13 @@ func (n *Node) advanceStoredOnAll() {
 // is on a majority (Log Matching, §5.3). Looking only at the majority
 // index is enough: every entry below it has a term at most its term, so
 // if that entry is from an earlier term, none below it is from the
-// current one. The caller must hold n.mu and the node must be leader.
+// current one.
+//
+// It is called whenever matchIndex or the leader's own log changes, so it
+// also raises storedOnAll. The caller must hold n.mu and the node must be
+// leader.
 func (n *Node) advanceCommitIndex() {
+	n.advanceStoredOnAll()
 	// The leader holds its whole log, so its own match is its last index.
 	matches := make([]int, 0, len(n.peers)+1)
 	matches = append(matches, n.lastLogIndex())

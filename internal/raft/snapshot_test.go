@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // Tests of snapshots and log compaction on single nodes (#72). The cluster
@@ -484,5 +487,112 @@ func TestNewNodeRejectsNegativeSnapshotThreshold(t *testing.T) {
 	cfg.SnapshotThreshold = -1
 	if _, err := NewNode(cfg); err == nil || !strings.Contains(err.Error(), "Config.SnapshotThreshold") {
 		t.Errorf("NewNode error = %v, want one naming Config.SnapshotThreshold", err)
+	}
+}
+
+// heldPersister is a Persister whose SaveSnapshot waits until release is
+// closed, which holds back the compaction that follows it.
+type heldPersister struct {
+	MemoryPersister
+	release chan struct{}
+}
+
+func (p *heldPersister) SaveSnapshot(s Snapshot) error {
+	<-p.release
+	return p.MemoryPersister.SaveSnapshot(s)
+}
+
+// TestCompactionKeepsNextIndexAboveTheBase backs a peer's nextIndex off below
+// storedOnAll, which the node learned as a follower, and then compacts: the
+// peer must still be sent requests, or it would get no heartbeats either.
+func TestCompactionKeepsNextIndexAboveTheBase(t *testing.T) {
+	tr := &scriptedTransport{vote: grantAll}
+	tr.appendEntries = func(_ context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error) {
+		// n2 refuses everything, as a peer whose disk fails would.
+		return AppendEntriesReply{Term: args.Term, Success: peer == "n3"}, nil
+	}
+	p := &heldPersister{release: make(chan struct{})}
+	n, clock := newTimedNode(t, []string{"n2", "n3"}, tr, p)
+	release := sync.OnceFunc(func() { close(p.release) })
+	t.Cleanup(release) // runs before the node's Stop, which waits for the save
+	n.mu.Lock()
+	n.snapshotThreshold = 5
+	n.mu.Unlock()
+	entry := LogEntry{Term: 1}
+	reply := n.HandleAppendEntries(AppendEntriesArgs{
+		Term: 1, LeaderID: "n2", Entries: []LogEntry{entry, entry, entry}, LeaderCommit: 3, StoredOnAll: 3,
+	})
+	if !reply.Success {
+		t.Fatalf("AppendEntries reply = %+v, want success", reply)
+	}
+
+	fire(t, n, clock) // wins term 2; its no-op is index 4
+	if got := n.leaderStateForTest().next["n2"]; got != 1 {
+		t.Fatalf("nextIndex[n2] = %d before the compaction, want 1", got)
+	}
+	proposeApplied(t, n, "a") // index 5, where a snapshot is due
+	// Every reply is in before the compaction, so none can move nextIndex
+	// after it.
+	n.WaitForRPCs()
+	release()
+	for deadline := time.Now().Add(10 * time.Second); n.BaseIndex() != 3; runtime.Gosched() {
+		if time.Now().After(deadline) {
+			t.Fatalf("base = %d, want 3", n.BaseIndex())
+		}
+	}
+
+	before := len(tr.appendEntriesSent())
+	fire(t, n, clock) // a heartbeat
+	var prev []int
+	for _, args := range tr.appendEntriesSent()[before:] {
+		prev = append(prev, args.PrevLogIndex)
+	}
+	slices.Sort(prev)
+	// n3 is up to date at index 5; n2 is asked about the entry at the base.
+	if want := []int{3, 5}; !slices.Equal(prev, want) {
+		t.Errorf("the heartbeat sent PrevLogIndex %v, want %v", prev, want)
+	}
+}
+
+// blockingSM is a recordingSM whose Snapshot waits until release is closed.
+type blockingSM struct {
+	recordingSM
+	encoding, release chan struct{}
+}
+
+func (b *blockingSM) Snapshot() []byte {
+	b.encoding <- struct{}{}
+	<-b.release
+	return b.recordingSM.Snapshot()
+}
+
+// TestSnapshotDoesNotHoldTheLock checks that the node goes on answering and
+// taking proposals while the state machine encodes a snapshot.
+func TestSnapshotDoesNotHoldTheLock(t *testing.T) {
+	sm := &blockingSM{encoding: make(chan struct{}, 8), release: make(chan struct{})}
+	n := startSnapshottingLeader(t, sm, &MemoryPersister{}, 2)
+	t.Cleanup(func() { close(sm.release) }) // runs before the node's Stop
+	if _, _, ok := n.Propose([]byte("a")); !ok {
+		t.Fatal("Propose refused")
+	}
+	select {
+	case <-sm.encoding:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no snapshot was started")
+	}
+
+	done := make(chan bool, 1)
+	go func() {
+		n.Status()
+		_, _, ok := n.Propose([]byte("b"))
+		done <- ok
+	}()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Error("Propose refused during a snapshot")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Status or Propose blocked during a snapshot")
 	}
 }

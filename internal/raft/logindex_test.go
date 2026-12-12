@@ -11,8 +11,8 @@ import (
 )
 
 // baseLog describes a log whose sentinel is at a non-zero index, which is
-// what a node that had compacted its log (M5) would hold. Nothing builds
-// such a node yet, so the tests below make one directly (newNodeWithBase).
+// what a node that had compacted its log holds. The tests below make one
+// directly (newNodeWithBase), without the snapshot a node would need.
 type baseLog struct {
 	base     int   // index of the sentinel; 0 is the log as it is today
 	baseTerm int   // term of the entry at base, kept by the sentinel

@@ -17,7 +17,7 @@ import "fmt"
 //
 // The indices a node can name are therefore:
 //
-//	index < baseIndex          compacted: not held, and its term is not known
+//	index < baseIndex          compacted: not held; only appliedTermAt knows its term
 //	index == baseIndex         the sentinel: its term is known, nothing else
 //	baseIndex < index <= last  held: term and command are known
 //	index > last               not in the log yet

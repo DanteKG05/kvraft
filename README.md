@@ -49,7 +49,7 @@ go run ./cmd/kvraft -addr :8080 -data-dir ./data
 go run ./cmd/kvraft -addr :8080 -data-dir ./data -snapshot-threshold 10000
 ```
 
-A restart loads the snapshot and applies the log after it. Without one the map is rebuilt by applying the whole log. The earlier entries are committed again once a leader of the new term has committed its no-op ([D018](DECISIONS.md), [D019](DECISIONS.md)), and a `GET` waits for them to be applied ([D021](DECISIONS.md)), so the first read the restarted node serves already sees the earlier keys.
+A restart loads the snapshot, if there is one, and rebuilds the rest of the map by applying the log after it (all of the log without one). Those entries are committed again once a leader of the new term has committed its no-op ([D018](DECISIONS.md), [D019](DECISIONS.md)), and a `GET` waits for them to be applied ([D021](DECISIONS.md)), so the first read the restarted node serves already sees the earlier keys.
 
 ### Retrying a write safely
 

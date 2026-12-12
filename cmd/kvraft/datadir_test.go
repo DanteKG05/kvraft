@@ -3,6 +3,7 @@ package main
 import (
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -124,6 +125,12 @@ type diskNode struct {
 // opens the same files with a persister of its own.
 func startOverDir(t *testing.T, dataDir string) *diskNode {
 	t.Helper()
+	return startOverDirWithSnapshots(t, dataDir, 0)
+}
+
+// startOverDirWithSnapshots is startOverDir with -snapshot-threshold set.
+func startOverDirWithSnapshots(t *testing.T, dataDir string, threshold int) *diskNode {
+	t.Helper()
 	p, err := openPersister(dataDir)
 	if err != nil {
 		t.Fatal(err)
@@ -131,7 +138,7 @@ func startOverDir(t *testing.T, dataDir string) *diskNode {
 	t.Cleanup(func() { closePersister(p) })
 	clock := fakeclock.New(time.Unix(1_000_000, 0))
 	s := store.NewWithLogger(slog.New(slog.DiscardHandler))
-	node, err := newSingleNode("n1", clock, s, p)
+	node, err := newSingleNode("n1", clock, s, p, threshold)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +228,7 @@ func TestCorruptDataDirRefusesToStart(t *testing.T) {
 	}
 	t.Cleanup(func() { closePersister(p) })
 	clock := fakeclock.New(time.Unix(1_000_000, 0))
-	if node, err := newSingleNode("n1", clock, store.New(), p); err == nil {
+	if node, err := newSingleNode("n1", clock, store.New(), p, 0); err == nil {
 		node.Stop()
 		t.Fatal("newSingleNode over a corrupt state file succeeded, want an error")
 	}
@@ -240,5 +247,39 @@ func TestRestartWithoutDataDirForgets(t *testing.T) {
 	second := startOverDir(t, "")
 	if st := second.node.Status(); st.Term != 0 || st.LastLogIndex != 0 {
 		t.Errorf("node over a fresh in-memory persister has term %d, log index %d; want 0, 0", st.Term, st.LastLogIndex)
+	}
+}
+
+// TestRestartFromSnapshot writes past the snapshot threshold, checks that the
+// log was compacted, and restarts: the map comes back from the snapshot and
+// the entries after it.
+func TestRestartFromSnapshot(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+
+	first := startOverDirWithSnapshots(t, dir, 3)
+	first.elect(t)
+	want := map[string]string{"a": "1", "b": "2", "c": "3", "d": "4", "e": "5"}
+	for _, k := range slices.Sorted(maps.Keys(want)) {
+		if code, body := do(t, http.DefaultClient, "PUT", first.url+"/kv/"+k, want[k]); code != http.StatusNoContent {
+			t.Fatalf("PUT %s: status %d %q, want 204", k, code, body)
+		}
+	}
+	first.node.Stop() // waits for a snapshot in progress
+
+	p := raft.NewFilePersister(filepath.Join(dir, stateFileName))
+	t.Cleanup(func() { closePersister(p) })
+	if base, _, err := p.LoadLogBase(); err != nil || base != 6 {
+		t.Fatalf("LoadLogBase = (%d, %v), want 6: the no-op and five writes, a snapshot every 3", base, err)
+	}
+
+	second := startOverDirWithSnapshots(t, dir, 3)
+	if st := second.node.Status(); st.LastApplied != 6 {
+		t.Errorf("restarted node has LastApplied %d, want 6 from the snapshot", st.LastApplied)
+	}
+	second.elect(t)
+	for k, v := range want {
+		if code, body := do(t, http.DefaultClient, "GET", second.url+"/kv/"+k, ""); code != http.StatusOK || body != v {
+			t.Errorf("GET %s after the restart = %d %q, want 200 %q", k, code, body, v)
+		}
 	}
 }

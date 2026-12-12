@@ -32,7 +32,9 @@ var _ transport.Handler = (*raft.Node)(nil)
 
 type nopStateMachine struct{}
 
-func (nopStateMachine) Apply(int, []byte) {}
+func (nopStateMachine) Apply(int, []byte)    {}
+func (nopStateMachine) Snapshot() []byte     { return nil }
+func (nopStateMachine) Restore([]byte) error { return nil }
 
 // gate holds RequestVote RPCs back until it is released, so a test can let
 // several nodes become candidates before any of them hears from another.
@@ -196,8 +198,8 @@ func startCluster(t *testing.T, size int, seed uint64, o nodeOptions) *cluster {
 //
 // A restarted node gets its state machine from the same constructor as the
 // first one, so a stateful state machine that the constructor returns again
-// sees the log applied from index 1 once more; nothing persists state
-// machine state yet (that is M5, snapshots).
+// sees the log applied from index 1 once more, unless the node saved a
+// snapshot (nodeOptions.snapshotThreshold) and restores it from that.
 //
 // To keep a node down for a while, partition it before the restart and heal
 // afterwards: the stop and the start are one step in simulated time.
@@ -231,6 +233,8 @@ type nodeOptions struct {
 	// sm, if set, returns the state machine of the node with the given
 	// ID; nil gives every node a state machine that discards commands.
 	sm func(id string) raft.StateMachine
+	// snapshotThreshold is every node's SnapshotThreshold.
+	snapshotThreshold int
 	// openPersister opens the storage of the node with the given ID.
 	// startNodes requires it; startCluster fills in memoryStorage if the
 	// test chose none.
@@ -325,6 +329,8 @@ func buildNode(t *testing.T, net *transport.Network, id string, ids []string, p 
 		Clock:           o.clock,
 		Logger:          slog.New(slog.DiscardHandler),
 		ElectionTimeout: o.electionTimeout,
+
+		SnapshotThreshold: o.snapshotThreshold,
 	}
 	if o.seed != nil {
 		cfg.Rand = rand.New(rand.NewPCG(*o.seed+uint64(slices.Index(ids, id)), uint64(restarts)))
@@ -366,8 +372,7 @@ func (c *cluster) settle() {
 	}
 	for _, id := range c.ids {
 		s := c.nodes[id].Status()
-		log := c.nodes[id].Log()
-		stored, err := c.nodes[id].StoredLog()
+		base, log, stored, err := c.nodes[id].LogState()
 		if err != nil {
 			c.t.Fatalf("%s: reading its stored log: %v", id, err)
 		}
@@ -376,8 +381,8 @@ func (c *cluster) settle() {
 		}) {
 			c.t.Fatalf("%s: stored log %v differs from its log %v", id, stored, log)
 		}
-		for i := 1; i <= s.CommitIndex; i++ {
-			e := log[i-1]
+		for i := base + 1; i <= s.CommitIndex; i++ {
+			e := log[i-base-1]
 			first, ok := c.committed[i]
 			if !ok {
 				c.committed[i] = e

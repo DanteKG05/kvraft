@@ -14,6 +14,8 @@ A cluster of 3–5 nodes elects a leader, replicates every write to a majority b
 
 ✅ **Milestone 4 — linearizable client API** is done. Reads are linearizable: before the leader answers a `GET` from its store, it commits and applies a no-op entry through the log, which a deposed leader cannot do, and a follower answers `307` as it does for writes ([D021](DECISIONS.md)). The store applies a client request at most once: a command can carry a client ID and a request ID, and a repeat of one already applied changes nothing ([D020](DECISIONS.md)). `PUT` and `DELETE` take those IDs as headers, so a write retried after a `504` changes the store once ([D022](DECISIONS.md), [usage](#retrying-a-write-safely)); without the headers a retry is still a new command. Expiring old client sessions (#67) and a canonical command encoding (#68) remain as follow-ups.
 
+🚧 **Milestone 5 — snapshots** is in progress. With `-snapshot-threshold` (or `raft.Config.SnapshotThreshold`) each node saves a snapshot of its store every so many log entries, discards the entries it covers, and restarts from it. A node discards only entries that every node has stored, so while one is down the others' logs keep growing ([D027](DECISIONS.md)). Sending a snapshot to a follower that needs one (InstallSnapshot, #83) is next.
+
 See the [roadmap](#roadmap) and the open issues for what's next.
 
 ## Quick start
@@ -41,7 +43,13 @@ curl localhost:8080/status
 go run ./cmd/kvraft -addr :8080 -data-dir ./data
 ```
 
-The key-value map itself is not stored: after a restart it is rebuilt by applying the log. The earlier entries are committed again once a leader of the new term has committed its no-op ([D018](DECISIONS.md), [D019](DECISIONS.md)), and a `GET` waits for them to be applied ([D021](DECISIONS.md)), so the first read the restarted node serves already sees the earlier keys.
+`-snapshot-threshold <n>` saves a snapshot of the key-value map to the data directory every `n` log entries and compacts the log behind it (default 0: never). Without `-data-dir` the snapshot is kept in memory, which still bounds the log. A node whose log has been compacted cannot be opened by a build from before compaction.
+
+```bash
+go run ./cmd/kvraft -addr :8080 -data-dir ./data -snapshot-threshold 10000
+```
+
+A restart loads the snapshot and applies the log after it. Without one the map is rebuilt by applying the whole log. The earlier entries are committed again once a leader of the new term has committed its no-op ([D018](DECISIONS.md), [D019](DECISIONS.md)), and a `GET` waits for them to be applied ([D021](DECISIONS.md)), so the first read the restarted node serves already sees the earlier keys.
 
 ### Retrying a write safely
 
@@ -79,7 +87,7 @@ client ──HTTP──▶ node (leader)
 | Package | Responsibility |
 |---|---|
 | `internal/store` | Deterministic in-memory state machine (the thing being replicated), changed only by applying committed commands, the encoding of its put/delete commands, the per-client session table that skips repeated requests, and `Snapshot`/`Restore` ([D023](DECISIONS.md)) |
-| `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: leader election, log replication, applying committed entries and persistence are done, snapshots are not; the `Persister` stores the log as well as the term and vote, and restarted nodes restore all three; the file-backed persister keeps term and vote in one file and the log in a checksummed file of its own, appended to and rewritten only by compaction, and `-data-dir` gives the binary one; the `Persister` can discard a prefix of the log ([D026](DECISIONS.md)), which no node does yet; the `Persister` can also store a snapshot, in a third file ([D025](DECISIONS.md)), which no node takes yet)* |
+| `internal/raft` | Leader election, log replication, persistence, snapshots *(in progress: leader election, log replication, applying committed entries, persistence, and taking snapshots and compacting the log are done, InstallSnapshot is not; the `Persister` stores the log as well as the term and vote, and restarted nodes restore all three; the file-backed persister keeps term and vote in one file and the log in a checksummed file of its own, appended to and rewritten only by compaction, and `-data-dir` gives the binary one; a snapshot goes in a third file ([D025](DECISIONS.md)), and compaction discards a prefix of the log ([D026](DECISIONS.md), [D027](DECISIONS.md)))* |
 | `internal/transport` | RPC between nodes: an in-memory network for tests that can partition, drop and delay messages *(a multi-process transport is planned)* |
 | `internal/fakeclock` | Manually advanced clock, so tests fire election timeouts one at a time instead of sleeping |
 | `cmd/kvraft` | Node binary + client-facing HTTP API (`/kv/{key}`, `/status`): writes are proposed to the leader's log and answered once applied; reads are answered after a no-op has gone through the log |

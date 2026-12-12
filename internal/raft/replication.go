@@ -93,10 +93,10 @@ func (n *Node) sendAppendEntriesTo(peer string) {
 		// The entry before next, which the request has to name, has been
 		// compacted away, so the leader cannot say what follows it: this
 		// peer needs a snapshot (§7, InstallSnapshot), which is a later
-		// issue. Nothing is sent until nextIndex rises again. Unreachable
-		// while baseIndex is 0, since nextIndex is at least 1. Debug, not
-		// Warn: once logs are compacted this fires on every heartbeat for
-		// a peer that is behind, until InstallSnapshot replaces it.
+		// issue. Unreachable today: a node discards only entries every peer
+		// has stored (D027), and the back-off stops above baseIndex. Debug,
+		// not Warn: without that rule this would fire on every heartbeat for
+		// a peer that is behind.
 		n.logger.Debug("cannot send entries: the peer needs entries this log no longer holds",
 			"term", n.currentTerm, "role", n.role.String(), "peer", peer,
 			"next_index", next, "base_index", n.baseIndex)
@@ -108,6 +108,7 @@ func (n *Node) sendAppendEntriesTo(peer string) {
 		PrevLogIndex: next - 1,
 		PrevLogTerm:  n.mustTermAt(next - 1), // next-1 >= baseIndex, and next <= lastLogIndex+1
 		LeaderCommit: n.commitIndex,
+		StoredOnAll:  n.storedOnAll,
 		Entries:      n.entriesFrom(next),
 	}
 	ctx := n.leaderCtx
@@ -141,8 +142,8 @@ func (n *Node) sendAppendEntriesTo(peer string) {
 //   - Failure: the peer's log does not contain the entry at PrevLogIndex
 //     (receiver rule 2), so nextIndex steps back by one (Figure 2,
 //     Leaders: "If AppendEntries fails because of log inconsistency:
-//     decrement nextIndex and retry"), never to or below matchIndex. The
-//     retry goes out at once, so a peer that is k entries behind catches
+//     decrement nextIndex and retry"), never to or below matchIndex or
+//     baseIndex. The retry goes out at once, so a peer that is k entries behind catches
 //     up in k round trips instead of k heartbeat intervals.
 //
 // A failed RPC is not retried here: the next heartbeat or Propose sends
@@ -176,6 +177,7 @@ func (n *Node) handleAppendEntriesReply(peer string, args AppendEntriesArgs, rep
 		if match+1 > n.nextIndex[peer] {
 			n.nextIndex[peer] = match + 1
 		}
+		n.advanceStoredOnAll()
 		n.advanceCommitIndex()
 		return
 	}
@@ -185,10 +187,14 @@ func (n *Node) handleAppendEntriesReply(peer string, args AppendEntriesArgs, rep
 		// reply already stepped it back, or a success moved it on.
 		return
 	}
-	// The floor matters only for a follower that refuses to delete a
-	// committed entry (D011), which a correct cluster never reaches; it
-	// stops the leader from probing below what the peer already holds.
-	next := max(args.PrevLogIndex, n.matchIndex[peer]+1)
+	// matchIndex+1 matters only for a follower that refuses to delete a
+	// committed entry (D011): it stops the leader from probing below what
+	// the peer already holds. baseIndex+1 is the lowest nextIndex this log
+	// can serve. Every peer has the entry at baseIndex (D027), so a refusal
+	// there is not a mismatch (a follower that could not save the entries
+	// answers the same way), and stepping further would end the requests to
+	// this peer, heartbeats included.
+	next := max(args.PrevLogIndex, n.matchIndex[peer]+1, n.baseIndex+1)
 	if next == n.nextIndex[peer] {
 		return
 	}
@@ -198,6 +204,20 @@ func (n *Node) handleAppendEntriesReply(peer string, args AppendEntriesArgs, rep
 	if n.running() {
 		n.sendAppendEntriesTo(peer)
 	}
+}
+
+// advanceStoredOnAll raises storedOnAll to the lowest matchIndex, the index
+// through which every node is known to have the leader's log. The entries up
+// to it stay on those nodes: matchIndex covers only entries they have saved,
+// and once committed an entry is never deleted (D011). With no peers it is
+// the end of the leader's own log. The caller must hold n.mu and the node must
+// be leader.
+func (n *Node) advanceStoredOnAll() {
+	all := n.lastLogIndex()
+	for _, p := range n.peers {
+		all = min(all, n.matchIndex[p])
+	}
+	n.storedOnAll = max(n.storedOnAll, all)
 }
 
 // advanceCommitIndex sets commitIndex to the highest index stored on a

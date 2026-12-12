@@ -72,7 +72,7 @@ func checkSnapshot(s Snapshot) error {
 // the log as a sequence of incremental writes (AppendEntries, LoadLog). It
 // also keeps the latest snapshot (SaveSnapshot, LoadSnapshot; §7) and can
 // discard the prefix of the log that a snapshot covers (CompactLog,
-// LoadLogBase). A Node takes no snapshot and compacts nothing yet.
+// LoadLogBase). A Node with a SnapshotThreshold does both (D027).
 //
 // The stored log starts after its base: the index and term of the last
 // entry CompactLog discarded, both 0 until it has discarded one. The first

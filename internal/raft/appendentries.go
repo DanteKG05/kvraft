@@ -57,8 +57,9 @@ import (
 // Malformed requests are rejected without any state change, not even
 // adopting their term: an empty LeaderID, a LeaderID that is not one of
 // this node's peers, a Term below 1 (no leader is elected in term 0), a
-// negative PrevLogIndex or LeaderCommit, and a PrevLogTerm or entry terms
-// that could not come from the leader's log (see malformedAppendEntries).
+// negative PrevLogIndex, LeaderCommit or StoredOnAll, and a PrevLogTerm or
+// entry terms that could not come from the leader's log (see
+// malformedAppendEntries).
 //
 // HandleAppendEntries is safe for concurrent use. It holds the node's
 // mutex for its whole duration, including the Persister call.
@@ -151,6 +152,9 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 	if c := min(args.LeaderCommit, lastNew); c > n.commitIndex {
 		n.setCommitIndex(c)
 	}
+	// Remembered for the next snapshot, and in case this node is elected
+	// (D027). Bounded by lastNew for the same reason as commitIndex.
+	n.storedOnAll = max(n.storedOnAll, min(args.StoredOnAll, lastNew))
 	return AppendEntriesReply{Term: n.currentTerm, Success: true}
 }
 
@@ -259,6 +263,8 @@ func (n *Node) malformedAppendEntries(args AppendEntriesArgs) string {
 		return "negative prev log index"
 	case args.LeaderCommit < 0:
 		return "negative leader commit"
+	case args.StoredOnAll < 0:
+		return "negative stored-on-all index"
 	case args.PrevLogTerm < 0 || args.PrevLogTerm > args.Term:
 		// Every term in a leader's log is at most its own term.
 		return "prev log term out of range"

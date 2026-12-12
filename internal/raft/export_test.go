@@ -1,5 +1,7 @@
 package raft
 
+import "fmt"
+
 // This file exports internals to the external raft_test package, which
 // holds the multi-node tests that use internal/transport (DECISIONS.md
 // D006). It is compiled only into the test binary.
@@ -30,20 +32,40 @@ func (n *Node) Log() []LogEntry {
 	return out
 }
 
-// StoredLog returns the log entries n's Persister holds, in the form Log
-// uses. Cluster tests compare it with Log: the two must always be equal
-// (DECISIONS.md D016).
+// BaseIndex returns the index of the last entry n has discarded from its log,
+// or 0.
+func (n *Node) BaseIndex() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.baseIndex
+}
+
+// LogState returns, from one instant, so that a compaction on the apply
+// loop's goroutine cannot fall between them: the index n has discarded its log
+// through, its entries after that (as Log), and the entries its Persister
+// holds, which must be the same ones (DECISIONS.md D016).
 //
 // A FilePersister is read through a second instance on the same paths, as a
 // restarted process would read it. LoadLog on the node's own instance would
 // re-measure the file and overwrite the bookkeeping its next AppendEntries
 // relies on, so looking at the log would repair mistakes in that bookkeeping.
-func (n *Node) StoredLog() ([]LogEntry, error) {
+func (n *Node) LogState() (base int, log, stored []LogEntry, err error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	p := n.persister
 	if fp, ok := p.(*FilePersister); ok {
 		p = NewFilePersister(fp.path) // LoadLog leaves no file open
 	}
-	return p.LoadLog()
+	stored, err = p.LoadLog()
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	storedBase, _, err := p.LoadLogBase()
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if storedBase != n.baseIndex {
+		return 0, nil, nil, fmt.Errorf("stored log starts after %d, the node's after %d", storedBase, n.baseIndex)
+	}
+	return n.baseIndex, append([]LogEntry(nil), n.entriesFrom(n.baseIndex+1)...), stored, nil
 }

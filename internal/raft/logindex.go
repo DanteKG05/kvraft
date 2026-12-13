@@ -12,8 +12,9 @@ import "fmt"
 // stands for the entry at index baseIndex, which the node no longer holds:
 // its Term is that entry's term and its Command is unused. Until a node
 // discards entries, baseIndex is 0 and the sentinel is the paper's "entry 0"
-// with term 0. Afterwards it is the last entry discarded, which a snapshot
-// covers, though the snapshot may reach further (snapshot.go).
+// with term 0. Afterwards it is the last entry discarded, or the last one of a
+// snapshot that replaced the log (D028). A snapshot covers it either way,
+// though it may reach further (snapshot.go).
 //
 // The indices a node can name are therefore:
 //

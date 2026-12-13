@@ -90,13 +90,15 @@ func (n *Node) sendAppendEntries() {
 func (n *Node) sendAppendEntriesTo(peer string) {
 	next := n.nextIndex[peer]
 	if next <= n.baseIndex {
-		// The entry before next, which the request has to name, has been
-		// compacted away, so the leader cannot say what follows it: this
-		// peer needs a snapshot (§7, InstallSnapshot), which is a later
-		// issue. Unreachable today: a node discards only entries every peer
-		// has stored (D027), and both the back-off and compaction keep
-		// nextIndex above baseIndex. Debug, not Warn: without those rules
-		// this would fire on every heartbeat for a peer that is behind.
+		// The entry before next, which the request has to name, is no longer
+		// in the log, so the leader cannot say what follows it: this peer
+		// needs a snapshot (§7, InstallSnapshot), which is a later issue.
+		// Unreachable today: an election starts nextIndex past the end of
+		// the log, and both the back-off and compaction keep it above
+		// baseIndex. A peer that does lack entries at or before the base,
+		// which compaction avoids (D027) but a replaced log does not (D028),
+		// keeps refusing instead. Debug, not Warn: without those rules this
+		// would fire on every heartbeat for a peer that is behind.
 		n.logger.Debug("cannot send entries: the peer needs entries this log no longer holds",
 			"term", n.currentTerm, "role", n.role.String(), "peer", peer,
 			"next_index", next, "base_index", n.baseIndex)

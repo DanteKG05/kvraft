@@ -43,7 +43,7 @@ import (
 // A log starts with the version 1 header until CompactLog or InstallLogBase
 // gives it a base. The file either of them writes has the version 2 header:
 //
-//	base    8 bytes   index of the last discarded entry, at least 1
+//	base    8 bytes   index of the log's base (see Persister), at least 1
 //	term    8 bytes   term of that entry, at least 1
 //	crc     4 bytes   CRC-32 (IEEE) of everything before it
 //
@@ -189,7 +189,7 @@ func decodeLogPayload(p []byte) (from int, entries []LogEntry, err error) {
 // after base, whose entry there had term, and holds entries.
 func encodeCompactedLog(base, term int, entries []LogEntry) ([]byte, error) {
 	if base < 1 || term < 1 {
-		return nil, fmt.Errorf("raft: cannot compact the log up to index %d, term %d", base, term)
+		return nil, fmt.Errorf("raft: cannot write a log with base index %d, term %d", base, term)
 	}
 	record, err := encodeLogRecord(base+1, entries)
 	if err != nil {
@@ -206,7 +206,7 @@ func encodeCompactedLog(base, term int, entries []LogEntry) ([]byte, error) {
 
 // logContents is what a log file stores.
 type logContents struct {
-	base, term int // index and term of the last discarded entry; 0, 0 if none
+	base, term int // index and term of the log's base; 0, 0 if none
 	entries    []LogEntry
 	// valid is the length of the prefix of the file that holds the header
 	// and complete records.
@@ -275,7 +275,7 @@ func replayLog(data []byte) (logContents, error) {
 		}
 		if got, want := crc32.ChecksumIEEE(rest[:4]), binary.BigEndian.Uint32(rest[4:]); got != want {
 			if compacted && pos == first {
-				return corrupt("record at offset %d: the length fails its checksum; the record holds what the last compaction kept, so cutting the file back cannot repair it", pos)
+				return corrupt("record at offset %d: the length fails its checksum; the record holds what was kept when the file was last replaced, so cutting the file back cannot repair it", pos)
 			}
 			return corrupt("record at offset %d: the length fails its checksum; the valid records end at offset %d, and the file can be cut back to that length by hand",
 				pos, pos)
@@ -305,7 +305,7 @@ func replayLog(data []byte) (logContents, error) {
 		pos += int(total)
 	}
 	if compacted && pos == first {
-		return corrupt("the record at offset %d, written by the last compaction, is incomplete or damaged", pos)
+		return corrupt("the record at offset %d, written when the file was last replaced, is incomplete or damaged", pos)
 	}
 	c.valid = pos
 	return c, nil

@@ -139,9 +139,10 @@ type Node struct {
 	// in place.
 	log []LogEntry
 	// baseIndex is the log index of the sentinel, log[0]: 0 until
-	// compaction discards a prefix of the log, then the last index
-	// discarded, whose term the sentinel keeps. It equals the Persister's log
-	// base (D026), and a snapshot covers it.
+	// compaction discards a prefix of the log or a snapshot replaces the log,
+	// then the last index the log no longer covers, whose term the sentinel
+	// keeps. It equals the Persister's log base (D026, D028), and a snapshot
+	// covers it.
 	// Invariant: baseIndex <= lastApplied <= commitIndex.
 	baseIndex int
 	// discarded keeps the terms of the entries removed from log since the
@@ -386,8 +387,8 @@ func NewNode(cfg Config) (*Node, error) {
 		progress:          make(chan struct{}),
 		currentTerm:       ps.CurrentTerm,
 		votedFor:          ps.VotedFor,
-		// The sentinel, which stands for the last discarded entry (index 0,
-		// term 0, if none), then the stored entries.
+		// The sentinel, which stands for the log's base (index 0, term 0, if
+		// none), then the stored entries.
 		log:       append([]LogEntry{{Term: baseTerm}}, entries...),
 		baseIndex: base,
 		// A snapshot holds only applied, and so committed, entries.
@@ -405,7 +406,7 @@ func NewNode(cfg Config) (*Node, error) {
 // entry's term as its own or a lower one, so a log that breaks either rule is
 // corrupt. Starting from one would break the election restriction (§5.4.1),
 // which relies on a log ending in its highest term. base and baseTerm stand
-// for the last discarded entry and are both 0 if there is none.
+// for the log's base and are both 0 if there is none.
 func checkStoredLog(base, baseTerm int, entries []LogEntry, currentTerm int) error {
 	if base < 0 || (base == 0) != (baseTerm == 0) || baseTerm < 0 || baseTerm > currentTerm {
 		return fmt.Errorf("base index %d has term %d, with stored term %d", base, baseTerm, currentTerm)
@@ -434,12 +435,16 @@ func checkStoredLog(base, baseTerm int, entries []LogEntry, currentTerm int) err
 // received from a leader can, if the node stopped between saving it and
 // replacing the log (§7, D028).
 //
-// What no snapshot can do is end before the base, disagree with the base's
-// term, have a term below it further on (a discarded entry was committed, and
-// terms never decrease along a log), or a term above the stored one, which a
-// node saves before anything from that term.
+// It is an error for the snapshot to
+//
+//   - end before the base;
+//   - end at the base with another term than the base's;
+//   - end after the base with a term below the base's (the entry at the base
+//     was committed, and terms never decrease along a log);
+//   - have a term above the stored one, which a node saves before anything
+//     from that term.
 func checkStoredSnapshot(snap Snapshot, currentTerm, base, baseTerm int, entries []LogEntry) (replaceLog bool, err error) {
-	index, term, last := snap.LastIncludedIndex, snap.LastIncludedTerm, base+len(entries)
+	index, term := snap.LastIncludedIndex, snap.LastIncludedTerm
 	switch {
 	case index == 0:
 		if base != 0 {
@@ -457,7 +462,7 @@ func checkStoredSnapshot(snap Snapshot, currentTerm, base, baseTerm int, entries
 	case index == base:
 		return false, nil
 	}
-	return index > last || entries[index-base-1].Term != term, nil
+	return !holdsEntry(entries, base, index, term), nil
 }
 
 // withDefaults returns a copy of c with every unset optional field replaced

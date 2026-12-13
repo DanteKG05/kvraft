@@ -76,9 +76,10 @@ func checkSnapshot(s Snapshot) error {
 // that did not come from this log can reach past it or disagree with it,
 // which is what InstallLogBase is for (D028).
 //
-// The stored log starts after its base: the index and term of the last
-// entry CompactLog or InstallLogBase discarded, both 0 until one of them has
-// discarded one. The first stored entry is the one at base index+1.
+// The stored log starts after its base: the index and term of the last entry
+// it no longer covers, because CompactLog discarded it or InstallLogBase
+// replaced it with a snapshot's last entry. Both are 0 until one of them has
+// done so. The first stored entry is the one at base index+1.
 //
 // A Node calls SaveState and AppendEntries with its mutex held, before it
 // replies to the RPC that changed the state, and only changes its in-memory
@@ -142,9 +143,8 @@ type Persister interface {
 	// for CompactLog, and so is the caller's duty to have saved the snapshot
 	// first.
 	InstallLogBase(index, term int) error
-	// LoadLogBase returns the index and term of the last entry CompactLog or
-	// InstallLogBase discarded up to, or 0 and 0 if neither has discarded
-	// any.
+	// LoadLogBase returns the index and term of the log's base, or 0 and 0 if
+	// it has none.
 	LoadLogBase() (index, term int, err error)
 
 	// SaveSnapshot replaces the stored snapshot with s, whose last included
@@ -243,6 +243,13 @@ func checkCompactIndex(index, base, n int) error {
 	return nil
 }
 
+// holdsEntry reports whether log, which starts after base, has an entry at
+// index with term. index must be after base.
+func holdsEntry(log []LogEntry, base, index, term int) bool {
+	n := index - base
+	return n <= len(log) && log[n-1].Term == term
+}
+
 // afterInstall works out InstallLogBase(index, term) for a log that holds log
 // after (base, baseTerm). If changed is true the log's base becomes (index,
 // term) and its entries kept, which is a part of log; otherwise the log stays
@@ -257,8 +264,8 @@ func afterInstall(index, term, base, baseTerm int, log []LogEntry) (kept []LogEn
 	case index <= base:
 		return nil, false, nil
 	}
-	if n := index - base; n <= len(log) && log[n-1].Term == term {
-		return log[n:], true, nil
+	if holdsEntry(log, base, index, term) {
+		return log[index-base:], true, nil
 	}
 	return nil, true, nil
 }
@@ -438,7 +445,7 @@ type FilePersister struct {
 	logF        logFile // open on the first write
 	logKnown    bool    // logLen has been read from the file
 	logLen      int     // entries stored
-	logBase     int     // index of the last discarded entry
+	logBase     int     // index of the log's base
 	logBaseTerm int     // term of the entry at logBase
 	logValid    int64   // length of the header and the complete records
 	logOnDisk   int64   // length of the file when it was last read or written

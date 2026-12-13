@@ -139,9 +139,10 @@ type Node struct {
 	// in place.
 	log []LogEntry
 	// baseIndex is the log index of the sentinel, log[0]: 0 until
-	// compaction discards a prefix of the log, then the last index
-	// discarded, whose term the sentinel keeps. It equals the Persister's log
-	// base (D026), and a snapshot covers it.
+	// compaction discards a prefix of the log or a snapshot replaces the log,
+	// then the last index the log no longer covers, whose term the sentinel
+	// keeps. It equals the Persister's log base (D026, D028), and a snapshot
+	// covers it.
 	// Invariant: baseIndex <= lastApplied <= commitIndex.
 	baseIndex int
 	// discarded keeps the terms of the entries removed from log since the
@@ -254,7 +255,10 @@ const DefaultElectionTimeout = 150 * time.Millisecond
 // acknowledged (§5.3, §5.4.1). commitIndex and lastApplied are volatile and
 // start at 0 (Figure 2), unless the Persister holds a snapshot: then NewNode
 // restores cfg.StateMachine from it and both start at its last included
-// index, so only later entries are applied (§7).
+// index, so only later entries are applied (§7). If that snapshot reaches
+// past the stored log, or the log disagrees with it, NewNode first saves it
+// again and then replaces the log, which finishes an installation that a
+// crash interrupted (InstallLogBase, D028).
 //
 // NewNode validates cfg as documented on each Config field and returns an
 // error naming the first invalid field (e.g. "Config.Transport"). A typed
@@ -262,8 +266,9 @@ const DefaultElectionTimeout = 150 * time.Millisecond
 // *MyTransport) is not detected. It also returns an error if the Persister
 // fails to load or holds an impossible state (a negative term, a vote in
 // term 0, a log whose terms are below 1, decrease, or exceed the term, or a
-// snapshot that does not fit the log: see checkStoredSnapshot), or if the
-// state machine refuses the snapshot.
+// snapshot that cannot belong to that term and log: see checkStoredSnapshot),
+// if the state machine refuses the snapshot, or if the log has to be replaced
+// and the Persister fails to.
 //
 // NewNode does not start any goroutines or timers; call Start for that.
 func NewNode(cfg Config) (*Node, error) {
@@ -337,15 +342,34 @@ func NewNode(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("raft: loading snapshot: %w", err)
 	}
-	if err := checkStoredSnapshot(snap, base, baseTerm, entries); err != nil {
+	replaceLog, err := checkStoredSnapshot(snap, ps.CurrentTerm, base, baseTerm, entries)
+	if err != nil {
 		return nil, fmt.Errorf("raft: stored snapshot and log do not fit: %w", err)
 	}
-	// Restore last, so that a NewNode that fails for another reason has not
-	// touched the state machine.
+	// Restore after the checks, so that a NewNode that fails them has not
+	// touched the state machine, and before the log is replaced, so that a
+	// snapshot the state machine refuses costs no entry.
 	if snap.LastIncludedIndex > 0 {
 		if err := cfg.StateMachine.Restore(snap.Data); err != nil {
 			return nil, fmt.Errorf("raft: restoring the snapshot at index %d: %w", snap.LastIncludedIndex, err)
 		}
+	}
+	logger := cfg.Logger.With("node", cfg.ID)
+	if replaceLog {
+		logger.Warn("the snapshot supersedes the stored log, discarding the log",
+			"term", ps.CurrentTerm, "role", Follower.String(), "snapshot_index", snap.LastIncludedIndex,
+			"snapshot_term", snap.LastIncludedTerm, "base_index", base, "last_log_index", base+len(entries))
+		// The loaded snapshot's rename may not be durable yet, so save it
+		// again before discarding entries on the strength of it (D025).
+		if err := cfg.Persister.SaveSnapshot(snap); err != nil {
+			return nil, fmt.Errorf("raft: saving the loaded snapshot again: %w", err)
+		}
+		if err := cfg.Persister.InstallLogBase(snap.LastIncludedIndex, snap.LastIncludedTerm); err != nil {
+			return nil, fmt.Errorf("raft: replacing the log with the snapshot's base: %w", err)
+		}
+		// Nothing follows the snapshot: a log that had its last entry would
+		// not have needed replacing.
+		base, baseTerm, entries = snap.LastIncludedIndex, snap.LastIncludedTerm, nil
 	}
 
 	return &Node{
@@ -355,7 +379,7 @@ func NewNode(cfg Config) (*Node, error) {
 		sm:                cfg.StateMachine,
 		clock:             cfg.Clock,
 		persister:         cfg.Persister,
-		logger:            cfg.Logger.With("node", cfg.ID),
+		logger:            logger,
 		electionTimeout:   cfg.ElectionTimeout,
 		heartbeatInterval: cfg.HeartbeatInterval,
 		rand:              cfg.Rand,
@@ -363,8 +387,8 @@ func NewNode(cfg Config) (*Node, error) {
 		progress:          make(chan struct{}),
 		currentTerm:       ps.CurrentTerm,
 		votedFor:          ps.VotedFor,
-		// The sentinel, which stands for the last discarded entry (index 0,
-		// term 0, if none), then the stored entries.
+		// The sentinel, which stands for the log's base (index 0, term 0, if
+		// none), then the stored entries.
 		log:       append([]LogEntry{{Term: baseTerm}}, entries...),
 		baseIndex: base,
 		// A snapshot holds only applied, and so committed, entries.
@@ -382,7 +406,7 @@ func NewNode(cfg Config) (*Node, error) {
 // entry's term as its own or a lower one, so a log that breaks either rule is
 // corrupt. Starting from one would break the election restriction (§5.4.1),
 // which relies on a log ending in its highest term. base and baseTerm stand
-// for the last discarded entry and are both 0 if there is none.
+// for the log's base and are both 0 if there is none.
 func checkStoredLog(base, baseTerm int, entries []LogEntry, currentTerm int) error {
 	if base < 0 || (base == 0) != (baseTerm == 0) || baseTerm < 0 || baseTerm > currentTerm {
 		return fmt.Errorf("base index %d has term %d, with stored term %d", base, baseTerm, currentTerm)
@@ -403,31 +427,42 @@ func checkStoredLog(base, baseTerm int, entries []LogEntry, currentTerm int) err
 	return nil
 }
 
-// checkStoredSnapshot returns an error unless snap fits the stored log that
-// starts after base. A node saves a snapshot of entries it has applied, which
-// its log holds, before it discards any of them, so the snapshot's last entry
-// is the base or one of the stored entries, with the same term. A snapshot
-// past the end of the log is refused too: only one received from a leader
-// could be, and nothing sends those yet.
-func checkStoredSnapshot(snap Snapshot, base, baseTerm int, entries []LogEntry) error {
-	index, last := snap.LastIncludedIndex, base+len(entries)
-	if index == 0 {
+// checkStoredSnapshot returns an error if snap cannot go with the stored term
+// and the log that starts after base. replaceLog is true if the log does not
+// have the snapshot's last entry: it ends before it, or has another term at
+// its index. A node's own snapshot never does that, since it covers only
+// applied entries, which the log holds until they are compacted. A snapshot
+// received from a leader can, if the node stopped between saving it and
+// replacing the log (§7, D028).
+//
+// It is an error for the snapshot to
+//
+//   - end before the base;
+//   - end at the base with another term than the base's;
+//   - end after the base with a term below the base's (the entry at the base
+//     was committed, and terms never decrease along a log);
+//   - have a term above the stored one, which a node saves before anything
+//     from that term.
+func checkStoredSnapshot(snap Snapshot, currentTerm, base, baseTerm int, entries []LogEntry) (replaceLog bool, err error) {
+	index, term := snap.LastIncludedIndex, snap.LastIncludedTerm
+	switch {
+	case index == 0:
 		if base != 0 {
-			return fmt.Errorf("the log starts after index %d and there is no snapshot", base)
+			return false, fmt.Errorf("the log starts after index %d and there is no snapshot", base)
 		}
-		return nil
+		return false, nil
+	case index < base:
+		return false, fmt.Errorf("the snapshot ends at index %d, before the log's base %d", index, base)
+	case term < 1 || term > currentTerm:
+		return false, fmt.Errorf("the snapshot has term %d, with stored term %d", term, currentTerm)
+	case index == base && term != baseTerm:
+		return false, fmt.Errorf("the snapshot has term %d at index %d, where the log has term %d", term, index, baseTerm)
+	case term < baseTerm:
+		return false, fmt.Errorf("the snapshot has term %d at index %d, below the term %d of the log's base %d", term, index, baseTerm, base)
+	case index == base:
+		return false, nil
 	}
-	if index < base || index > last {
-		return fmt.Errorf("the snapshot ends at index %d, outside the log's %d to %d", index, base, last)
-	}
-	term := baseTerm
-	if index > base {
-		term = entries[index-base-1].Term
-	}
-	if snap.LastIncludedTerm != term {
-		return fmt.Errorf("the snapshot has term %d at index %d, where the log has term %d", snap.LastIncludedTerm, index, term)
-	}
-	return nil
+	return !holdsEntry(entries, base, index, term), nil
 }
 
 // withDefaults returns a copy of c with every unset optional field replaced

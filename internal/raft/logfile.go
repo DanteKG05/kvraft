@@ -14,7 +14,8 @@ import (
 
 // This file is the log half of FilePersister (DECISIONS.md D017, D026): the
 // log lives in a file of its own, <state path>.log, as a header followed by
-// records that are only ever appended. CompactLog replaces the whole file.
+// records that are only ever appended. CompactLog and InstallLogBase replace
+// the whole file.
 //
 // File format, all integers big-endian:
 //
@@ -39,15 +40,15 @@ import (
 // complete or cut short, never half applied: the truncation and the entries
 // that replace it stand or fall together.
 //
-// A log starts with the version 1 header until CompactLog discards a prefix
-// of it. The file CompactLog writes has the version 2 header:
+// A log starts with the version 1 header until CompactLog or InstallLogBase
+// gives it a base. The file either of them writes has the version 2 header:
 //
-//	base    8 bytes   index of the last discarded entry, at least 1
+//	base    8 bytes   index of the log's base (see Persister), at least 1
 //	term    8 bytes   term of that entry, at least 1
 //	crc     4 bytes   CRC-32 (IEEE) of everything before it
 //
 // followed by one record with the entries kept, which is there even if none
-// are. Records name indices after base. CompactLog puts the file in place by
+// are. Records name indices after base. The file is put in place by
 // renaming a complete, synced one, so no crash can leave the header or that
 // first record incomplete: anything wrong in them is damage.
 //
@@ -188,7 +189,7 @@ func decodeLogPayload(p []byte) (from int, entries []LogEntry, err error) {
 // after base, whose entry there had term, and holds entries.
 func encodeCompactedLog(base, term int, entries []LogEntry) ([]byte, error) {
 	if base < 1 || term < 1 {
-		return nil, fmt.Errorf("raft: cannot compact the log up to index %d, term %d", base, term)
+		return nil, fmt.Errorf("raft: cannot write a log with base index %d, term %d", base, term)
 	}
 	record, err := encodeLogRecord(base+1, entries)
 	if err != nil {
@@ -205,7 +206,7 @@ func encodeCompactedLog(base, term int, entries []LogEntry) ([]byte, error) {
 
 // logContents is what a log file stores.
 type logContents struct {
-	base, term int // index and term of the last discarded entry; 0, 0 if none
+	base, term int // index and term of the log's base; 0, 0 if none
 	entries    []LogEntry
 	// valid is the length of the prefix of the file that holds the header
 	// and complete records.
@@ -274,7 +275,7 @@ func replayLog(data []byte) (logContents, error) {
 		}
 		if got, want := crc32.ChecksumIEEE(rest[:4]), binary.BigEndian.Uint32(rest[4:]); got != want {
 			if compacted && pos == first {
-				return corrupt("record at offset %d: the length fails its checksum; the record holds what the last compaction kept, so cutting the file back cannot repair it", pos)
+				return corrupt("record at offset %d: the length fails its checksum; the record holds what was kept when the file was last replaced, so cutting the file back cannot repair it", pos)
 			}
 			return corrupt("record at offset %d: the length fails its checksum; the valid records end at offset %d, and the file can be cut back to that length by hand",
 				pos, pos)
@@ -304,7 +305,7 @@ func replayLog(data []byte) (logContents, error) {
 		pos += int(total)
 	}
 	if compacted && pos == first {
-		return corrupt("the record at offset %d, written by the last compaction, is incomplete or damaged", pos)
+		return corrupt("the record at offset %d, written when the file was last replaced, is incomplete or damaged", pos)
 	}
 	c.valid = pos
 	return c, nil
@@ -364,11 +365,7 @@ func (p *FilePersister) LoadLogBase() (index, term int, err error) {
 
 // CompactLog implements Persister: it reads the log, and replaces the file
 // with one that holds only the entries after index, by write, fsync, rename
-// and directory fsync (replaceFile). A failure before the rename leaves the
-// old file. If the directory fsync after the rename fails, a crash could
-// bring the old file back and lose whatever had been appended to the new
-// one, so the log is marked broken and every later AppendEntries and
-// CompactLog fails; a restart reads whichever file survived.
+// and directory fsync (replaceLogLocked).
 func (p *FilePersister) CompactLog(index int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -386,8 +383,37 @@ func (p *FilePersister) CompactLog(index int) error {
 		return nil
 	}
 	n := index - p.logBase // entries to discard
-	term, kept := log[n-1].Term, log[n:]
-	data, err := encodeCompactedLog(index, term, kept)
+	return p.replaceLogLocked(index, log[n-1].Term, log[n:])
+}
+
+// InstallLogBase implements Persister. It replaces the file the way
+// CompactLog does.
+func (p *FilePersister) InstallLogBase(index, term int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.logBroken != nil {
+		return p.logBroken
+	}
+	log, err := p.readLogLocked()
+	if err != nil {
+		return err
+	}
+	kept, changed, err := afterInstall(index, term, p.logBase, p.logBaseTerm, log)
+	if err != nil || !changed {
+		return err
+	}
+	return p.replaceLogLocked(index, term, kept)
+}
+
+// replaceLogLocked replaces the log file with one for a log that starts after
+// (base, term) and holds kept, by write, fsync, rename and directory fsync
+// (replaceFile). A failure before the rename leaves the old file. If the
+// directory fsync after the rename fails, a crash could bring the old file
+// back and lose whatever had been appended to the new one, so the log is
+// marked broken and every later write to it fails; a restart reads whichever
+// file survived. The caller holds p.mu and has just read the file.
+func (p *FilePersister) replaceLogLocked(base, term int, kept []LogEntry) error {
+	data, err := encodeCompactedLog(base, term, kept)
 	if err != nil {
 		return err
 	}
@@ -399,13 +425,13 @@ func (p *FilePersister) CompactLog(index int) error {
 		p.logF = nil
 	}
 	if err := replaceFile(p.logPath(), data, p.syncDir); err != nil {
-		err = fmt.Errorf("raft: compacting log: %w", err)
+		err = fmt.Errorf("raft: replacing log: %w", err)
 		if errors.Is(err, errRenameNotSynced) {
 			p.logBroken = err
 		}
 		return err
 	}
-	p.logBase, p.logBaseTerm, p.logLen = index, term, len(kept)
+	p.logBase, p.logBaseTerm, p.logLen = base, term, len(kept)
 	p.logValid, p.logOnDisk = int64(len(data)), int64(len(data))
 	return nil
 }

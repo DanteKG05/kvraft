@@ -72,11 +72,13 @@ func checkSnapshot(s Snapshot) error {
 // the log as a sequence of incremental writes (AppendEntries, LoadLog). It
 // also keeps the latest snapshot (SaveSnapshot, LoadSnapshot; §7) and can
 // discard the prefix of the log that a snapshot covers (CompactLog,
-// LoadLogBase). A Node with a SnapshotThreshold does both (D027).
+// LoadLogBase). A Node with a SnapshotThreshold does both (D027). A snapshot
+// that did not come from this log can reach past it or disagree with it,
+// which is what InstallLogBase is for (D028).
 //
 // The stored log starts after its base: the index and term of the last
-// entry CompactLog discarded, both 0 until it has discarded one. The first
-// stored entry is the one at base index+1.
+// entry CompactLog or InstallLogBase discarded, both 0 until one of them has
+// discarded one. The first stored entry is the one at base index+1.
 //
 // A Node calls SaveState and AppendEntries with its mutex held, before it
 // replies to the RPC that changed the state, and only changes its in-memory
@@ -120,12 +122,29 @@ type Persister interface {
 	// must survive a crash of the process. A crash or an error leaves the
 	// log either as it was or compacted, never anything else, and an
 	// implementation that cannot tell which refuses every later
-	// AppendEntries and CompactLog. It does not look at the snapshot: the
-	// caller must first have saved one that covers index, since the
-	// discarded entries cannot be recovered (§7).
+	// AppendEntries, CompactLog and InstallLogBase. It does not look at the
+	// snapshot: the caller must first have saved one that covers index, since
+	// the discarded entries cannot be recovered (§7).
 	CompactLog(index int) error
-	// LoadLogBase returns the index and term of the last entry CompactLog
-	// discarded, or 0 and 0 if it has discarded none.
+	// InstallLogBase makes the stored log follow on from a snapshot whose
+	// last included entry is at index with term (§7, InstallSnapshot
+	// receiver rules 6 and 7), whether or not the log has that entry. The new
+	// base is (index, term). If the log has an entry at index with that term,
+	// the entries after it are kept, as CompactLog(index) keeps them.
+	// Otherwise the log ends before index or disagrees with the snapshot
+	// there, and every entry is discarded.
+	//
+	// An index below the base, or the base itself with its term, changes
+	// nothing. It is an error for index or term to be below 1, for term to
+	// differ from the base's at the base's index, and for term to be below
+	// the base's at a later index: a discarded entry was committed, and terms
+	// never decrease along a log. Durability, atomicity and failure are as
+	// for CompactLog, and so is the caller's duty to have saved the snapshot
+	// first.
+	InstallLogBase(index, term int) error
+	// LoadLogBase returns the index and term of the last entry CompactLog or
+	// InstallLogBase discarded up to, or 0 and 0 if neither has discarded
+	// any.
 	LoadLogBase() (index, term int, err error)
 
 	// SaveSnapshot replaces the stored snapshot with s, whose last included
@@ -221,6 +240,40 @@ func checkCompactIndex(index, base, n int) error {
 	if index < 0 || index > base+n {
 		return fmt.Errorf("raft: cannot compact the log up to index %d: the stored log has %d entries after index %d", index, n, base)
 	}
+	return nil
+}
+
+// afterInstall works out InstallLogBase(index, term) for a log that holds log
+// after (base, baseTerm). If changed is true the log's base becomes (index,
+// term) and its entries kept, which is a part of log; otherwise the log stays
+// as it is.
+func afterInstall(index, term, base, baseTerm int, log []LogEntry) (kept []LogEntry, changed bool, err error) {
+	switch {
+	case index < 1 || term < 1:
+		return nil, false, fmt.Errorf("raft: cannot install a log base at index %d, term %d: both must be at least 1", index, term)
+	case index == base && term != baseTerm, index > base && term < baseTerm:
+		return nil, false, fmt.Errorf("raft: cannot install a log base at index %d, term %d: the stored log starts after index %d, term %d",
+			index, term, base, baseTerm)
+	case index <= base:
+		return nil, false, nil
+	}
+	if n := index - base; n <= len(log) && log[n-1].Term == term {
+		return log[n:], true, nil
+	}
+	return nil, true, nil
+}
+
+// InstallLogBase implements Persister.
+func (p *MemoryPersister) InstallLogBase(index, term int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	kept, changed, err := afterInstall(index, term, p.base, p.baseTerm, p.log)
+	if err != nil || !changed {
+		return err
+	}
+	p.base, p.baseTerm = index, term
+	// A new array, so that the discarded entries can be freed.
+	p.log = append([]LogEntry(nil), kept...)
 	return nil
 }
 
@@ -365,8 +418,9 @@ func decodeState(b []byte) (PersistentState, error) {
 // The log is a file at the same path plus ".log", with one checksummed
 // record appended per AppendEntries call, so a call is atomic with
 // respect to a crash and a half-written last record is dropped when the log
-// is loaded (D017; the format is in logfile.go). CompactLog replaces the
-// whole file the way the state file is replaced (D026).
+// is loaded (D017; the format is in logfile.go). CompactLog and
+// InstallLogBase replace the whole file the way the state file is replaced
+// (D026).
 //
 // The snapshot is one record in the file at the same path plus ".snapshot",
 // replaced the way the state file is (D025; the format is in

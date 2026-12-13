@@ -321,9 +321,11 @@ func TestNewNodeRefusesSnapshotThatDoesNotFit(t *testing.T) {
 		want           string
 	}{
 		{"compacted log, no snapshot", Snapshot{}, 2, 1, []int{2}, "there is no snapshot"},
-		{"snapshot behind the base", snap(1, 1), 2, 1, []int{2}, "outside the log's"},
-		{"snapshot past the end", snap(4, 2), 2, 1, []int{2}, "outside the log's"},
-		{"term differs at an entry", snap(3, 1), 2, 1, []int{2}, "where the log has term 2"},
+		{"snapshot behind the base", snap(1, 1), 2, 1, []int{2}, "before the log's base 2"},
+		{"snapshot term above the stored term", snap(4, 4), 2, 1, []int{2}, "term 4, with stored term 3"},
+		{"snapshot without a term", snap(4, 0), 2, 1, []int{2}, "term 0, with stored term 3"},
+		{"snapshot term below the base's, at an entry", snap(3, 1), 2, 2, []int{2}, "below the term 2 of the log's base"},
+		{"snapshot term below the base's, past the end", snap(9, 1), 2, 2, []int{2}, "below the term 2 of the log's base"},
 		{"term differs at the base", snap(2, 2), 2, 1, []int{2}, "where the log has term 1"},
 		{"base without a term", snap(2, 1), 2, 0, []int{2}, "base index 2 has term 0"},
 		{"base term above the stored term", snap(2, 4), 2, 4, nil, "base index 2 has term 4"},
@@ -349,6 +351,148 @@ func TestNewNodeRefusesSnapshotThatDoesNotFit(t *testing.T) {
 		})
 	}
 }
+
+// installRecorder is a snapshotRecorder that also records the calls that
+// replace the log, and can make them fail.
+type installRecorder struct {
+	snapshotRecorder
+	failInstall bool
+}
+
+func (p *installRecorder) InstallLogBase(index, term int) error {
+	p.calls = append(p.calls, fmt.Sprintf("install %d %d", index, term))
+	if p.failInstall {
+		return errors.New("disk full")
+	}
+	return p.Persister.InstallLogBase(index, term)
+}
+
+// supersededLog fills p as a node leaves it that stopped after saving a
+// snapshot its log does not lead up to: in term 3, a log of entries with
+// terms 1, 1 and 2, compacted to base, and a snapshot ending at (index, term).
+func supersededLog(t *testing.T, p Persister, base, index, term int) {
+	t.Helper()
+	if err := p.SaveState(PersistentState{CurrentTerm: 3}); err != nil {
+		t.Fatal(err)
+	}
+	mustAppend(t, p, 1, entry(1, "a"), entry(1, "b"), entry(2, "c"))
+	state := (&recordingSM{indices: []int{index}, cmds: []string{"state"}}).Snapshot()
+	mustSaveSnapshot(t, p, Snapshot{LastIncludedIndex: index, LastIncludedTerm: term, Data: state})
+	mustCompact(t, p, base)
+}
+
+// TestNewNodeFinishesInstallingSnapshot checks that a snapshot the stored log
+// does not lead up to replaces that log, after being saved again, and that the
+// node then continues from it.
+func TestNewNodeFinishesInstallingSnapshot(t *testing.T) {
+	tests := []struct {
+		name              string
+		base, index, term int
+	}{
+		{"past the end of the log", 0, 7, 3},
+		{"just past the end of the log", 0, 4, 2},
+		{"past the end of a compacted log", 2, 7, 3},
+		{"other term at an entry", 0, 2, 2},
+		{"other term at the last entry, entries after the base", 1, 3, 3},
+	}
+	for _, pt := range snapshotPersisters {
+		for _, tt := range tests {
+			t.Run(pt.name+"/"+tt.name, func(t *testing.T) {
+				p, reopen := pt.new(t)
+				supersededLog(t, p, tt.base, tt.index, tt.term)
+
+				sm := &recordingSM{}
+				rec := &installRecorder{snapshotRecorder: snapshotRecorder{Persister: reopen()}}
+				cfg := restartCfg(rec)
+				cfg.StateMachine = sm
+				n, err := NewNode(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := []string{fmt.Sprintf("save %d", tt.index), fmt.Sprintf("install %d %d", tt.index, tt.term)}
+				if !slices.Equal(rec.calls, want) {
+					t.Errorf("persister calls = %v, want %v", rec.calls, want)
+				}
+				if indices, _ := sm.applied(); !slices.Equal(indices, []int{tt.index}) {
+					t.Errorf("restored indices = %v, want the snapshot's %d", indices, tt.index)
+				}
+				if s := n.Status(); s.LastApplied != tt.index || s.CommitIndex != tt.index ||
+					s.LastLogIndex != tt.index || s.LastLogTerm != tt.term {
+					t.Errorf("Status = %+v, want everything at index %d, term %d", s, tt.index, tt.term)
+				}
+				checkStoredEqualsLogAfterBase(t, n)
+				checkLog(t, reopen(), tt.index, tt.term)
+
+				// A leader goes on from the snapshot.
+				next := entry(3, "next")
+				reply := n.HandleAppendEntries(AppendEntriesArgs{
+					Term: 3, LeaderID: cfg.Peers[0], PrevLogIndex: tt.index, PrevLogTerm: tt.term,
+					Entries: []LogEntry{next},
+				})
+				if !reply.Success {
+					t.Fatalf("AppendEntries after the snapshot = %+v, want success", reply)
+				}
+				checkStoredEqualsLogAfterBase(t, n)
+
+				// Another restart finds a log that fits the snapshot.
+				rec = &installRecorder{snapshotRecorder: snapshotRecorder{Persister: reopen()}}
+				cfg = restartCfg(rec)
+				cfg.StateMachine = &recordingSM{}
+				if _, err := NewNode(cfg); err != nil {
+					t.Fatal(err)
+				}
+				if len(rec.calls) != 0 {
+					t.Errorf("persister calls at the next restart = %v, want none", rec.calls)
+				}
+				checkLog(t, reopen(), tt.index, tt.term, next)
+			})
+		}
+	}
+}
+
+// TestNewNodeKeepsLogWhenInstallingFails checks that nothing is discarded
+// unless the state machine accepts the snapshot and it has been saved again,
+// and that NewNode fails if the log cannot be replaced.
+func TestNewNodeKeepsLogWhenInstallingFails(t *testing.T) {
+	tests := []struct {
+		name  string
+		fail  func(*installRecorder, *Config)
+		calls []string
+		want  string
+	}{
+		{"state machine refuses", func(_ *installRecorder, cfg *Config) {
+			cfg.StateMachine = refusingSM{&recordingSM{}}
+		}, nil, "restoring the snapshot"},
+		{"save fails", func(p *installRecorder, _ *Config) {
+			p.failSave = true
+		}, []string{"save 7"}, "saving the loaded snapshot again"},
+		{"replacing the log fails", func(p *installRecorder, _ *Config) {
+			p.failInstall = true
+		}, []string{"save 7", "install 7 3"}, "replacing the log"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &MemoryPersister{}
+			supersededLog(t, p, 0, 7, 3)
+			rec := &installRecorder{snapshotRecorder: snapshotRecorder{Persister: p}}
+			cfg := restartCfg(rec)
+			cfg.StateMachine = &recordingSM{}
+			tt.fail(rec, &cfg)
+			if n, err := NewNode(cfg); n != nil || err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("NewNode = (%v, %v), want nil node and an error containing %q", n, err, tt.want)
+			}
+			if !slices.Equal(rec.calls, tt.calls) {
+				t.Errorf("persister calls = %v, want %v", rec.calls, tt.calls)
+			}
+			checkLog(t, p, 0, 0, entry(1, "a"), entry(1, "b"), entry(2, "c"))
+		})
+	}
+}
+
+// refusingSM is a state machine that refuses every snapshot.
+type refusingSM struct{ *recordingSM }
+
+func (refusingSM) Restore([]byte) error { return errors.New("not a snapshot") }
 
 // TestAppliedTermSurvivesCompaction checks that the terms of discarded
 // entries are still known, so WaitApplied can tell a proposed entry from a

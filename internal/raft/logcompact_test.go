@@ -7,13 +7,14 @@ import (
 	"fmt"
 	"hash/crc32"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// Tests of log compaction in the Persisters (DECISIONS.md D026): what
-// CompactLog keeps, how the log behaves after it, and the file FilePersister
-// writes for it.
+// Tests of log compaction in the Persisters (DECISIONS.md D026, D028): what
+// CompactLog and InstallLogBase keep, how the log behaves after them, and the
+// file FilePersister writes for it.
 
 func mustCompact(t *testing.T, p Persister, index int) {
 	t.Helper()
@@ -96,6 +97,112 @@ func TestPersisterCompactLog(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPersisterInstallLogBase checks what InstallLogBase keeps of a log, on
+// both Persisters and as a restarted process reads it.
+func TestPersisterInstallLogBase(t *testing.T) {
+	a, b, c, d := entry(1, "a"), entry(2, "b"), entry(2, "c"), entry(3, "d")
+	// Each case starts from entries a to d, indices 1 to 4, compacted to
+	// compact.
+	tests := []struct {
+		name           string
+		compact        int
+		index, term    int
+		base, baseTerm int
+		want           []LogEntry
+		fails          bool
+	}{
+		{name: "entry with the term keeps what follows", index: 2, term: 2, base: 2, baseTerm: 2, want: []LogEntry{c, d}},
+		{name: "last entry", index: 4, term: 3, base: 4, baseTerm: 3},
+		{name: "other term discards what follows too", index: 2, term: 3, base: 2, baseTerm: 3},
+		{name: "lower term discards what follows too", index: 4, term: 2, base: 4, baseTerm: 2},
+		{name: "past the end", index: 5, term: 3, base: 5, baseTerm: 3},
+		{name: "far past the end", index: 90, term: 7, base: 90, baseTerm: 7},
+		{name: "past the end with a term below the last entry's", index: 9, term: 2, base: 9, baseTerm: 2},
+		{name: "compacted log, entry with the term", compact: 2, index: 3, term: 2, base: 3, baseTerm: 2, want: []LogEntry{d}},
+		{name: "compacted log, past the end", compact: 2, index: 6, term: 4, base: 6, baseTerm: 4},
+		{name: "the base itself", compact: 2, index: 2, term: 2, base: 2, baseTerm: 2, want: []LogEntry{c, d}},
+		{name: "below the base", compact: 2, index: 1, term: 1, base: 2, baseTerm: 2, want: []LogEntry{c, d}},
+		{name: "other term at the base", compact: 2, index: 2, term: 3, base: 2, baseTerm: 2, want: []LogEntry{c, d}, fails: true},
+		{name: "term below the base's after it", compact: 2, index: 3, term: 1, base: 2, baseTerm: 2, want: []LogEntry{c, d}, fails: true},
+		{name: "index 0", index: 0, term: 1, want: []LogEntry{a, b, c, d}, fails: true},
+		{name: "term 0", index: 5, term: 0, want: []LogEntry{a, b, c, d}, fails: true},
+	}
+	for _, pt := range snapshotPersisters {
+		for _, tt := range tests {
+			t.Run(pt.name+"/"+tt.name, func(t *testing.T) {
+				p, reopen := pt.new(t)
+				mustAppend(t, p, 1, a, b, c, d)
+				mustCompact(t, p, tt.compact)
+
+				if err := p.InstallLogBase(tt.index, tt.term); (err != nil) != tt.fails {
+					t.Fatalf("InstallLogBase(%d, %d) = %v, want failure %t", tt.index, tt.term, err, tt.fails)
+				}
+				checkLog(t, p, tt.base, tt.baseTerm, tt.want...)
+
+				// The log goes on from where it now ends.
+				next := entry(8, "next")
+				end := tt.base + len(tt.want)
+				if err := p.AppendEntries(end+2, []LogEntry{next}); err == nil {
+					t.Errorf("AppendEntries(%d) succeeded, leaving a gap", end+2)
+				}
+				mustAppend(t, p, end+1, next)
+				checkLog(t, reopen(), tt.base, tt.baseTerm, append(slices.Clone(tt.want), next)...)
+			})
+		}
+		t.Run(pt.name+"/empty log", func(t *testing.T) {
+			p, reopen := pt.new(t)
+			if err := p.InstallLogBase(5, 2); err != nil {
+				t.Fatal(err)
+			}
+			checkLog(t, reopen(), 5, 2)
+			mustAppend(t, p, 6, a)
+			checkLog(t, reopen(), 5, 2, a)
+		})
+	}
+}
+
+// TestFilePersisterFailedInstall: a failure before the rename leaves the log
+// as it was, and one after it, when the rename may not be durable, stops all
+// further writes.
+func TestFilePersisterFailedInstall(t *testing.T) {
+	path := statePath(t)
+	p := NewFilePersister(path)
+	a, b, c := entry(1, "a"), entry(1, "b"), entry(2, "c")
+	mustAppend(t, p, 1, a, b)
+
+	// A directory where the temporary file goes cannot be opened for writing.
+	if err := os.Mkdir(path+".log.tmp", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.InstallLogBase(5, 2); err == nil {
+		t.Fatal("InstallLogBase succeeded without a temporary file")
+	}
+	checkLog(t, NewFilePersister(path), 0, 0, a, b)
+	mustAppend(t, p, 3, c)
+	checkLog(t, NewFilePersister(path), 0, 0, a, b, c)
+	if err := os.Remove(path + ".log.tmp"); err != nil {
+		t.Fatal(err)
+	}
+
+	failure := errors.New("fsync failed")
+	p.syncDir = func(string) error { return failure }
+	if err := p.InstallLogBase(5, 2); !errors.Is(err, errRenameNotSynced) || !errors.Is(err, failure) {
+		t.Fatalf("InstallLogBase error = %v, want errRenameNotSynced wrapping the fsync error", err)
+	}
+	p.syncDir = syncDir
+	for what, err := range map[string]error{
+		"AppendEntries":  p.AppendEntries(6, []LogEntry{c}),
+		"CompactLog":     p.CompactLog(5),
+		"InstallLogBase": p.InstallLogBase(9, 2),
+	} {
+		if !errors.Is(err, failure) {
+			t.Errorf("%s after the failure = %v, want the failure", what, err)
+		}
+	}
+	// A restart reads whichever file is there, here the new one.
+	checkLog(t, NewFilePersister(path), 5, 2)
 }
 
 // TestCompactedLogLayout pins the bytes of a compacted log file.

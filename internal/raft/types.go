@@ -122,7 +122,7 @@ type AppendEntriesArgs struct {
 	// the cluster has stored, or 0 if it does not know one. It is not in
 	// Figure 2: a node discards no entry above it, since it might be elected
 	// leader and have to send that entry to a node that lacks it, and there
-	// is no InstallSnapshot yet (§7, DECISIONS.md D027).
+	// does not send InstallSnapshot yet (§7, DECISIONS.md D027).
 	StoredOnAll int
 }
 
@@ -133,5 +133,32 @@ type AppendEntriesReply struct {
 	Term int
 	// Success is true if the follower contained an entry matching
 	// PrevLogIndex and PrevLogTerm, and so now holds Entries after it.
+	Success bool
+}
+
+// InstallSnapshotArgs are the arguments of the InstallSnapshot RPC, by which
+// a leader hands a follower the state in place of log entries it has
+// discarded (Figure 13, §7). The snapshot travels whole, so the paper's
+// offset and done fields are not here (DECISIONS.md D029).
+type InstallSnapshotArgs struct {
+	// Term is the leader's term.
+	Term int
+	// LeaderID lets followers redirect clients to the leader.
+	LeaderID string
+	// Snapshot is the state and the index and term of the last entry it
+	// includes (lastIncludedIndex, lastIncludedTerm and data in Figure 13).
+	Snapshot Snapshot
+}
+
+// InstallSnapshotReply is the result of the InstallSnapshot RPC.
+type InstallSnapshotReply struct {
+	// Term is the receiver's currentTerm, for the leader to update itself
+	// if it is behind.
+	Term int
+	// Success is true if the receiver now agrees with the leader's log
+	// through the snapshot's last included index, whether it installed the
+	// snapshot or already had those entries. It is not in Figure 13: a
+	// receiver that could not save the snapshot has to be told apart from
+	// one that did, or the leader would count entries it does not hold.
 	Success bool
 }

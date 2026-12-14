@@ -27,6 +27,10 @@ func (nopTransport) AppendEntries(context.Context, string, AppendEntriesArgs) (A
 	return AppendEntriesReply{}, nil
 }
 
+func (nopTransport) InstallSnapshot(context.Context, string, InstallSnapshotArgs) (InstallSnapshotReply, error) {
+	return InstallSnapshotReply{}, nil
+}
+
 type nopStateMachine struct{}
 
 func (nopStateMachine) Apply(int, []byte)    {}

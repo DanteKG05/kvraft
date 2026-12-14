@@ -46,6 +46,11 @@ func (s *scriptedTransport) AppendEntries(ctx context.Context, peer string, args
 	return s.appendEntries(ctx, peer, args)
 }
 
+// InstallSnapshot fails: no leader sends one yet.
+func (s *scriptedTransport) InstallSnapshot(context.Context, string, InstallSnapshotArgs) (InstallSnapshotReply, error) {
+	return InstallSnapshotReply{}, errors.New("unreachable")
+}
+
 // appendEntriesSent returns a copy of every AppendEntriesArgs sent so far:
 // heartbeats, replication and back-off retries alike.
 func (s *scriptedTransport) appendEntriesSent() []AppendEntriesArgs {

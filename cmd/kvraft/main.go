@@ -169,6 +169,11 @@ func (noPeers) AppendEntries(context.Context, string, raft.AppendEntriesArgs) (r
 	return raft.AppendEntriesReply{}, errNoPeers
 }
 
+// InstallSnapshot returns errNoPeers.
+func (noPeers) InstallSnapshot(context.Context, string, raft.InstallSnapshotArgs) (raft.InstallSnapshotReply, error) {
+	return raft.InstallSnapshotReply{}, errNoPeers
+}
+
 // commitTimeout is how long a request waits for its log entry, a write's
 // command or a read's barrier, to be committed and applied before the client
 // gets a 504.

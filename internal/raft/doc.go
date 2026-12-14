@@ -46,7 +46,9 @@
 // SnapshotThreshold, every node also saves a snapshot of its state machine
 // every so many entries and discards the log entries it covers that every
 // node has, and a restarted node resumes from the snapshot (§7, DECISIONS.md
-// D027). Stop
+// D027). A follower that receives a leader's snapshot through
+// InstallSnapshot replaces its log and state with it, unless it already has
+// the entries it covers; no leader sends one yet (§7, D029). Stop
 // disarms the timers, stops the apply loop and waits for the node's
 // outstanding RPCs (DECISIONS.md D009, D010, D012).
 package raft

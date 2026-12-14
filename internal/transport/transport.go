@@ -21,12 +21,13 @@ import (
 )
 
 // Handler is the receiving side of the Raft RPCs: the code that runs on a
-// node when a RequestVote or AppendEntries arrives. *raft.Node satisfies
-// it, with every Figure 2 receiver rule.
+// node when a RequestVote, AppendEntries or InstallSnapshot arrives.
+// *raft.Node satisfies it, with every receiver rule of Figures 2 and 13.
 //
-// Handlers may be called concurrently from many goroutines and must not
-// block for long: the in-memory Network calls them on the sender's
-// goroutine.
+// Handlers may be called concurrently from many goroutines and should not
+// block for longer than the work takes: the in-memory Network calls them on
+// the sender's goroutine. Installing a snapshot takes time in proportion to
+// its size.
 type Handler interface {
 	// HandleRequestVote runs the RequestVote receiver rules (Figure 2,
 	// §5.2, §5.4.1) and returns the reply to send back.
@@ -34,6 +35,9 @@ type Handler interface {
 	// HandleAppendEntries runs the AppendEntries receiver rules (Figure 2,
 	// §5.3) and returns the reply to send back.
 	HandleAppendEntries(args raft.AppendEntriesArgs) raft.AppendEntriesReply
+	// HandleInstallSnapshot runs the InstallSnapshot receiver rules (Figure
+	// 13, §7) and returns the reply to send back.
+	HandleInstallSnapshot(args raft.InstallSnapshotArgs) raft.InstallSnapshotReply
 }
 
 // Errors returned by Transport implementations in this package. They are

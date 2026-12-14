@@ -19,11 +19,12 @@ var (
 	// on any node, because only a committed entry is ever applied and the
 	// proposed one was overwritten before it committed.
 	ErrEntryReplaced = errors.New("raft: entry was replaced by another leader's before it committed")
-	// ErrEntryCompacted is returned by WaitApplied when the entry had been
-	// discarded before the node was built, so the node cannot tell whether
-	// the entry at that index is the proposed one. Like a timeout, it leaves
-	// the outcome unknown. A caller that passes what Propose returned on this
-	// node never sees it (DECISIONS.md D027).
+	// ErrEntryCompacted is returned by WaitApplied when the node cannot tell
+	// whether the entry at that index is the proposed one: it had been
+	// discarded before the node was built, or a snapshot from a later leader
+	// covered the index before the node learned what was committed there.
+	// Like a timeout, it leaves the outcome unknown (DECISIONS.md D027,
+	// D029).
 	ErrEntryCompacted = errors.New("raft: entry was compacted before its outcome could be checked")
 	// ErrStopped is returned by WaitApplied when the node is stopped
 	// before the entry has been applied.
@@ -49,16 +50,11 @@ func (n *Node) setCommitIndex(index int) {
 // and in log order, until the node is stopped. Start runs it on its own
 // goroutine, counted in applyWG.
 //
-// It is the only code that writes lastApplied, so there is no second
-// applier to race with, and an index is applied exactly once. It calls
-// StateMachine.Apply without holding n.mu: Apply may take as long as it
-// likes, and the node keeps answering RPCs and replicating meanwhile. The
-// entry cannot change under it, because a committed entry is never
-// deleted (D011). lastApplied rises only after Apply returns, so
-// Status.LastApplied and WaitApplied never claim an entry whose effects
-// are not yet visible. It is also the only code that takes snapshots, between
-// two entries, so the state it saves is that of exactly lastApplied
-// (snapshot.go).
+// It is the only caller of StateMachine.Apply, so an index is applied at
+// most once; the entries a received snapshot covers are not applied at all,
+// their effect arrives through Restore (installsnapshot.go). lastApplied
+// rises only after the state holds the entry, so Status.LastApplied and
+// WaitApplied never claim an entry whose effects are not yet visible.
 func (n *Node) applyLoop() {
 	defer n.applyWG.Done()
 	for {
@@ -73,22 +69,44 @@ func (n *Node) applyLoop() {
 			<-wake // Stop also closes it, and the check above then returns
 			continue
 		}
-		index := n.lastApplied + 1
-		// index <= commitIndex <= lastLogIndex, and index > lastApplied >=
-		// baseIndex, so the entry is in the log.
-		command := n.commandAt(index)
 		n.mu.Unlock()
-
-		n.sm.Apply(index, command)
-
-		n.mu.Lock()
-		n.lastApplied = index
-		n.notifyProgress()
-		term, role := n.currentTerm, n.role
-		n.mu.Unlock()
-		n.logger.Debug("applied entry", "term", term, "role", role.String(), "index", index)
-		n.maybeSnapshot(index)
+		n.applyNext()
 	}
+}
+
+// applyNext applies the entry after lastApplied, if it is committed, and
+// takes a snapshot if one is due. It holds smMu throughout, so no snapshot
+// is installed between choosing the entry and applying it, and the state
+// that is saved is that of exactly the entry's index. It calls
+// StateMachine.Apply without holding n.mu: Apply may take as long as it
+// likes, and the node keeps answering RPCs and replicating meanwhile
+// (except InstallSnapshot, which waits). The entry cannot change under it,
+// because a committed entry is never deleted (D011).
+func (n *Node) applyNext() {
+	n.smMu.Lock()
+	defer n.smMu.Unlock()
+
+	n.mu.Lock()
+	// An installation may have moved lastApplied since the loop looked.
+	if n.stopped || n.lastApplied >= n.commitIndex {
+		n.mu.Unlock()
+		return
+	}
+	index := n.lastApplied + 1
+	// index <= commitIndex <= lastLogIndex, and index > lastApplied >=
+	// baseIndex, so the entry is in the log.
+	command := n.commandAt(index)
+	n.mu.Unlock()
+
+	n.sm.Apply(index, command)
+
+	n.mu.Lock()
+	n.lastApplied = index
+	n.notifyProgress()
+	term, role := n.currentTerm, n.role
+	n.mu.Unlock()
+	n.logger.Debug("applied entry", "term", term, "role", role.String(), "index", index)
+	n.maybeSnapshot(index)
 }
 
 // WaitApplied blocks until the entry that Propose placed at index with
@@ -108,8 +126,8 @@ func (n *Node) applyLoop() {
 // both cases the outcome is unknown: the entry may still commit later. A
 // deposed leader cannot know sooner whether its entry survives, since it
 // commits if the new leader happens to have it. It returns
-// ErrEntryCompacted if the entry was discarded before this node was built,
-// so its term is not known here; the outcome is unknown then too.
+// ErrEntryCompacted if it does not know the term of the entry that was
+// committed at index (see the error); the outcome is unknown then too.
 //
 // index and term must be what Propose returned on this node (so index is
 // at least 1). WaitApplied is safe for concurrent use.

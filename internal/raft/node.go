@@ -13,7 +13,8 @@ import (
 // Node is one member of a Raft cluster. It holds the state listed in
 // Figure 2 of the paper. The RequestVote receiver is in requestvote.go,
 // the election timer and candidate side in election.go, the AppendEntries
-// receiver (including its log rules) in appendentries.go, the leader's
+// receiver (including its log rules) in appendentries.go, the
+// InstallSnapshot receiver in installsnapshot.go, the leader's
 // heartbeat timer in heartbeat.go, and the leader side of log replication
 // (Propose, nextIndex, matchIndex, advancing commitIndex) in
 // replication.go. The apply loop, which feeds committed entries to the
@@ -51,6 +52,14 @@ type Node struct {
 	// Stop. It is separate from wg because WaitForRPCs waits for wg, and
 	// the apply loop only ends when the node is stopped.
 	applyWG sync.WaitGroup
+
+	// smMu is held by whoever is using the state machine or saving a
+	// snapshot: the apply loop, over one entry's Apply and the snapshot that
+	// may follow it, and the InstallSnapshot receiver, over an
+	// installation. That keeps Apply, Snapshot and Restore from running at
+	// once, and saves of the snapshot in order. It is locked before mu,
+	// never while holding it.
+	smMu sync.Mutex
 
 	mu sync.Mutex
 
@@ -111,9 +120,10 @@ type Node struct {
 	// to be on stable storage before responding to RPCs. currentTerm and
 	// votedFor are saved through persister (see setTermAndVote) and only
 	// change here once the save succeeded, so they always equal the last
-	// saved PersistentState. The log is saved through persister.AppendEntries
-	// before n.log changes (Propose, mergeEntries, compactLog), so n.log[1:]
-	// always equals the stored log after its base (D016, D027).
+	// saved PersistentState. The log is changed in the persister before
+	// n.log changes (Propose, mergeEntries, compactLog, install), so
+	// n.log[1:] always equals the stored log after its base (D016, D027,
+	// D029).
 
 	// currentTerm is the latest term this node has seen, starting at 0 and
 	// increasing monotonically.
@@ -147,12 +157,14 @@ type Node struct {
 	baseIndex int
 	// discarded keeps the terms of the entries removed from log since the
 	// node was built, so that WaitApplied can still say whether an entry it
-	// waited for is the proposed one (logindex.go).
+	// waited for is the proposed one, and marks the indices a received
+	// snapshot covered without the node knowing their terms (logindex.go).
 	discarded []termRun
 
 	// Snapshots (§7, snapshot.go). snapshotThreshold is
 	// Config.SnapshotThreshold. lastSnapshot is the index at which the node
-	// last tried to save a snapshot, or that of the one it started from.
+	// last tried to save a snapshot of its own, or that of the last one it
+	// started from or saved for the leader.
 	// storedOnAll is the highest index this node knows every member has
 	// stored; it never decreases, and is 0 again after a restart.
 	snapshotThreshold int

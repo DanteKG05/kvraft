@@ -1,9 +1,6 @@
 package raft
 
-import (
-	"fmt"
-	"slices"
-)
+import "fmt"
 
 // HandleAppendEntries runs the AppendEntries receiver rules from Figure 2
 // and returns the reply to send back to the leader. The comments in the
@@ -76,54 +73,10 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 		return AppendEntriesReply{Term: n.currentTerm}
 	}
 
-	// Receiver rule 1 (§5.1): the sender is a deposed leader. Telling it
-	// our term makes it step down.
-	if args.Term < n.currentTerm {
-		n.logger.Debug("rejecting AppendEntries: stale term",
-			"term", n.currentTerm, "role", n.role.String(),
-			"leader", args.LeaderID, "args_term", args.Term)
+	// Receiver rule 1 and the rules about who leads this term.
+	if !n.acceptLeader("AppendEntries", args.LeaderID, args.Term) {
 		return AppendEntriesReply{Term: n.currentTerm}
 	}
-
-	// All Servers (§5.1): adopt a newer term, with no vote cast in it yet.
-	// In the same term the vote stays as it is.
-	votedFor := n.votedFor
-	if args.Term > n.currentTerm {
-		votedFor = ""
-	}
-	if err := n.updateTermAndVote(args.Term, votedFor, "leader", args.LeaderID); err != nil {
-		n.logger.Error("rejecting AppendEntries: could not persist term",
-			"term", n.currentTerm, "role", n.role.String(),
-			"leader", args.LeaderID, "args_term", args.Term, "err", err)
-		return AppendEntriesReply{Term: n.currentTerm}
-	}
-
-	// From here on args.Term == n.currentTerm, so the sender is the leader
-	// of this node's current term.
-	switch n.role {
-	case Leader:
-		// Election Safety (§5.2) allows one leader per term, and this node
-		// is it. Another leader of the same term means a bug elsewhere;
-		// refuse rather than follow it.
-		n.logger.Error("rejecting AppendEntries from a second leader of this term",
-			"term", n.currentTerm, "role", n.role.String(), "leader", args.LeaderID)
-		return AppendEntriesReply{Term: n.currentTerm}
-	case Candidate:
-		// Candidates (§5.2): "If AppendEntries RPC received from new
-		// leader: convert to follower."
-		n.becomeFollower()
-		n.logger.Info("following the leader of this term",
-			"term", n.currentTerm, "role", n.role.String(), "leader", args.LeaderID)
-	}
-
-	n.leaderID = args.LeaderID
-
-	// Followers (Figure 2): the leader of the current term is alive, so do
-	// not start an election. This happens before the log check below: a
-	// follower whose log does not match is still hearing from a live
-	// leader, which will repair the log by stepping nextIndex back
-	// (replication.go).
-	n.resetElectionTimer()
 
 	// Receiver rule 2 (§5.3): the entries can only follow on from an entry
 	// both logs share. The sentinel stands for the entry at baseIndex, so
@@ -250,15 +203,10 @@ func (n *Node) mergeEntries(prevIndex int, entries []LogEntry) error {
 // in this cluster, or "" if it can. See HandleAppendEntries for the rules.
 // The caller must hold n.mu.
 func (n *Node) malformedAppendEntries(args AppendEntriesArgs) string {
+	if reason := n.malformedLeader(args.LeaderID, args.Term); reason != "" {
+		return reason
+	}
 	switch {
-	case args.LeaderID == "":
-		// Also caught by the next case, since NewNode rejects an empty
-		// peer ID; kept for the clearer log reason.
-		return "empty leader ID"
-	case !slices.Contains(n.peers, args.LeaderID):
-		return "leader is not a peer"
-	case args.Term < 1:
-		return "term below 1"
 	case args.PrevLogIndex < 0:
 		return "negative prev log index"
 	case args.LeaderCommit < 0:

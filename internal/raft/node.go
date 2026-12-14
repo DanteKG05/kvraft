@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 )
@@ -13,13 +14,15 @@ import (
 // Node is one member of a Raft cluster. It holds the state listed in
 // Figure 2 of the paper. The RequestVote receiver is in requestvote.go,
 // the election timer and candidate side in election.go, the AppendEntries
-// receiver (including its log rules) in appendentries.go, the leader's
+// receiver (including its log rules) in appendentries.go, the
+// InstallSnapshot receiver in installsnapshot.go, the leader's
 // heartbeat timer in heartbeat.go, and the leader side of log replication
 // (Propose, nextIndex, matchIndex, advancing commitIndex) in
 // replication.go. The apply loop, which feeds committed entries to the
 // state machine, and WaitApplied are in apply.go; ReadBarrier, which makes
 // reads linearizable, is in read.go. The helpers that change
-// term and vote are at the end of this file.
+// term and vote, and the rules the leader's two RPCs share (acceptLeader),
+// are at the end of this file.
 //
 // All fields below mu are guarded by mu.
 type Node struct {
@@ -51,6 +54,14 @@ type Node struct {
 	// Stop. It is separate from wg because WaitForRPCs waits for wg, and
 	// the apply loop only ends when the node is stopped.
 	applyWG sync.WaitGroup
+
+	// smMu is held by whoever is using the state machine or saving a
+	// snapshot: the apply loop, over one entry's Apply and the snapshot that
+	// may follow it, and the InstallSnapshot receiver, over an
+	// installation. That keeps Apply, Snapshot and Restore from running at
+	// once, and saves of the snapshot in order. It is locked before mu,
+	// never while holding it.
+	smMu sync.Mutex
 
 	mu sync.Mutex
 
@@ -111,9 +122,10 @@ type Node struct {
 	// to be on stable storage before responding to RPCs. currentTerm and
 	// votedFor are saved through persister (see setTermAndVote) and only
 	// change here once the save succeeded, so they always equal the last
-	// saved PersistentState. The log is saved through persister.AppendEntries
-	// before n.log changes (Propose, mergeEntries, compactLog), so n.log[1:]
-	// always equals the stored log after its base (D016, D027).
+	// saved PersistentState. The log is changed in the persister before
+	// n.log changes (Propose, mergeEntries, compactLog, installSnapshot), so
+	// n.log[1:] always equals the stored log after its base (D016, D027,
+	// D029).
 
 	// currentTerm is the latest term this node has seen, starting at 0 and
 	// increasing monotonically.
@@ -147,12 +159,14 @@ type Node struct {
 	baseIndex int
 	// discarded keeps the terms of the entries removed from log since the
 	// node was built, so that WaitApplied can still say whether an entry it
-	// waited for is the proposed one (logindex.go).
+	// waited for is the proposed one, and marks the indices a received
+	// snapshot covered without the node knowing their terms (logindex.go).
 	discarded []termRun
 
 	// Snapshots (§7, snapshot.go). snapshotThreshold is
 	// Config.SnapshotThreshold. lastSnapshot is the index at which the node
-	// last tried to save a snapshot, or that of the one it started from.
+	// last tried to save a snapshot of its own, or that of the last one it
+	// started from or saved for the leader.
 	// storedOnAll is the highest index this node knows every member has
 	// stored; it never decreases, and is 0 again after a restart.
 	snapshotThreshold int
@@ -591,4 +605,87 @@ func (n *Node) updateTermAndVote(term int, votedFor string, attrs ...any) error 
 		}, attrs...)...)
 	}
 	return nil
+}
+
+// malformedLeader returns why an RPC naming leaderID as the leader of term
+// cannot come from a real leader in this cluster, or "" if it can. The
+// caller must hold n.mu.
+func (n *Node) malformedLeader(leaderID string, term int) string {
+	switch {
+	case leaderID == "":
+		// Also caught by the next case, since NewNode rejects an empty
+		// peer ID; kept for the clearer log reason.
+		return "empty leader ID"
+	case !slices.Contains(n.peers, leaderID):
+		return "leader is not a peer"
+	case term < 1:
+		return "term below 1"
+	}
+	return ""
+}
+
+// acceptLeader runs what AppendEntries and InstallSnapshot share: the rules
+// for an RPC from leaderID as the leader of term. It reports whether the
+// sender is the leader of the node's current term; if not, the caller rejects
+// the request. rpc names the request in log lines. The request must have
+// passed malformedLeader, and the caller must hold n.mu.
+//
+//   - Receiver rule 1: reject if term < currentTerm (§5.1).
+//   - All Servers: if term > currentTerm, adopt it, saving it first, forget
+//     the vote cast in the old term, and become a follower (§5.1). If the
+//     save fails, reject.
+//   - Candidates: an RPC from a leader of the candidate's own term means
+//     that leader won; the candidate becomes a follower (§5.2).
+//   - Followers: an RPC from the current leader resets the election timer
+//     (§5.2).
+func (n *Node) acceptLeader(rpc, leaderID string, term int) bool {
+	// Receiver rule 1 (§5.1): the sender is a deposed leader. Telling it
+	// our term makes it step down.
+	if term < n.currentTerm {
+		n.logger.Debug("rejecting leader RPC: stale term",
+			"rpc", rpc, "term", n.currentTerm, "role", n.role.String(),
+			"leader", leaderID, "args_term", term)
+		return false
+	}
+
+	// All Servers (§5.1): adopt a newer term, with no vote cast in it yet.
+	// In the same term the vote stays as it is.
+	votedFor := n.votedFor
+	if term > n.currentTerm {
+		votedFor = ""
+	}
+	if err := n.updateTermAndVote(term, votedFor, "leader", leaderID); err != nil {
+		n.logger.Error("rejecting leader RPC: could not persist term",
+			"rpc", rpc, "term", n.currentTerm, "role", n.role.String(),
+			"leader", leaderID, "args_term", term, "err", err)
+		return false
+	}
+
+	// From here on term == n.currentTerm, so the sender is the leader of
+	// this node's current term.
+	switch n.role {
+	case Leader:
+		// Election Safety (§5.2) allows one leader per term, and this node
+		// is it. Another leader of the same term means a bug elsewhere;
+		// refuse rather than follow it.
+		n.logger.Error("rejecting leader RPC from a second leader of this term",
+			"rpc", rpc, "term", n.currentTerm, "role", n.role.String(), "leader", leaderID)
+		return false
+	case Candidate:
+		// Candidates (§5.2): "If AppendEntries RPC received from new
+		// leader: convert to follower."
+		n.becomeFollower()
+		n.logger.Info("following the leader of this term",
+			"term", n.currentTerm, "role", n.role.String(), "leader", leaderID)
+	}
+
+	n.leaderID = leaderID
+
+	// Followers (Figure 2): the leader of the current term is alive, so do
+	// not start an election. This happens before the caller looks at its
+	// log: a follower whose log does not match is still hearing from a live
+	// leader, which will repair the log by stepping nextIndex back
+	// (replication.go).
+	n.resetElectionTimer()
+	return true
 }

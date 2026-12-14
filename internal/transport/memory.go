@@ -221,7 +221,18 @@ func (e *Endpoint) AppendEntries(ctx context.Context, peer string, args raft.App
 	})
 }
 
-// call is the delivery path shared by both RPCs. handle invokes the right
+// InstallSnapshot delivers a deep copy of args to peer's
+// HandleInstallSnapshot (§7). As for AppendEntries, the copy is taken before
+// any delay, so the receiver never shares the snapshot's Data with the
+// sender.
+func (e *Endpoint) InstallSnapshot(ctx context.Context, peer string, args raft.InstallSnapshotArgs) (raft.InstallSnapshotReply, error) {
+	args.Snapshot.Data = bytes.Clone(args.Snapshot.Data)
+	return call(ctx, e, peer, func(h Handler) raft.InstallSnapshotReply {
+		return h.HandleInstallSnapshot(args)
+	})
+}
+
+// call is the delivery path shared by the RPCs. handle invokes the right
 // Handler method; Reply is the RPC's reply type.
 //
 // The link is checked when the request is delivered and again when the

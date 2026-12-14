@@ -191,10 +191,10 @@ func (n *Node) handleAppendEntriesReply(peer string, args AppendEntriesArgs, rep
 	// matchIndex+1 matters only for a follower that refuses to delete a
 	// committed entry (D011): it stops the leader from probing below what
 	// the peer already holds. baseIndex+1 is the lowest nextIndex this log
-	// can serve. Every peer has the entry at baseIndex (D027), so a refusal
-	// there is not a mismatch (a follower that could not save the entries
-	// answers the same way), and stepping further would end the requests to
-	// this peer, heartbeats included.
+	// can serve, and stepping further would end the requests to this peer,
+	// heartbeats included. A peer refusing there either could not save the
+	// entries, or lacks the base itself, which only a base set by a received
+	// snapshot allows (D028): it needs a snapshot (#83).
 	next := max(args.PrevLogIndex, n.matchIndex[peer]+1, n.baseIndex+1)
 	if next == n.nextIndex[peer] {
 		return

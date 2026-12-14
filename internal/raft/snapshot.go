@@ -6,9 +6,9 @@ package raft
 //
 // The order is what makes it safe: the snapshot is saved first, and only then
 // are entries it covers discarded, so a crash in between leaves a snapshot
-// that overlaps the log, which NewNode accepts. The apply loop is the only
-// caller, so snapshots are saved one at a time and in index order, and it
-// applies nothing while it encodes and saves one.
+// that overlaps the log, which NewNode accepts. Snapshots are also received
+// from a leader (installsnapshot.go). Both are saved with smMu held, so one
+// at a time, and neither replaces a newer one with an older one.
 
 // maybeSnapshot saves a snapshot of the state machine and compacts the log if
 // snapshotThreshold entries have been applied since the last attempt. index
@@ -19,8 +19,9 @@ package raft
 // FilePersister which cannot tell whether a compaction is durable refuses
 // every later write (D026).
 //
-// It must be called without n.mu: encoding and saving the state take time in
-// proportion to its size, and the node keeps answering RPCs meanwhile.
+// It must be called with smMu held and without n.mu: encoding and saving the
+// state take time in proportion to its size, and the node keeps answering
+// RPCs meanwhile.
 func (n *Node) maybeSnapshot(index int) {
 	n.mu.Lock()
 	if n.snapshotThreshold == 0 || index-n.lastSnapshot < n.snapshotThreshold {
@@ -32,7 +33,7 @@ func (n *Node) maybeSnapshot(index int) {
 	snap := Snapshot{LastIncludedIndex: index, LastIncludedTerm: n.mustTermAt(index)}
 	n.mu.Unlock()
 
-	// Nothing else calls Apply, so the state cannot change under Snapshot.
+	// smMu is held, so the state cannot change under Snapshot.
 	snap.Data = n.sm.Snapshot()
 	err := n.persister.SaveSnapshot(snap)
 

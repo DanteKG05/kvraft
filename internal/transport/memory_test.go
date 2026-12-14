@@ -19,6 +19,8 @@ type recorder struct {
 	mu      sync.Mutex
 	votes   []raft.RequestVoteArgs
 	appends []raft.AppendEntriesArgs
+	// installs are the InstallSnapshot requests received.
+	installs []raft.InstallSnapshotArgs
 	// onAppend, if set, runs inside HandleAppendEntries before it
 	// returns, to simulate events that happen while the receiver works.
 	onAppend func()
@@ -42,10 +44,17 @@ func (r *recorder) HandleAppendEntries(args raft.AppendEntriesArgs) raft.AppendE
 	return raft.AppendEntriesReply{Term: args.Term, Success: true}
 }
 
+func (r *recorder) HandleInstallSnapshot(args raft.InstallSnapshotArgs) raft.InstallSnapshotReply {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.installs = append(r.installs, args)
+	return raft.InstallSnapshotReply{Term: args.Term, Success: true}
+}
+
 func (r *recorder) calls() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.votes) + len(r.appends)
+	return len(r.votes) + len(r.appends) + len(r.installs)
 }
 
 // newCluster returns a network with nodes n1..n<size> registered.
@@ -613,5 +622,46 @@ func TestConcurrentUse(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestInstallSnapshotDelivery checks that InstallSnapshot is delivered with a
+// copy of the snapshot's data and is subject to the same faults as the other
+// RPCs.
+func TestInstallSnapshotDelivery(t *testing.T) {
+	net, nodes := newCluster(t, 1, 3)
+	ep := net.Endpoint("n1")
+	ctx := context.Background()
+	data := []byte("state")
+	args := raft.InstallSnapshotArgs{
+		Term: 3, LeaderID: "n1",
+		Snapshot: raft.Snapshot{LastIncludedIndex: 7, LastIncludedTerm: 2, Data: data},
+	}
+
+	reply, err := ep.InstallSnapshot(ctx, "n2", args)
+	if err != nil {
+		t.Fatalf("InstallSnapshot: %v", err)
+	}
+	if want := (raft.InstallSnapshotReply{Term: 3, Success: true}); reply != want {
+		t.Errorf("reply = %+v, want %+v", reply, want)
+	}
+	data[0] = 'X'
+	got := nodes["n2"].installs
+	if len(got) != 1 || got[0].Term != 3 || got[0].LeaderID != "n1" || got[0].Snapshot.LastIncludedIndex != 7 ||
+		got[0].Snapshot.LastIncludedTerm != 2 || string(got[0].Snapshot.Data) != "state" {
+		t.Errorf("n2 received %+v, want one request with its own copy of %q", got, "state")
+	}
+
+	net.Partition([]string{"n1"}, []string{"n3"})
+	if _, err := ep.InstallSnapshot(ctx, "n3", args); !errors.Is(err, ErrUnreachable) {
+		t.Errorf("across a partition: err = %v, want ErrUnreachable", err)
+	}
+	net.Heal()
+	net.SetDropRate(1)
+	if _, err := ep.InstallSnapshot(ctx, "n3", args); !errors.Is(err, ErrDropped) {
+		t.Errorf("on a lossy link: err = %v, want ErrDropped", err)
+	}
+	if n := nodes["n3"].calls(); n != 0 {
+		t.Errorf("n3 handled %d RPCs, want 0", n)
 	}
 }

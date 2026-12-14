@@ -13,12 +13,12 @@ import "fmt"
 // its Term is that entry's term and its Command is unused. Until a node
 // discards entries, baseIndex is 0 and the sentinel is the paper's "entry 0"
 // with term 0. Afterwards it is the last entry discarded, or the last one of a
-// snapshot that replaced the log (D028). A snapshot covers it either way,
-// though it may reach further (snapshot.go).
+// snapshot that replaced the log (D028, D029). A snapshot covers it either
+// way, though it may reach further (snapshot.go).
 //
 // The indices a node can name are therefore:
 //
-//	index < baseIndex          compacted: not held; only appliedTermAt knows its term
+//	index < baseIndex          compacted: not held; at most committedTermAt knows its term
 //	index == baseIndex         the sentinel: its term is known, nothing else
 //	baseIndex < index <= last  held: term and command are known
 //	index > last               not in the log yet
@@ -116,24 +116,54 @@ func (n *Node) truncateLog(index int) {
 }
 
 // termRun is a run of discarded entries of one term: it starts at index first
-// and ends where the next run starts, or at baseIndex.
+// and ends where the next run starts, or at baseIndex. Term 0, which no entry
+// has, marks a run whose terms are not known (replaceLog).
 type termRun struct {
 	first, term int
+}
+
+// rememberTerms records, for committedTermAt, the terms of the entries after
+// baseIndex up to and including through, which the log is about to discard. The caller must
+// hold n.mu.
+func (n *Node) rememberTerms(through int) {
+	for i := n.baseIndex + 1; i <= through; i++ {
+		n.rememberTerm(i, n.mustTermAt(i))
+	}
+}
+
+// rememberTerm records that the discarded entries from index on have term,
+// until a later call says otherwise. The caller must hold n.mu.
+func (n *Node) rememberTerm(index, term int) {
+	if len(n.discarded) == 0 || n.discarded[len(n.discarded)-1].term != term {
+		n.discarded = append(n.discarded, termRun{first: index, term: term})
+	}
+}
+
+// replaceLog empties the log and makes (index, term), the last entry of a
+// received snapshot, its sentinel. index must be above commitIndex. The
+// terms of the committed entries the log held are remembered. Those of the
+// later indices below index are not known: the node may have held other
+// entries there than the committed ones, or none. The caller has already
+// replaced the Persister's log, and must hold n.mu.
+func (n *Node) replaceLog(index, term int) {
+	n.rememberTerms(n.commitIndex)
+	if next := n.commitIndex + 1; next < index {
+		n.rememberTerm(next, 0)
+	}
+	// The sentinel's own term is needed once a later compaction moves past it.
+	n.rememberTerm(index, term)
+	n.log = []LogEntry{{Term: term}}
+	n.baseIndex = index
 }
 
 // discardLogPrefix removes the entries up to and including index, which must
 // be after the sentinel and at most lastLogIndex, and makes the entry at
 // index the sentinel. The rest moves to a new array, so the memory is freed
 // and a slice of the old log held elsewhere keeps its contents (D011). The
-// discarded terms are remembered for appliedTermAt. The caller has already
+// discarded terms are remembered for committedTermAt. The caller has already
 // compacted the Persister's log, and must hold n.mu.
 func (n *Node) discardLogPrefix(index int) {
-	for i := n.baseIndex + 1; i <= index; i++ {
-		term := n.mustTermAt(i)
-		if len(n.discarded) == 0 || n.discarded[len(n.discarded)-1].term != term {
-			n.discarded = append(n.discarded, termRun{first: i, term: term})
-		}
-	}
+	n.rememberTerms(index)
 	rest := n.entriesFrom(index + 1)
 	log := make([]LogEntry, 1, 1+len(rest))
 	log[0] = LogEntry{Term: n.mustTermAt(index)}
@@ -141,18 +171,18 @@ func (n *Node) discardLogPrefix(index int) {
 	n.baseIndex = index
 }
 
-// appliedTermAt is termAt for an index at or below lastApplied that may have
-// been discarded: it also answers for entries discardLogPrefix removed. It
-// returns false only for an entry discarded before the node was built. The
-// term of an applied entry never changes, since the entry is committed. The
-// caller must hold n.mu.
-func (n *Node) appliedTermAt(index int) (term int, ok bool) {
+// committedTermAt is termAt for a committed index that may have been discarded:
+// it also answers for entries the log no longer holds. It returns false for an
+// entry discarded before the node was built, and for one that a received
+// snapshot covered before the node knew it was committed (replaceLog). The
+// term of a committed entry never changes. The caller must hold n.mu.
+func (n *Node) committedTermAt(index int) (term int, ok bool) {
 	if index >= n.baseIndex {
 		return n.termAt(index)
 	}
 	for i := len(n.discarded) - 1; i >= 0; i-- {
 		if run := n.discarded[i]; run.first <= index {
-			return run.term, true
+			return run.term, run.term != 0
 		}
 	}
 	return 0, false

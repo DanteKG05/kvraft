@@ -15,19 +15,23 @@ import (
 //
 // The receiving node must not share memory with the sender's args: an
 // in-process implementation has to deep-copy Entries (including each
-// Command), otherwise leader and follower would alias the same log slices.
+// Command) and a snapshot's Data, otherwise leader and follower would alias
+// the same slices.
 type Transport interface {
 	// RequestVote sends a RequestVote RPC to peer (§5.2).
 	RequestVote(ctx context.Context, peer string, args RequestVoteArgs) (RequestVoteReply, error)
 	// AppendEntries sends an AppendEntries RPC to peer (§5.3).
 	AppendEntries(ctx context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error)
+	// InstallSnapshot sends an InstallSnapshot RPC to peer (§7).
+	InstallSnapshot(ctx context.Context, peer string, args InstallSnapshotArgs) (InstallSnapshotReply, error)
 }
 
 // StateMachine is the deterministic service that Raft replicates, in this
 // project the key-value store. Raft calls Apply once per committed entry,
 // in log order, on every node (§5.3: "apply log[lastApplied] to state
-// machine"). Snapshot and Restore let a node keep the state in place of the
-// entries that produced it (§7).
+// machine"), except for the entries a snapshot brings in through Restore.
+// Snapshot and Restore let a node keep the state in place of the entries
+// that produced it (§7). Raft never runs two of the three at once.
 type StateMachine interface {
 	// Apply executes the committed command at log index index. It must be
 	// deterministic: every replica applies the same commands in the same
@@ -46,11 +50,15 @@ type StateMachine interface {
 	// produced, in a form Restore reads back. The node calls it only between
 	// two calls to Apply, on the goroutine that calls Apply.
 	Snapshot() []byte
-	// Restore replaces the state with the one a Snapshot returned, so that
-	// the next Apply is for the entry after the last one that snapshot
-	// covers. It changes nothing and returns an error if data is not a
-	// snapshot. NewNode calls it before the node applies anything. It must
-	// not retain data.
+	// Restore replaces the state with the one a Snapshot returned, on this
+	// node or another, so that the next Apply is for the entry after the
+	// last one that snapshot covers. It changes nothing and returns an error
+	// if data is not a snapshot. NewNode calls it before the node applies
+	// anything, and a running node calls it when it installs a snapshot
+	// from the leader. That call is made with the node's mutex held, so
+	// Restore must not call back into the node, and an error from it panics
+	// the node, whose log has been replaced by then (DECISIONS.md D029). It
+	// must not retain data.
 	Restore(data []byte) error
 }
 

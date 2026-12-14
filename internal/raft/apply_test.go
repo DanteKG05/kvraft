@@ -103,16 +103,23 @@ func startSingleNodeLeader(t *testing.T, sm StateMachine) *Node {
 // dump, and fails the test if that takes more than 10 seconds.
 func waitUntilParked(t *testing.T, fn string) {
 	t.Helper()
+	waitUntilBlocked(t, "[select", fn)
+}
+
+// waitUntilBlocked blocks until the goroutine dump shows one in state with fn
+// in its stack, and fails the test if that takes more than 10 seconds.
+func waitUntilBlocked(t *testing.T, state, fn string) {
+	t.Helper()
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); runtime.Gosched() {
 		buf := make([]byte, 1<<20)
 		dump := string(buf[:runtime.Stack(buf, true)])
 		for _, g := range strings.Split(dump, "\n\n") {
-			if strings.Contains(g, "[select") && strings.Contains(g, fn) {
+			if strings.Contains(g, state) && strings.Contains(g, fn) {
 				return
 			}
 		}
 	}
-	t.Fatalf("no goroutine parked in %s", fn)
+	t.Fatalf("no goroutine in state %s] in %s", state, fn)
 }
 
 // waitFor calls WaitApplied with a generous deadline, so a hang fails the

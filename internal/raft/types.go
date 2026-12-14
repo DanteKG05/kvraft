@@ -121,8 +121,8 @@ type AppendEntriesArgs struct {
 	// StoredOnAll is the highest log index the leader knows every node in
 	// the cluster has stored, or 0 if it does not know one. It is not in
 	// Figure 2: a node discards no entry above it, since it might be elected
-	// leader and have to send that entry to a node that lacks it, and there
-	// does not send InstallSnapshot yet (§7, DECISIONS.md D027).
+	// leader and have to send that entry to a node that lacks it, and no
+	// leader sends InstallSnapshot yet (§7, DECISIONS.md D027).
 	StoredOnAll int
 }
 

@@ -53,8 +53,10 @@ func (n *Node) HandleInstallSnapshot(args InstallSnapshotArgs) InstallSnapshotRe
 
 // answerWithoutInstalling does the part of a request that leaves the state
 // machine alone, without waiting for it. done is false if the snapshot has to
-// be installed; the leader's term is then saved and the election timer reset,
-// so the node does not start an election while it waits for smMu.
+// be installed; the leader's term is then saved and the election timer reset.
+// That reset buys one election timeout of waiting for smMu. If smMu is held
+// longer and nothing else is heard from the leader, the node starts an
+// election, and installSnapshot then refuses the request on its term.
 func (n *Node) answerWithoutInstalling(args InstallSnapshotArgs) (reply InstallSnapshotReply, done bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -79,7 +81,7 @@ func (n *Node) answerFromLog(snap Snapshot) (reply InstallSnapshotReply, done bo
 	if index <= n.commitIndex {
 		// Committed entries are the same on every node (§5.4.3), so another
 		// term here means a bug, as for AppendEntries (D011).
-		if t, ok := n.appliedTermAt(index); ok && t != term {
+		if t, ok := n.committedTermAt(index); ok && t != term {
 			n.logger.Error("rejecting InstallSnapshot: it conflicts with a committed entry",
 				"term", n.currentTerm, "role", n.role.String(),
 				"snapshot_index", index, "snapshot_term", term, "committed_term", t)

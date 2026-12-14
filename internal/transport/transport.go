@@ -24,10 +24,11 @@ import (
 // node when a RequestVote, AppendEntries or InstallSnapshot arrives.
 // *raft.Node satisfies it, with every receiver rule of Figures 2 and 13.
 //
-// Handlers may be called concurrently from many goroutines and should not
-// block for longer than the work takes: the in-memory Network calls them on
-// the sender's goroutine. Installing a snapshot takes time in proportion to
-// its size.
+// Handlers may be called concurrently from many goroutines and should return
+// promptly. HandleInstallSnapshot is the exception: it takes time in
+// proportion to the snapshot's size and waits for an Apply or a snapshot in
+// progress. The in-memory Network runs it, like the others, on the sender's
+// goroutine.
 type Handler interface {
 	// HandleRequestVote runs the RequestVote receiver rules (Figure 2,
 	// §5.2, §5.4.1) and returns the reply to send back.

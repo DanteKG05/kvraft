@@ -135,7 +135,7 @@ func (n *Node) WaitApplied(ctx context.Context, index, term int) error {
 	for {
 		n.mu.Lock()
 		if n.lastApplied >= index {
-			t, known := n.appliedTermAt(index)
+			t, known := n.committedTermAt(index)
 			n.mu.Unlock()
 			if !known {
 				return ErrEntryCompacted

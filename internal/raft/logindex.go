@@ -18,7 +18,7 @@ import "fmt"
 //
 // The indices a node can name are therefore:
 //
-//	index < baseIndex          compacted: not held; at most appliedTermAt knows its term
+//	index < baseIndex          compacted: not held; at most committedTermAt knows its term
 //	index == baseIndex         the sentinel: its term is known, nothing else
 //	baseIndex < index <= last  held: term and command are known
 //	index > last               not in the log yet
@@ -122,8 +122,8 @@ type termRun struct {
 	first, term int
 }
 
-// rememberTerms records, for appliedTermAt, the terms of the entries after
-// baseIndex through index, which the log is about to discard. The caller must
+// rememberTerms records, for committedTermAt, the terms of the entries after
+// baseIndex up to and including through, which the log is about to discard. The caller must
 // hold n.mu.
 func (n *Node) rememberTerms(through int) {
 	for i := n.baseIndex + 1; i <= through; i++ {
@@ -160,7 +160,7 @@ func (n *Node) replaceLog(index, term int) {
 // be after the sentinel and at most lastLogIndex, and makes the entry at
 // index the sentinel. The rest moves to a new array, so the memory is freed
 // and a slice of the old log held elsewhere keeps its contents (D011). The
-// discarded terms are remembered for appliedTermAt. The caller has already
+// discarded terms are remembered for committedTermAt. The caller has already
 // compacted the Persister's log, and must hold n.mu.
 func (n *Node) discardLogPrefix(index int) {
 	n.rememberTerms(index)
@@ -171,12 +171,12 @@ func (n *Node) discardLogPrefix(index int) {
 	n.baseIndex = index
 }
 
-// appliedTermAt is termAt for a committed index that may have been discarded:
+// committedTermAt is termAt for a committed index that may have been discarded:
 // it also answers for entries the log no longer holds. It returns false for an
 // entry discarded before the node was built, and for one that a received
 // snapshot covered before the node knew it was committed (replaceLog). The
 // term of a committed entry never changes. The caller must hold n.mu.
-func (n *Node) appliedTermAt(index int) (term int, ok bool) {
+func (n *Node) committedTermAt(index int) (term int, ok bool) {
 	if index >= n.baseIndex {
 		return n.termAt(index)
 	}

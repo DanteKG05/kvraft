@@ -3,9 +3,7 @@ package raft
 import (
 	"errors"
 	"fmt"
-	"runtime"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -408,22 +406,6 @@ func waitUntilReceiving(t *testing.T, fn string) {
 	waitUntilBlocked(t, "[chan receive", fn)
 }
 
-// waitUntilBlocked blocks until the goroutine dump shows one in state with fn
-// in its stack, and reports a test error if that takes more than 10 seconds.
-func waitUntilBlocked(t *testing.T, state, fn string) {
-	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); runtime.Gosched() {
-		buf := make([]byte, 1<<20)
-		dump := string(buf[:runtime.Stack(buf, true)])
-		for _, g := range strings.Split(dump, "\n\n") {
-			if strings.Contains(g, state) && strings.Contains(g, fn) {
-				return
-			}
-		}
-	}
-	t.Errorf("no goroutine in state %s] in %s", state, fn)
-}
-
 // TestInstallSnapshotWaitsForApplyAndSnapshot holds the apply loop inside
 // Apply, and then inside the save of its own snapshot, while a newer snapshot
 // arrives. Neither may run alongside the installation: the state must end as
@@ -594,5 +576,79 @@ func TestWaitAppliedWithoutGapAfterInstallSnapshot(t *testing.T) {
 		if err := waitFor(t, n, index, term); err != nil {
 			t.Errorf("WaitApplied(%d, %d) = %v, want nil", index, term, err)
 		}
+	}
+}
+
+// TestInstallSnapshotChecksAgainAfterWaiting changes the node while a request
+// waits behind an Apply. What the request was accepted on no longer holds, so
+// it must not install: entries appended meanwhile would be discarded, and a
+// deposed leader's snapshot would be taken.
+func TestInstallSnapshotChecksAgainAfterWaiting(t *testing.T) {
+	more := []LogEntry{entry(1, "c"), entry(1, "d"), entry(1, "e"), entry(1, "f")}
+	tests := []struct {
+		name      string
+		meanwhile AppendEntriesArgs // after (2, 1)
+		want      InstallSnapshotReply
+		commit    int
+		lastIndex int
+	}{
+		{"committed past the snapshot", AppendEntriesArgs{Term: 1, Entries: more, LeaderCommit: 6},
+			InstallSnapshotReply{Term: 1, Success: true}, 6, 6},
+		{"its last entry appended", AppendEntriesArgs{Term: 1, Entries: more, LeaderCommit: 2},
+			InstallSnapshotReply{Term: 1, Success: true}, 5, 6},
+		{"a later term", AppendEntriesArgs{Term: 2, LeaderCommit: 2},
+			InstallSnapshotReply{Term: 2}, 2, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sm := &recordingSM{block: make(chan struct{}), entered: make(chan struct{}, 8)}
+			rec := &installRecorder{snapshotRecorder: snapshotRecorder{Persister: &MemoryPersister{}}}
+			n, _ := newTimedNode(t, []string{"n2", "n3"}, nopTransport{}, rec)
+			release := sync.OnceFunc(func() { close(sm.block) })
+			t.Cleanup(release) // runs before the node's Stop, which waits for the apply loop
+			n.mu.Lock()
+			n.sm = sm
+			n.mu.Unlock()
+			appendFrom(t, n, 1, 0, 0, 2, entry(1, "a"), entry(1, "b"))
+			<-sm.entered
+
+			done := make(chan InstallSnapshotReply, 1)
+			go func() { done <- n.HandleInstallSnapshot(installArgs(1, 5, 1)) }()
+			waitUntilLocking(t, "installSnapshot")
+			tt.meanwhile.LeaderID, tt.meanwhile.PrevLogIndex, tt.meanwhile.PrevLogTerm = "n2", 2, 1
+			if reply := n.HandleAppendEntries(tt.meanwhile); !reply.Success {
+				t.Fatalf("AppendEntries = %+v, want success", reply)
+			}
+			release()
+
+			select {
+			case reply := <-done:
+				if reply != tt.want {
+					t.Errorf("reply = %+v, want %+v", reply, tt.want)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the request was not answered")
+			}
+			if s := n.Status(); s.CommitIndex != tt.commit || s.LastLogIndex != tt.lastIndex {
+				t.Errorf("Status = %+v, want commit %d, last index %d", s, tt.commit, tt.lastIndex)
+			}
+			if len(rec.calls) != 0 {
+				t.Errorf("persister calls = %v, want nothing installed", rec.calls)
+			}
+		})
+	}
+}
+
+// TestApplyNextAfterInstallSnapshot is the apply loop having seen an entry to
+// apply just before an installation covered it: there is then nothing to do.
+func TestApplyNextAfterInstallSnapshot(t *testing.T) {
+	sm := &recordingSM{}
+	n := installNode(t, &MemoryPersister{}, sm, 2) // not started: 1 and 2 are still to apply
+	if reply := n.HandleInstallSnapshot(installArgs(3, 7, 3)); !reply.Success {
+		t.Fatalf("reply = %+v, want success", reply)
+	}
+	n.applyNext()
+	if indices, _ := sm.applied(); !slices.Equal(indices, []int{7}) || n.Status().LastApplied != 7 {
+		t.Errorf("state %v, Status %+v; want the snapshot's state alone", indices, n.Status())
 	}
 }

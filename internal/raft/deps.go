@@ -55,7 +55,10 @@ type StateMachine interface {
 	// last one that snapshot covers. It changes nothing and returns an error
 	// if data is not a snapshot. NewNode calls it before the node applies
 	// anything, and a running node calls it when it installs a snapshot
-	// from the leader. It must not retain data.
+	// from the leader. That call is made with the node's mutex held, so
+	// Restore must not call back into the node, and an error from it panics
+	// the node, whose log has been replaced by then (DECISIONS.md D029). It
+	// must not retain data.
 	Restore(data []byte) error
 }
 

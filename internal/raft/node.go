@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 )
@@ -20,7 +21,8 @@ import (
 // replication.go. The apply loop, which feeds committed entries to the
 // state machine, and WaitApplied are in apply.go; ReadBarrier, which makes
 // reads linearizable, is in read.go. The helpers that change
-// term and vote are at the end of this file.
+// term and vote, and the rules the leader's two RPCs share (acceptLeader),
+// are at the end of this file.
 //
 // All fields below mu are guarded by mu.
 type Node struct {
@@ -121,7 +123,7 @@ type Node struct {
 	// votedFor are saved through persister (see setTermAndVote) and only
 	// change here once the save succeeded, so they always equal the last
 	// saved PersistentState. The log is changed in the persister before
-	// n.log changes (Propose, mergeEntries, compactLog, install), so
+	// n.log changes (Propose, mergeEntries, compactLog, installSnapshot), so
 	// n.log[1:] always equals the stored log after its base (D016, D027,
 	// D029).
 
@@ -603,4 +605,87 @@ func (n *Node) updateTermAndVote(term int, votedFor string, attrs ...any) error 
 		}, attrs...)...)
 	}
 	return nil
+}
+
+// malformedLeader returns why an RPC naming leaderID as the leader of term
+// cannot come from a real leader in this cluster, or "" if it can. The
+// caller must hold n.mu.
+func (n *Node) malformedLeader(leaderID string, term int) string {
+	switch {
+	case leaderID == "":
+		// Also caught by the next case, since NewNode rejects an empty
+		// peer ID; kept for the clearer log reason.
+		return "empty leader ID"
+	case !slices.Contains(n.peers, leaderID):
+		return "leader is not a peer"
+	case term < 1:
+		return "term below 1"
+	}
+	return ""
+}
+
+// acceptLeader runs what AppendEntries and InstallSnapshot share: the rules
+// for an RPC from leaderID as the leader of term. It reports whether the
+// sender is the leader of the node's current term; if not, the caller rejects
+// the request. rpc names the request in log lines. The request must have
+// passed malformedLeader, and the caller must hold n.mu.
+//
+//   - Receiver rule 1: reject if term < currentTerm (§5.1).
+//   - All Servers: if term > currentTerm, adopt it, saving it first, forget
+//     the vote cast in the old term, and become a follower (§5.1). If the
+//     save fails, reject.
+//   - Candidates: an RPC from a leader of the candidate's own term means
+//     that leader won; the candidate becomes a follower (§5.2).
+//   - Followers: an RPC from the current leader resets the election timer
+//     (§5.2).
+func (n *Node) acceptLeader(rpc, leaderID string, term int) bool {
+	// Receiver rule 1 (§5.1): the sender is a deposed leader. Telling it
+	// our term makes it step down.
+	if term < n.currentTerm {
+		n.logger.Debug("rejecting leader RPC: stale term",
+			"rpc", rpc, "term", n.currentTerm, "role", n.role.String(),
+			"leader", leaderID, "args_term", term)
+		return false
+	}
+
+	// All Servers (§5.1): adopt a newer term, with no vote cast in it yet.
+	// In the same term the vote stays as it is.
+	votedFor := n.votedFor
+	if term > n.currentTerm {
+		votedFor = ""
+	}
+	if err := n.updateTermAndVote(term, votedFor, "leader", leaderID); err != nil {
+		n.logger.Error("rejecting leader RPC: could not persist term",
+			"rpc", rpc, "term", n.currentTerm, "role", n.role.String(),
+			"leader", leaderID, "args_term", term, "err", err)
+		return false
+	}
+
+	// From here on term == n.currentTerm, so the sender is the leader of
+	// this node's current term.
+	switch n.role {
+	case Leader:
+		// Election Safety (§5.2) allows one leader per term, and this node
+		// is it. Another leader of the same term means a bug elsewhere;
+		// refuse rather than follow it.
+		n.logger.Error("rejecting leader RPC from a second leader of this term",
+			"rpc", rpc, "term", n.currentTerm, "role", n.role.String(), "leader", leaderID)
+		return false
+	case Candidate:
+		// Candidates (§5.2): "If AppendEntries RPC received from new
+		// leader: convert to follower."
+		n.becomeFollower()
+		n.logger.Info("following the leader of this term",
+			"term", n.currentTerm, "role", n.role.String(), "leader", leaderID)
+	}
+
+	n.leaderID = leaderID
+
+	// Followers (Figure 2): the leader of the current term is alive, so do
+	// not start an election. This happens before the caller looks at its
+	// log: a follower whose log does not match is still hearing from a live
+	// leader, which will repair the log by stepping nextIndex back
+	// (replication.go).
+	n.resetElectionTimer()
+	return true
 }

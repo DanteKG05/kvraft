@@ -443,7 +443,9 @@ Short, append-only log of design choices. A later entry may add an `(Update: Dnn
 - Always reset the state machine, even when the log has the entry: a late request would then need the same checks, plus a save and a restore that reach what applying the log reaches anyway.
 **Consequences:**
 - While a snapshot is installed the follower answers no RPC, for as long as saving, rewriting the log and restoring take. A large state can stall it for longer than an election timeout; it does not start an election itself, but its vote waits. M7's benchmarks should measure it.
-- A request can wait behind a long `Apply` or a local snapshot. A leader that resends while it waits piles up goroutines, which #83 and #26 have to keep in mind: the ones queued behind the first find the entries already there.
+- A request can wait behind a long `Apply` or a local snapshot, and the reset made before the wait covers one election timeout. #83 has to keep the follower hearing from the leader while a snapshot is outstanding, or the follower campaigns and then refuses the request on its term, possibly at every retry.
+- The panic has to end the process. A transport that recovers panics in its handlers (`net/http` does) would leave a node whose log is ahead of its state machine; #14 must not.
+- A leader that resends while an earlier request waits piles up goroutines, which #83 and #26 have to keep in mind: the ones queued behind the first find the entries already there.
 - `raft.Transport` and `transport.Handler` have a third method. `StateMachine.Restore` is now called on a running node.
 - Nothing sends the RPC yet. A cluster test sends it by hand to a follower that is behind, and the leader's ordinary AppendEntries carry on from there.
 

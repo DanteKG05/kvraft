@@ -74,13 +74,13 @@ func checkSameState(c *cluster, logs map[string]*appliedLog, leader raft.Status)
 	}
 }
 
-// TestClusterCompactsWithoutLosingALaggingFollower cuts one follower off
-// while the others write past several snapshots. They keep every entry it
-// lacks, so whichever of them leads can bring it up to date: here the leader
-// is cut off too, the other follower is elected and repairs it from its own
-// log. Then every node is restarted and rebuilds the same state from its
-// snapshot and the entries after it.
-func TestClusterCompactsWithoutLosingALaggingFollower(t *testing.T) {
+// TestClusterNewLeaderSendsItsSnapshotToALaggingFollower cuts one follower off
+// while the others write past several snapshots and discard entries it
+// lacks. The leader is then cut off too, so the other follower, which
+// compacted on its own, is elected and has to bring the lagging one up to
+// date from its own snapshot (§7). Then every node is restarted and rebuilds
+// the same state from its snapshot and the entries after it.
+func TestClusterNewLeaderSendsItsSnapshotToALaggingFollower(t *testing.T) {
 	for _, storage := range []struct {
 		name string
 		open func(*testing.T) persisterOpener
@@ -105,11 +105,9 @@ func TestClusterCompactsWithoutLosingALaggingFollower(t *testing.T) {
 				held := c.nodes[behind].Status().LastLogIndex
 				c.net.Partition([]string{behind}, otherIDs(c.ids, behind))
 				w.write(first.ID, 3*testThreshold)
-				for _, id := range []string{first.ID, g} {
-					if base := c.nodes[id].BaseIndex(); base > held {
-						t.Fatalf("%s discarded through %d, but %s has only %d entries", id, base, behind, held)
-					}
-				}
+				// Both discard entries behind has not got, so that only a
+				// snapshot can bring it up to date.
+				w.writeUntilCompacted(first.ID, []string{first.ID, g}, held+1)
 
 				// Only g can lead: the old leader is cut off, and behind's
 				// log is not up to date (§5.4.1).
@@ -127,6 +125,10 @@ func TestClusterCompactsWithoutLosingALaggingFollower(t *testing.T) {
 				c.fireUntil(100, behind+" caught up", func() bool {
 					return c.nodes[behind].Status().CommitIndex >= c.nodes[g].Status().LastLogIndex
 				})
+				if base := c.nodes[behind].BaseIndex(); base <= held {
+					t.Errorf("%s caught up with its log based at %d, want past the %d entries it had: it should have installed a snapshot",
+						behind, base, held)
+				}
 				c.net.Heal()
 				target := c.nodes[g].Status().LastLogIndex
 				w.writeUntilCompacted(g, c.ids, target)

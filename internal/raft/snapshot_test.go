@@ -1,14 +1,11 @@
 package raft
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
-	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -123,9 +120,11 @@ func TestSnapshotCompactsAndRestarts(t *testing.T) {
 			if err != nil || snap.LastIncludedIndex != 6 || snap.LastIncludedTerm != 1 {
 				t.Fatalf("LoadSnapshot = (%+v, %v), want index 6 of term 1", snap, err)
 			}
-			checkBase(t, p, 6)
-			if got := len(n.Log()); got != 2 {
-				t.Errorf("the node holds %d entries, want the 2 after index 6", got)
+			// The snapshot at 6 discards through 3: the last threshold's worth
+			// of entries stays for a peer that is a little behind (D030).
+			checkBase(t, p, 3)
+			if got := len(n.Log()); got != 5 {
+				t.Errorf("the node holds %d entries, want the 5 after index 3", got)
 			}
 			if s := n.Status(); s.LastLogIndex != 8 || s.LastApplied != 8 {
 				t.Errorf("Status = %+v, want LastLogIndex and LastApplied 8", s)
@@ -170,12 +169,13 @@ func TestSnapshotSavedBeforeLogCompacted(t *testing.T) {
 		calls                 []string
 		base, snapshot        int
 	}{
-		{name: "both succeed", calls: []string{"save 3", "compact 3", "save 6", "compact 6"}, base: 6, snapshot: 6},
+		// The snapshot at 3 leaves nothing to discard: the last 3 entries stay.
+		{name: "both succeed", calls: []string{"save 3", "save 6", "compact 3"}, base: 3, snapshot: 6},
 		{name: "save fails", failSave: true, calls: []string{"save 3", "save 6"}},
 		// The state a crash between the two writes leaves: a snapshot that
 		// overlaps a log that was never compacted.
 		{name: "compaction fails", failCompact: true,
-			calls: []string{"save 3", "compact 3", "save 6", "compact 6"}, snapshot: 6},
+			calls: []string{"save 3", "save 6", "compact 3"}, snapshot: 6},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -214,16 +214,20 @@ func TestRestartDoesNotCompactOnALoadedSnapshot(t *testing.T) {
 	stored := &MemoryPersister{}
 	first := startSnapshottingLeader(t, &recordingSM{},
 		&snapshotRecorder{Persister: stored, failCompact: true}, 3)
-	proposeApplied(t, first, "a", "b") // indices 2 and 3: a snapshot at 3
+	// The no-op is index 1 and "a" to "e" are 2 to 6: snapshots at 3 and 6,
+	// and the compaction after the second fails.
+	proposeApplied(t, first, "a", "b", "c", "d", "e")
 	first.Stop()
+	checkBase(t, stored, 0)
 
 	p := &snapshotRecorder{Persister: stored}
 	n := startSnapshottingLeader(t, &recordingSM{}, p, 3)
-	// The no-op is index 4 and "c" and "d" are 5 and 6, where the next
-	// snapshot is due.
-	proposeApplied(t, n, "c", "d", "e")
+	// The no-op is index 7 and "f" and "g" are 8 and 9, where the next
+	// snapshot is due. The snapshot found at startup, at 6, would allow a
+	// compaction through 3 at once.
+	proposeApplied(t, n, "f", "g", "h")
 	n.Stop()
-	if want := []string{"save 6", "compact 6"}; !slices.Equal(p.calls, want) {
+	if want := []string{"save 9", "compact 6"}; !slices.Equal(p.calls, want) {
 		t.Errorf("persister calls after the restart = %v, want %v", p.calls, want)
 	}
 }
@@ -530,102 +534,6 @@ func TestAppliedTermSurvivesCompaction(t *testing.T) {
 	}
 }
 
-// TestLeaderKeepsEntriesAPeerLacks checks that a leader discards nothing a
-// peer has not stored, tells its followers how far that is, and compacts once
-// the peer has caught up.
-func TestLeaderKeepsEntriesAPeerLacks(t *testing.T) {
-	var down bool // changed only between RPCs, after WaitForRPCs
-	tr := &scriptedTransport{vote: grantAll}
-	tr.appendEntries = func(_ context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error) {
-		if peer == "n3" && down {
-			return AppendEntriesReply{}, errors.New("unreachable")
-		}
-		return AppendEntriesReply{Term: args.Term, Success: true}, nil
-	}
-	p := &MemoryPersister{}
-	n, clock := newTimedNode(t, []string{"n2", "n3"}, tr, p)
-	n.mu.Lock()
-	n.snapshotThreshold = 3
-	n.mu.Unlock()
-	fire(t, n, clock) // wins, and both peers store the no-op at index 1
-
-	down = true
-	for _, c := range []string{"a", "b", "c", "d", "e"} {
-		proposeApplied(t, n, c)
-		n.WaitForRPCs()
-	}
-	// A snapshot was taken at 3 and another at 6, but n3 has only index 1.
-	proposeApplied(t, n, "f")
-	n.WaitForRPCs()
-	checkBase(t, p, 1)
-	if got := tr.appendEntriesSent(); got[len(got)-1].StoredOnAll != 1 {
-		t.Errorf("last request has StoredOnAll %d, want 1", got[len(got)-1].StoredOnAll)
-	}
-
-	down = false
-	for _, c := range []string{"g", "h", "i"} {
-		proposeApplied(t, n, c) // the snapshot at 9 is taken on the way
-		n.WaitForRPCs()
-	}
-	proposeApplied(t, n, "j")
-	n.WaitForRPCs()
-	// How far n3's replies had got when the snapshot at 9 was saved depends
-	// on scheduling; past the point it was stuck at, and no further than 9.
-	if base, _, err := p.LoadLogBase(); err != nil || base <= 1 || base > 9 {
-		t.Errorf("base = %d (%v) once n3 is back, want in (1, 9]", base, err)
-	}
-}
-
-// TestBackOffStopsAtTheCompactedBase checks that refusals never move
-// nextIndex to where the leader could send nothing at all.
-func TestBackOffStopsAtTheCompactedBase(t *testing.T) {
-	cfg := validConfig()
-	n, _ := newNodeWithBase(t, cfg, baseLog{base: 5, baseTerm: 2, terms: []int{2, 2, 2}, commit: 5, term: 2})
-	n.mu.Lock()
-	n.role = Leader
-	n.nextIndex = map[string]int{"n2": 8, "n3": 9}
-	n.matchIndex = map[string]int{"n2": 0, "n3": 0}
-	n.mu.Unlock()
-	for _, step := range []struct{ prev, want int }{{7, 7}, {6, 6}, {5, 6}, {5, 6}} {
-		args := AppendEntriesArgs{Term: 2, LeaderID: "n1", PrevLogIndex: step.prev}
-		n.handleAppendEntriesReply("n2", args, AppendEntriesReply{Term: 2}, nil)
-		if got := n.leaderStateForTest().next["n2"]; got != step.want {
-			t.Fatalf("after a refusal at PrevLogIndex %d, nextIndex = %d, want %d", step.prev, got, step.want)
-		}
-	}
-}
-
-// TestFollowerLearnsWhatIsStoredOnAll checks what a follower takes from the
-// leader's StoredOnAll: never more than the request proved, never less than
-// before, and nothing from a request it rejects.
-func TestFollowerLearnsWhatIsStoredOnAll(t *testing.T) {
-	n := newPassiveNode(t, "n1", []string{"n2", "n3"}, 2, 1, 1, 2, 2)
-	tests := []struct {
-		name           string
-		prev, prevTerm int
-		storedOnAll    int
-		success        bool
-		want           int
-	}{
-		{"mismatch", 4, 1, 4, false, 0},
-		{"beyond what the request checked", 2, 1, 4, true, 2},
-		{"more", 4, 2, 3, true, 3},
-		{"an older value", 4, 2, 1, true, 3},
-		{"negative", 4, 2, -1, false, 3},
-	}
-	for _, tt := range tests {
-		reply := n.HandleAppendEntries(AppendEntriesArgs{
-			Term: 2, LeaderID: "n2", PrevLogIndex: tt.prev, PrevLogTerm: tt.prevTerm, StoredOnAll: tt.storedOnAll,
-		})
-		n.mu.Lock()
-		got := n.storedOnAll
-		n.mu.Unlock()
-		if reply.Success != tt.success || got != tt.want {
-			t.Errorf("%s: (success, storedOnAll) = (%v, %d), want (%v, %d)", tt.name, reply.Success, got, tt.success, tt.want)
-		}
-	}
-}
-
 func TestNewNodeRejectsNegativeSnapshotThreshold(t *testing.T) {
 	cfg := validConfig()
 	cfg.SnapshotThreshold = -1
@@ -644,58 +552,6 @@ type heldPersister struct {
 func (p *heldPersister) SaveSnapshot(s Snapshot) error {
 	<-p.release
 	return p.MemoryPersister.SaveSnapshot(s)
-}
-
-// TestCompactionKeepsNextIndexAboveTheBase backs a peer's nextIndex off below
-// storedOnAll, which the node learned as a follower, and then compacts: the
-// peer must still be sent requests, or it would get no heartbeats either.
-func TestCompactionKeepsNextIndexAboveTheBase(t *testing.T) {
-	tr := &scriptedTransport{vote: grantAll}
-	tr.appendEntries = func(_ context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error) {
-		// n2 refuses everything, as a peer whose disk fails would.
-		return AppendEntriesReply{Term: args.Term, Success: peer == "n3"}, nil
-	}
-	p := &heldPersister{release: make(chan struct{})}
-	n, clock := newTimedNode(t, []string{"n2", "n3"}, tr, p)
-	release := sync.OnceFunc(func() { close(p.release) })
-	t.Cleanup(release) // runs before the node's Stop, which waits for the save
-	n.mu.Lock()
-	n.snapshotThreshold = 5
-	n.mu.Unlock()
-	entry := LogEntry{Term: 1}
-	reply := n.HandleAppendEntries(AppendEntriesArgs{
-		Term: 1, LeaderID: "n2", Entries: []LogEntry{entry, entry, entry}, LeaderCommit: 3, StoredOnAll: 3,
-	})
-	if !reply.Success {
-		t.Fatalf("AppendEntries reply = %+v, want success", reply)
-	}
-
-	fire(t, n, clock) // wins term 2; its no-op is index 4
-	if got := n.leaderStateForTest().next["n2"]; got != 1 {
-		t.Fatalf("nextIndex[n2] = %d before the compaction, want 1", got)
-	}
-	proposeApplied(t, n, "a") // index 5, where a snapshot is due
-	// Every reply is in before the compaction, so none can move nextIndex
-	// after it.
-	n.WaitForRPCs()
-	release()
-	for deadline := time.Now().Add(10 * time.Second); n.BaseIndex() != 3; runtime.Gosched() {
-		if time.Now().After(deadline) {
-			t.Fatalf("base = %d, want 3", n.BaseIndex())
-		}
-	}
-
-	before := len(tr.appendEntriesSent())
-	fire(t, n, clock) // a heartbeat
-	var prev []int
-	for _, args := range tr.appendEntriesSent()[before:] {
-		prev = append(prev, args.PrevLogIndex)
-	}
-	slices.Sort(prev)
-	// n3 is up to date at index 5; n2 is asked about the entry at the base.
-	if want := []int{3, 5}; !slices.Equal(prev, want) {
-		t.Errorf("the heartbeat sent PrevLogIndex %v, want %v", prev, want)
-	}
 }
 
 // blockingSM is a recordingSM whose Snapshot waits until release is closed.

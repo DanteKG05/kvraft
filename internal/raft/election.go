@@ -197,6 +197,7 @@ func (n *Node) becomeFollower() {
 	n.role = Follower
 	n.nextIndex = nil
 	n.matchIndex = nil
+	n.snapshotSends = nil
 }
 
 // becomeLeader makes the candidate the leader of its current term after it
@@ -223,6 +224,7 @@ func (n *Node) becomeLeader() {
 	n.leaderID = n.id
 	n.nextIndex = make(map[string]int, len(n.peers))
 	n.matchIndex = make(map[string]int, len(n.peers))
+	n.snapshotSends = make(map[string]snapshotSend, len(n.peers))
 	for _, p := range n.peers {
 		// Set to the no-op's index, so the first AppendEntries to each peer
 		// carries it, after the repair of the peer's log if it needs one.

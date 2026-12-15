@@ -80,6 +80,13 @@ func (n *Node) sendAppendEntries() {
 // leaderCtx, and handleAppendEntriesReply processes the reply. The caller
 // must hold n.mu and the node must be the running leader.
 //
+// A peer whose nextIndex is at or below baseIndex needs entries this log has
+// discarded, so it is sent the snapshot instead (§7, sendSnapshotTo). Until
+// the snapshot is in, and so that the peer keeps hearing from this leader
+// meanwhile, the request is a heartbeat after the entry at baseIndex, which
+// the sentinel still describes: a peer that has it answers like any other
+// peer, and one that does not refuses, which leaves nextIndex where it is.
+//
 // Entries is a slice of the leader's own log, not a copy: the transport
 // copies it (see Transport), and the slice stays valid because a leader
 // only appends to its log, and appending never writes inside the slice,
@@ -89,29 +96,21 @@ func (n *Node) sendAppendEntries() {
 // (DECISIONS.md D011).
 func (n *Node) sendAppendEntriesTo(peer string) {
 	next := n.nextIndex[peer]
+	prev := next - 1 // the entry the request follows on from
+	var entries []LogEntry
 	if next <= n.baseIndex {
-		// The entry before next, which the request has to name, is no longer
-		// in the log, so the leader cannot say what follows it: this peer
-		// needs a snapshot (§7, InstallSnapshot), which is a later issue.
-		// Unreachable today: an election starts nextIndex past the end of
-		// the log, and both the back-off and compaction keep it above
-		// baseIndex. A peer that does lack entries at or before the base,
-		// which compaction avoids (D027) but a replaced log does not (D028),
-		// keeps refusing instead. Debug, not Warn: without those rules this
-		// would fire on every heartbeat for a peer that is behind.
-		n.logger.Debug("cannot send entries: the peer needs entries this log no longer holds",
-			"term", n.currentTerm, "role", n.role.String(), "peer", peer,
-			"next_index", next, "base_index", n.baseIndex)
-		return
+		n.sendSnapshotTo(peer)
+		prev = n.baseIndex // a heartbeat after the base, not a retry of nextIndex
+	} else {
+		entries = n.entriesFrom(next)
 	}
 	args := AppendEntriesArgs{
 		Term:         n.currentTerm,
 		LeaderID:     n.id,
-		PrevLogIndex: next - 1,
-		PrevLogTerm:  n.mustTermAt(next - 1), // next-1 >= baseIndex, and next <= lastLogIndex+1
+		PrevLogIndex: prev,
+		PrevLogTerm:  n.mustTermAt(prev), // prev >= baseIndex, and prev <= lastLogIndex
 		LeaderCommit: n.commitIndex,
-		StoredOnAll:  n.storedOnAll,
-		Entries:      n.entriesFrom(next),
+		Entries:      entries,
 	}
 	ctx := n.leaderCtx
 	n.wg.Add(1)
@@ -144,9 +143,10 @@ func (n *Node) sendAppendEntriesTo(peer string) {
 //   - Failure: the peer's log does not contain the entry at PrevLogIndex
 //     (receiver rule 2), so nextIndex steps back by one (Figure 2,
 //     Leaders: "If AppendEntries fails because of log inconsistency:
-//     decrement nextIndex and retry"), never to or below matchIndex or
-//     baseIndex. The retry goes out at once, so a peer that is k entries
-//     behind catches up in k round trips instead of k heartbeat intervals.
+//     decrement nextIndex and retry"), never to or below matchIndex. The
+//     retry goes out at once, so a peer that is k entries behind catches up
+//     in k round trips instead of k heartbeat intervals. Past baseIndex the
+//     peer needs the snapshot, and the retry sends it (sendAppendEntriesTo).
 //
 // A failed RPC is not retried here: the next heartbeat or Propose sends
 // the same entries again.
@@ -190,12 +190,12 @@ func (n *Node) handleAppendEntriesReply(peer string, args AppendEntriesArgs, rep
 	}
 	// matchIndex+1 matters only for a follower that refuses to delete a
 	// committed entry (D011): it stops the leader from probing below what
-	// the peer already holds. baseIndex+1 is the lowest nextIndex this log
-	// can serve, and stepping further would end the requests to this peer,
-	// heartbeats included. A peer refusing there either could not save the
-	// entries, or lacks the base itself, which only a base set by a received
-	// snapshot allows (D028): it needs a snapshot (#83).
-	next := max(args.PrevLogIndex, n.matchIndex[peer]+1, n.baseIndex+1)
+	// the peer already holds. A refusal of the request at PrevLogIndex
+	// baseIndex puts nextIndex at baseIndex, which means the peer needs the
+	// snapshot (D030). The heartbeat sent after the base while nextIndex is
+	// at or below baseIndex also has PrevLogIndex baseIndex, but its refusal
+	// was dropped by the check above, since PrevLogIndex+1 is not nextIndex.
+	next := max(args.PrevLogIndex, n.matchIndex[peer]+1)
 	if next == n.nextIndex[peer] {
 		return
 	}
@@ -205,20 +205,6 @@ func (n *Node) handleAppendEntriesReply(peer string, args AppendEntriesArgs, rep
 	if n.running() {
 		n.sendAppendEntriesTo(peer)
 	}
-}
-
-// advanceStoredOnAll raises storedOnAll to the lowest matchIndex, the index
-// through which every node is known to have the leader's log. The entries up
-// to it stay on those nodes: matchIndex covers only entries they have saved,
-// and once committed an entry is never deleted (D011). With no peers it is
-// the end of the leader's own log. The caller must hold n.mu and the node must
-// be leader.
-func (n *Node) advanceStoredOnAll() {
-	all := n.lastLogIndex()
-	for _, p := range n.peers {
-		all = min(all, n.matchIndex[p])
-	}
-	n.storedOnAll = max(n.storedOnAll, all)
 }
 
 // advanceCommitIndex sets commitIndex to the highest index stored on a
@@ -236,11 +222,9 @@ func (n *Node) advanceStoredOnAll() {
 // if that entry is from an earlier term, none below it is from the
 // current one.
 //
-// It is called whenever matchIndex or the leader's own log changes, so it
-// also raises storedOnAll. The caller must hold n.mu and the node must be
-// leader.
+// It is called whenever matchIndex or the leader's own log changes. The
+// caller must hold n.mu and the node must be leader.
 func (n *Node) advanceCommitIndex() {
-	n.advanceStoredOnAll()
 	// The leader holds its whole log, so its own match is its last index.
 	matches := make([]int, 0, len(n.peers)+1)
 	matches = append(matches, n.lastLogIndex())

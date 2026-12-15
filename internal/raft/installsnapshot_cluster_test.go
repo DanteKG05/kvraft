@@ -1,19 +1,20 @@
 package raft_test
 
 import (
-	"context"
 	"fmt"
 	"testing"
 
 	"github.com/DanteKG05/kvraft/internal/raft"
 )
 
-// TestClusterFollowerContinuesFromInstalledSnapshot cuts a follower off while
-// the others write past several snapshots, hands it the leader's snapshot by
-// InstallSnapshot, which no leader sends by itself yet (#83), and checks that
-// AppendEntries carries on from there and that all three end in the same
-// state, also after the follower restarts.
-func TestClusterFollowerContinuesFromInstalledSnapshot(t *testing.T) {
+// TestClusterLeaderBringsAFollowerUpWithItsSnapshot cuts a follower off while
+// the others write past several snapshots and discard entries it lacks. When
+// the partition heals the leader sends it its snapshot by InstallSnapshot,
+// through a network that loses some messages (the snapshot or its reply may be
+// among them, and the leader then sends it again), and AppendEntries carries
+// on from there. All three end in the same state, also after the follower
+// restarts.
+func TestClusterLeaderBringsAFollowerUpWithItsSnapshot(t *testing.T) {
 	for _, storage := range []struct {
 		name string
 		open func(*testing.T) persisterOpener
@@ -38,10 +39,7 @@ func TestClusterFollowerContinuesFromInstalledSnapshot(t *testing.T) {
 				held := c.nodes[behind].Status().LastLogIndex
 				c.net.Partition([]string{behind}, otherIDs(c.ids, behind))
 				w.write(leader.ID, 3*testThreshold)
-				last := c.nodes[leader.ID].Status().LastLogIndex
-				if err := c.waitApplied(leader.ID, last, leader.Term); err != nil {
-					t.Fatal(err)
-				}
+				w.writeUntilCompacted(leader.ID, []string{leader.ID}, held+1)
 				snap, err := open(leader.ID).LoadSnapshot()
 				if err != nil {
 					t.Fatal(err)
@@ -52,18 +50,15 @@ func TestClusterFollowerContinuesFromInstalledSnapshot(t *testing.T) {
 				}
 
 				c.net.Heal()
-				reply, err := c.net.Endpoint(leader.ID).InstallSnapshot(context.Background(), behind,
-					raft.InstallSnapshotArgs{Term: leader.Term, LeaderID: leader.ID, Snapshot: snap})
-				if err != nil || !reply.Success {
-					t.Fatalf("InstallSnapshot = (%+v, %v), want success", reply, err)
-				}
-				if s := c.nodes[behind].Status(); s.LastApplied != snap.LastIncludedIndex {
-					t.Fatalf("%s = %+v, want LastApplied %d", behind, s, snap.LastIncludedIndex)
-				}
+				c.net.SetDropRate(0.3)
+				c.fireUntil(200, behind+" installed a snapshot", func() bool {
+					return c.nodes[behind].Status().LastApplied >= snap.LastIncludedIndex
+				})
+				c.net.SetDropRate(0)
 				w.write(leader.ID, testThreshold)
 				checkSameState(c, logs, c.nodes[leader.ID].Status())
-				if base := c.nodes[behind].BaseIndex(); base < snap.LastIncludedIndex {
-					t.Errorf("%s's log starts after %d, want at least %d", behind, base, snap.LastIncludedIndex)
+				if base := c.nodes[behind].BaseIndex(); base <= held {
+					t.Errorf("%s's log starts after %d, want past the %d entries it had", behind, base, held)
 				}
 
 				c.restart(behind)

@@ -4,7 +4,7 @@ import "fmt"
 
 // This file holds the follower side of InstallSnapshot (§7, Figure 13): how a
 // node takes a snapshot from the leader in place of log entries the leader has
-// discarded. Nothing sends the RPC yet. See DECISIONS.md D029.
+// discarded. The leader side is in sendsnapshot.go. See DECISIONS.md D029.
 //
 // A request is answered in one of two ways. If the node already has what the
 // snapshot covers, it keeps its log and state, and at most learns that those

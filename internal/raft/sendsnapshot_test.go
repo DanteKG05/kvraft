@@ -3,6 +3,7 @@ package raft
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -60,6 +61,15 @@ func (l *lagger) installSnapshot(_ context.Context, _ string, args InstallSnapsh
 // is past what n3 holds. n3 is still down when it returns.
 func laggingPeerCluster(t *testing.T) (n *Node, tr *scriptedTransport, n3 *lagger, clock interface{ AdvanceToNext() bool }) {
 	t.Helper()
+	return laggingPeerClusterFrom(t, 1)
+}
+
+// laggingPeerClusterFrom is laggingPeerCluster with n3 going down once it
+// holds the first holds entries instead of the first one. Its last entries are
+// then missing from n3 but not the ones the leader has discarded if holds
+// is at least the base, 3.
+func laggingPeerClusterFrom(t *testing.T, holds int) (n *Node, tr *scriptedTransport, n3 *lagger, clock interface{ AdvanceToNext() bool }) {
+	t.Helper()
 	n3 = &lagger{}
 	tr = &scriptedTransport{vote: grantAll, installSnapshot: n3.installSnapshot}
 	tr.appendEntries = func(ctx context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error) {
@@ -77,10 +87,11 @@ func laggingPeerCluster(t *testing.T) (n *Node, tr *scriptedTransport, n3 *lagge
 		t.Fatalf("n3 holds %d entries, want 1", got)
 	}
 
-	n3.setDown(true)
+	n3.setDown(n3.heldIndex() >= holds)
 	for _, c := range []string{"a", "b", "c", "d", "e", "f", "g"} {
 		proposeApplied(t, node, c)
 		node.WaitForRPCs()
+		n3.setDown(n3.heldIndex() >= holds)
 	}
 	if base := node.BaseIndex(); base != 3 {
 		t.Fatalf("base = %d, want 3: a snapshot at 6, keeping the last 3 entries", base)
@@ -163,8 +174,15 @@ func TestLeaderSendsOneSnapshotAtATime(t *testing.T) {
 		return n3.installSnapshot(ctx, peer, args)
 	}
 
+	probe := make(chan struct{}, 16)
+	appendEntries := tr.appendEntries
+	tr.appendEntries = func(ctx context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error) {
+		if peer == "n3" && args.PrevLogIndex == 3 && len(args.Entries) == 0 {
+			probe <- struct{}{}
+		}
+		return appendEntries(ctx, peer, args)
+	}
 	n3.setDown(false)
-	before := len(tr.appendEntriesSent())
 	snapshotsBefore := len(tr.snapshotsSent())
 	clock.AdvanceToNext() // the first heartbeat starts the snapshot
 	select {
@@ -175,17 +193,12 @@ func TestLeaderSendsOneSnapshotAtATime(t *testing.T) {
 	for range 3 {
 		clock.AdvanceToNext() // more heartbeats while it is outstanding
 	}
-	probes := func() (count int) {
-		for _, a := range tr.appendEntriesSent()[before:] {
-			if a.PrevLogIndex == 3 && len(a.Entries) == 0 { // after the base, no entries
-				count++
-			}
-		}
-		return count
-	}
-	for deadline := time.Now().Add(10 * time.Second); probes() < 4; time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("n3 was sent %d heartbeats after the base, want 4", probes())
+	// Each heartbeat to n3 is a request after the base with no entries.
+	for i := range 4 {
+		select {
+		case <-probe:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("n3 was sent %d heartbeats after the base, want 4", i)
 		}
 	}
 	if got := len(tr.snapshotsSent()) - snapshotsBefore; got != 1 {
@@ -234,14 +247,133 @@ func TestLeaderSendsASnapshotAgainAfterAFailure(t *testing.T) {
 	}
 }
 
-// TestNoSnapshotToSend checks that a leader with no saved snapshot sends none
-// and tries again at the next request, rather than waiting for a reply that
-// cannot come.
+// TestPeerWithinTheKeptEntriesIsNotSentASnapshot checks what the margin of
+// one threshold behind each snapshot is for: a peer that is behind, but by
+// less than the entries the leader kept, is brought up to date with
+// AppendEntries and never sees the state.
+func TestPeerWithinTheKeptEntriesIsNotSentASnapshot(t *testing.T) {
+	// n3 holds entries 1 to 5 when it goes down; the leader's base is 3.
+	n, tr, n3, clock := laggingPeerClusterFrom(t, 5)
+	if got := n3.heldIndex(); got != 5 {
+		t.Fatalf("n3 holds %d entries, want 5", got)
+	}
+	n3.setDown(false)
+	clock.AdvanceToNext()
+	n.WaitForRPCs()
+	if got := len(tr.snapshotsSent()); got != 0 {
+		t.Errorf("sent %d snapshots to a peer that was 3 entries behind, want none", got)
+	}
+	if got, want := n3.heldIndex(), n.Status().LastLogIndex; got != want {
+		t.Errorf("n3 holds %d entries, want %d", got, want)
+	}
+}
+
+// TestLeaderWithAReplacedLogSendsItsSnapshotAtTheBase covers a leader whose
+// log was replaced by a received snapshot (D028, D029): its base is the
+// snapshot's last entry, and a peer that lacks entries at or before it is
+// repaired by that snapshot.
+func TestLeaderWithAReplacedLogSendsItsSnapshotAtTheBase(t *testing.T) {
+	tr := &scriptedTransport{}
+	var peer lagger // n2 holds nothing
+	tr.installSnapshot = peer.installSnapshot
+	cfg := validConfig()
+	cfg.Transport = tr
+	n, p := newNodeWithBase(t, cfg, baseLog{base: 5, baseTerm: 2, terms: []int{3, 3, 3}, commit: 6, term: 3})
+	if err := p.SaveSnapshot(Snapshot{LastIncludedIndex: 5, LastIncludedTerm: 2, Data: []byte("state")}); err != nil {
+		t.Fatal(err)
+	}
+	n.mu.Lock()
+	n.role = Leader
+	n.leaderCtx = context.Background()
+	n.nextIndex = map[string]int{"n2": 1, "n3": 9}
+	n.matchIndex = map[string]int{"n2": 0, "n3": 0}
+	n.snapshotSends = map[string]snapshotSend{}
+	n.sendAppendEntriesTo("n2")
+	n.mu.Unlock()
+	n.WaitForRPCs()
+
+	sent := tr.snapshotsSent()
+	if len(sent) != 1 || sent[0].Snapshot.LastIncludedIndex != 5 || string(sent[0].Snapshot.Data) != "state" {
+		t.Fatalf("sent %+v, want the snapshot at 5 with its data", sent)
+	}
+	if s := n.leaderStateForTest(); s.match["n2"] != 5 || s.next["n2"] != 6 {
+		t.Errorf("(matchIndex, nextIndex) of n2 = (%d, %d), want (5, 6)", s.match["n2"], s.next["n2"])
+	}
+}
+
+// TestSnapshotStateDoesNotSurviveALeadership steps a leader down while a
+// snapshot is outstanding, lets its reply arrive, and wins again: the reply
+// must not touch the record of the new leadership.
+func TestSnapshotStateDoesNotSurviveALeadership(t *testing.T) {
+	n, tr, n3, clock := laggingPeerCluster(t)
+	release := make(chan struct{})
+	released := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(released)
+	started := make(chan struct{}, 8)
+	tr.installSnapshot = func(ctx context.Context, peer string, args InstallSnapshotArgs) (InstallSnapshotReply, error) {
+		started <- struct{}{}
+		<-release
+		return n3.installSnapshot(ctx, peer, args)
+	}
+	n3.setDown(false)
+	clock.AdvanceToNext()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no snapshot was sent")
+	}
+
+	term := n.Status().Term
+	// n2 leads a later term: n1 steps down with the snapshot outstanding.
+	if reply := n.HandleAppendEntries(AppendEntriesArgs{Term: term + 1, LeaderID: "n2"}); !reply.Success {
+		t.Fatalf("AppendEntries from the new leader = %+v, want success", reply)
+	}
+	n.mu.Lock()
+	if n.role != Follower || n.snapshotSends != nil {
+		t.Fatalf("(role, snapshotSends) = (%v, %v), want a follower with none", n.role, n.snapshotSends)
+	}
+	n.mu.Unlock()
+
+	released() // the reply arrives to a node that is no longer the leader
+	n.WaitForRPCs()
+	for range 3 { // elects n1 again, in a later term
+		if s := n.Status(); s.Role == Leader {
+			break
+		}
+		clock.AdvanceToNext()
+		n.WaitForRPCs()
+	}
+	if s := n.Status(); s.Role != Leader || s.Term <= term+1 {
+		t.Fatalf("Status = %+v, want n1 leader of a term after %d", s, term+1)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.snapshotSends["n3"].outstanding {
+		t.Error("the new leadership starts with a snapshot outstanding")
+	}
+}
+
+// TestNoSnapshotToSend checks that a leader with no saved snapshot, or one that
+// ends before its base, sends none and does not wait for a reply that cannot
+// come: nothing stays marked as outstanding.
 func TestNoSnapshotToSend(t *testing.T) {
+	for _, saved := range []int{0, 4} { // none, and one before the base at 5
+		t.Run(fmt.Sprintf("saved %d", saved), func(t *testing.T) {
+			testNoSnapshotToSend(t, saved)
+		})
+	}
+}
+
+func testNoSnapshotToSend(t *testing.T, saved int) {
 	tr := &scriptedTransport{}
 	cfg := validConfig()
 	cfg.Transport = tr
-	n, _ := newNodeWithBase(t, cfg, baseLog{base: 5, baseTerm: 2, terms: []int{2, 3, 3}, commit: 6, term: 3})
+	n, p := newNodeWithBase(t, cfg, baseLog{base: 5, baseTerm: 2, terms: []int{2, 3, 3}, commit: 6, term: 3})
+	if saved > 0 {
+		if err := p.SaveSnapshot(Snapshot{LastIncludedIndex: saved, LastIncludedTerm: 2}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	n.mu.Lock()
 	n.role = Leader
 	n.leaderCtx = context.Background()
@@ -253,7 +385,7 @@ func TestNoSnapshotToSend(t *testing.T) {
 	n.WaitForRPCs()
 
 	if got := tr.snapshotsSent(); len(got) != 0 {
-		t.Errorf("sent %+v, want no snapshot: none is saved", got)
+		t.Errorf("sent %+v, want no snapshot: none covers the base", got)
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -356,6 +488,18 @@ func TestBackOffReachesTheCompactedBase(t *testing.T) {
 			t.Fatalf("after a refusal at PrevLogIndex %d, nextIndex = %d, want %d", step.prev, got, step.want)
 		}
 	}
+	// A snapshot ending at the base itself was installed meanwhile; the
+	// refusal of the heartbeat that was sent before it arrives late.
+	n.mu.Lock()
+	n.matchIndex["n2"], n.nextIndex["n2"] = 5, 6
+	n.mu.Unlock()
+	n.handleAppendEntriesReply("n2", AppendEntriesArgs{Term: 2, LeaderID: "n1", PrevLogIndex: 5}, AppendEntriesReply{Term: 2}, nil)
+	if got := n.leaderStateForTest().next["n2"]; got != 6 {
+		t.Fatalf("a late refusal moved nextIndex to %d, want 6", got)
+	}
+	n.mu.Lock()
+	n.matchIndex["n2"], n.nextIndex["n2"] = 0, 5
+	n.mu.Unlock()
 	// The peer has the entry at the base after all: the heartbeat succeeds.
 	args := AppendEntriesArgs{Term: 2, LeaderID: "n1", PrevLogIndex: 5, PrevLogTerm: 2}
 	n.handleAppendEntriesReply("n2", args, AppendEntriesReply{Term: 2, Success: true}, nil)

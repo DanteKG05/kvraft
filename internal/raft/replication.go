@@ -96,18 +96,19 @@ func (n *Node) sendAppendEntries() {
 // (DECISIONS.md D011).
 func (n *Node) sendAppendEntriesTo(peer string) {
 	next := n.nextIndex[peer]
+	prev := next - 1 // the entry the request follows on from
 	var entries []LogEntry
 	if next <= n.baseIndex {
 		n.sendSnapshotTo(peer)
-		next = n.baseIndex + 1
+		prev = n.baseIndex // a heartbeat after the base, not a retry of nextIndex
 	} else {
 		entries = n.entriesFrom(next)
 	}
 	args := AppendEntriesArgs{
 		Term:         n.currentTerm,
 		LeaderID:     n.id,
-		PrevLogIndex: next - 1,
-		PrevLogTerm:  n.mustTermAt(next - 1), // next-1 >= baseIndex, and next <= lastLogIndex+1
+		PrevLogIndex: prev,
+		PrevLogTerm:  n.mustTermAt(prev), // prev >= baseIndex, and prev <= lastLogIndex
 		LeaderCommit: n.commitIndex,
 		Entries:      entries,
 	}
@@ -189,11 +190,11 @@ func (n *Node) handleAppendEntriesReply(peer string, args AppendEntriesArgs, rep
 	}
 	// matchIndex+1 matters only for a follower that refuses to delete a
 	// committed entry (D011): it stops the leader from probing below what
-	// the peer already holds. A refusal at baseIndex, or a request that was
-	// already at or below it, leaves nextIndex at or below baseIndex, which
-	// means the peer needs the snapshot (D030). A request at PrevLogIndex
-	// baseIndex that is a heartbeat while a snapshot is outstanding is not
-	// answered here, since baseIndex+1 is not nextIndex then.
+	// the peer already holds. A refusal of the request at PrevLogIndex
+	// baseIndex puts nextIndex at baseIndex, which means the peer needs the
+	// snapshot (D030). The heartbeat sent after the base while nextIndex is
+	// at or below baseIndex also has PrevLogIndex baseIndex, but its refusal
+	// was dropped by the check above, since PrevLogIndex+1 is not nextIndex.
 	next := max(args.PrevLogIndex, n.matchIndex[peer]+1)
 	if next == n.nextIndex[peer] {
 		return

@@ -2,6 +2,7 @@ package raft
 
 import (
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -17,9 +18,11 @@ import (
 // (compactLog) or installed (D029). It is read from the Persister on the RPC's
 // goroutine, so the leader's mutex is not held while a large snapshot is read.
 
-// errNoSnapshot is what the goroutine of sendSnapshotTo reports if the
-// Persister holds no snapshot.
-var errNoSnapshot = errors.New("raft: no snapshot to send")
+// errLocalSnapshot marks a failure of the leader's own snapshot, as opposed to
+// a failed RPC: the Persister holds none that covers the log's base, or cannot
+// be read. It is a fault in this node's storage, so it is logged louder than
+// a peer that cannot be reached.
+var errLocalSnapshot = errors.New("raft: no usable snapshot to send")
 
 // snapshotSend is the leader's record of the snapshots it sends to one peer.
 type snapshotSend struct {
@@ -47,17 +50,28 @@ func (n *Node) sendSnapshotTo(peer string) {
 		return
 	}
 	n.snapshotSends[peer] = snapshotSend{outstanding: true, notBefore: now.Add(n.heartbeatInterval)}
-	term, ctx := n.currentTerm, n.leaderCtx
-	n.logger.Info("sending a snapshot: the peer needs entries this log no longer holds",
+	term, ctx, base := n.currentTerm, n.leaderCtx, n.baseIndex
+	// Debug, not Info: this repeats every heartbeat interval for a peer that
+	// is down or refuses. The success is logged when the reply comes.
+	n.logger.Debug("sending a snapshot: the peer needs entries this log no longer holds",
 		"term", term, "role", n.role.String(), "peer", peer,
-		"next_index", n.nextIndex[peer], "base_index", n.baseIndex)
+		"next_index", n.nextIndex[peer], "base_index", base)
 	n.wg.Add(1)
 	go func() {
 		defer n.wg.Done()
 		args := InstallSnapshotArgs{Term: term, LeaderID: n.id}
 		snap, err := n.persister.LoadSnapshot()
-		if err == nil && snap.LastIncludedIndex < 1 {
-			err = errNoSnapshot
+		switch {
+		case err != nil:
+			err = fmt.Errorf("%w: reading it: %w", errLocalSnapshot, err)
+		case snap.LastIncludedIndex < 1:
+			err = fmt.Errorf("%w: none is saved", errLocalSnapshot)
+		case snap.LastIncludedIndex < base:
+			// A node discards entries only behind a snapshot it has saved or
+			// installed, so this means the storage lost one. Sending it would
+			// leave the peer's nextIndex at or below the base, and the same
+			// snapshot would be sent again every interval.
+			err = fmt.Errorf("%w: it ends at %d, before the log's base %d", errLocalSnapshot, snap.LastIncludedIndex, base)
 		}
 		var reply InstallSnapshotReply
 		if err == nil {
@@ -90,6 +104,11 @@ func (n *Node) handleInstallSnapshotReply(peer string, args InstallSnapshotArgs,
 		s.outstanding = false
 		n.snapshotSends[peer] = s
 	}
+	if errors.Is(err, errLocalSnapshot) {
+		n.logger.Warn("cannot send a snapshot",
+			"term", n.currentTerm, "role", n.role.String(), "peer", peer, "err", err)
+		return
+	}
 	if err != nil {
 		n.logger.Debug("InstallSnapshot failed",
 			"term", n.currentTerm, "role", n.role.String(), "peer", peer, "args_term", args.Term, "err", err)
@@ -117,7 +136,7 @@ func (n *Node) handleInstallSnapshotReply(peer string, args InstallSnapshotArgs,
 	if index+1 > n.nextIndex[peer] {
 		n.nextIndex[peer] = index + 1
 	}
-	n.logger.Debug("peer installed the snapshot",
+	n.logger.Info("peer installed the snapshot",
 		"term", n.currentTerm, "role", n.role.String(), "peer", peer, "snapshot_index", index,
 		"next_index", n.nextIndex[peer])
 	n.advanceCommitIndex()

@@ -45,7 +45,7 @@
 // cannot miss a write committed before it (§8, DECISIONS.md D021). With a
 // SnapshotThreshold, every node also saves a snapshot of its state machine
 // every so many entries and discards the log entries it covers, except the
-// last few, and a restarted node resumes from the snapshot (§7, DECISIONS.md
+// last SnapshotThreshold of them, and a restarted node resumes from the snapshot (§7, DECISIONS.md
 // D027, D030). A leader sends its snapshot with InstallSnapshot to a peer that
 // needs entries it has discarded (sendsnapshot.go), and a follower that
 // receives one replaces its log and state with it, unless it already has the

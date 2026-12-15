@@ -328,22 +328,22 @@ func TestAppendEntriesOnLogWithBase(t *testing.T) {
 // TestLeaderRequestsOnLogWithBase checks the AppendEntries a leader builds
 // from a log whose sentinel is at index 5, for each nextIndex a peer can be
 // at: PrevLogIndex and PrevLogTerm name the entry before nextIndex, and
-// Entries runs from nextIndex to the end. A peer whose nextIndex would need
-// an entry below the sentinel gets nothing, since that needs a snapshot.
+// Entries runs from nextIndex to the end. A peer whose nextIndex needs an
+// entry at or below the sentinel needs a snapshot (sendsnapshot_test.go) and
+// meanwhile gets a heartbeat after the sentinel.
 func TestLeaderRequestsOnLogWithBase(t *testing.T) {
 	tests := []struct {
 		next         int
-		wantSent     bool
 		wantPrev     int
 		wantPrevTerm int
 		wantEntries  []int // terms
 	}{
-		{next: 9, wantSent: true, wantPrev: 8, wantPrevTerm: 3, wantEntries: nil},
-		{next: 8, wantSent: true, wantPrev: 7, wantPrevTerm: 3, wantEntries: []int{3}},
-		{next: 7, wantSent: true, wantPrev: 6, wantPrevTerm: 2, wantEntries: []int{3, 3}},
-		{next: 6, wantSent: true, wantPrev: 5, wantPrevTerm: 2, wantEntries: []int{2, 3, 3}}, // prev is the sentinel
-		{next: 5, wantSent: false}, // prev is below the sentinel
-		{next: 1, wantSent: false},
+		{next: 9, wantPrev: 8, wantPrevTerm: 3, wantEntries: nil},
+		{next: 8, wantPrev: 7, wantPrevTerm: 3, wantEntries: []int{3}},
+		{next: 7, wantPrev: 6, wantPrevTerm: 2, wantEntries: []int{3, 3}},
+		{next: 6, wantPrev: 5, wantPrevTerm: 2, wantEntries: []int{2, 3, 3}}, // prev is the sentinel
+		{next: 5, wantPrev: 5, wantPrevTerm: 2, wantEntries: nil},            // needs a snapshot: heartbeat after the sentinel
+		{next: 1, wantPrev: 5, wantPrevTerm: 2, wantEntries: nil},
 	}
 	for _, tt := range tests {
 		t.Run(fmt.Sprintf("nextIndex %d", tt.next), func(t *testing.T) {
@@ -356,17 +356,12 @@ func TestLeaderRequestsOnLogWithBase(t *testing.T) {
 			n.leaderCtx = context.Background()
 			n.nextIndex = map[string]int{"n2": tt.next, "n3": 9}
 			n.matchIndex = map[string]int{"n2": 0, "n3": 0}
+			n.snapshotSends = map[string]snapshotSend{}
 			n.sendAppendEntriesTo("n2")
 			n.mu.Unlock()
 			n.WaitForRPCs()
 
 			sent := tr.appendEntriesSent()
-			if !tt.wantSent {
-				if len(sent) != 0 {
-					t.Fatalf("sent %+v, want nothing: the entries before nextIndex are compacted", sent)
-				}
-				return
-			}
 			if len(sent) != 1 {
 				t.Fatalf("sent %d requests, want 1", len(sent))
 			}

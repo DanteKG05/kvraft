@@ -15,7 +15,8 @@ import (
 // Figure 2 of the paper. The RequestVote receiver is in requestvote.go,
 // the election timer and candidate side in election.go, the AppendEntries
 // receiver (including its log rules) in appendentries.go, the
-// InstallSnapshot receiver in installsnapshot.go, the leader's
+// InstallSnapshot receiver in installsnapshot.go and its sender in
+// sendsnapshot.go, the leader's
 // heartbeat timer in heartbeat.go, and the leader side of log replication
 // (Propose, nextIndex, matchIndex, advancing commitIndex) in
 // replication.go. The apply loop, which feeds committed entries to the
@@ -167,11 +168,8 @@ type Node struct {
 	// Config.SnapshotThreshold. lastSnapshot is the index at which the node
 	// last tried to save a snapshot of its own, or that of the last one it
 	// started from or saved for the leader.
-	// storedOnAll is the highest index this node knows every member has
-	// stored; it never decreases, and is 0 again after a restart.
 	snapshotThreshold int
 	lastSnapshot      int
-	storedOnAll       int
 
 	// Volatile state on all servers (Figure 2).
 
@@ -192,6 +190,10 @@ type Node struct {
 	// matchIndex is, for each peer, the index of the highest log entry
 	// known to be replicated on that peer (initialized to 0).
 	matchIndex map[string]int
+	// snapshotSends is what the leader remembers of the snapshots it sends,
+	// by peer: whether one is outstanding, and when the next may start
+	// (sendsnapshot.go).
+	snapshotSends map[string]snapshotSend
 }
 
 // Config holds everything NewNode needs to build a Node. Required fields
@@ -250,9 +252,10 @@ type Config struct {
 	Rand *rand.Rand
 	// SnapshotThreshold is how many entries the node applies between two
 	// snapshots of the state machine. After saving one, it discards from its
-	// log the entries the snapshot covers that every node has stored (§7,
-	// DECISIONS.md D027). Optional: zero means no snapshots, so the log only
-	// grows. Must not be negative.
+	// log the entries the snapshot covers, except the last SnapshotThreshold of
+	// them, which a peer that is only a little behind can still be sent
+	// (§7, DECISIONS.md D030). Optional: zero means no snapshots, so the log
+	// only grows. Must not be negative.
 	SnapshotThreshold int
 }
 

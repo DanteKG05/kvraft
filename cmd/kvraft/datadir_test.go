@@ -268,8 +268,8 @@ func TestRestartFromSnapshot(t *testing.T) {
 
 	p := raft.NewFilePersister(filepath.Join(dir, stateFileName))
 	t.Cleanup(func() { closePersister(p) })
-	if base, _, err := p.LoadLogBase(); err != nil || base != 6 {
-		t.Fatalf("LoadLogBase = (%d, %v), want 6: the no-op and five writes, a snapshot every 3", base, err)
+	if base, _, err := p.LoadLogBase(); err != nil || base != 3 {
+		t.Fatalf("LoadLogBase = (%d, %v), want 3: a snapshot at 6 (the no-op and five writes, a snapshot every 3), keeping the last 3 entries", base, err)
 	}
 
 	second := startOverDirWithSnapshots(t, dir, 3)

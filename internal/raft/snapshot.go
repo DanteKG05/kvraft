@@ -2,7 +2,7 @@ package raft
 
 // This file holds when a node takes a snapshot and compacts its log (§7).
 // Every node does so on its own, leader or follower, as the paper has it. See
-// DECISIONS.md D027.
+// DECISIONS.md D027 and D030.
 //
 // The order is what makes it safe: the snapshot is saved first, and only then
 // are entries it covers discarded, so a crash in between leaves a snapshot
@@ -48,18 +48,15 @@ func (n *Node) maybeSnapshot(index int) {
 }
 
 // compactLog discards, from the Persister's log and then from the node's, the
-// entries through snapshotIndex that every node has stored: the snapshot just
-// saved covers them, and no peer will need them from this node even if it
-// leads later (§7, D027). While a peer is down or behind, the entries it
-// lacks stay, until a later snapshot. The caller must hold n.mu.
+// entries the snapshot just saved covers, except the last snapshotThreshold of
+// them (§7, D030). The entries kept let a leader bring a peer that is a little
+// behind up to date with AppendEntries instead of sending the whole state; a
+// peer that needs older ones is sent the snapshot (sendsnapshot.go). The caller
+// must hold n.mu.
 func (n *Node) compactLog(snapshotIndex int) {
-	index := min(snapshotIndex, n.storedOnAll)
+	index := snapshotIndex - n.snapshotThreshold
 	if index <= n.baseIndex {
-		// Usually a peer that is down or far behind.
-		n.logger.Info("saved a snapshot but kept the log: a node may still need the entries",
-			"term", n.currentTerm, "role", n.role.String(), "snapshot_index", snapshotIndex,
-			"stored_on_all", n.storedOnAll, "base_index", n.baseIndex)
-		return
+		return // the first snapshots, or a log that is already compacted this far
 	}
 	// Under n.mu, so that the two logs change together: see D016.
 	if err := n.persister.CompactLog(index); err != nil {
@@ -68,14 +65,8 @@ func (n *Node) compactLog(snapshotIndex int) {
 		return
 	}
 	n.discardLogPrefix(index)
-	// A peer that refused requests can have a nextIndex at or below the new
-	// base, from where nothing could be sent to it, not even a heartbeat. It
-	// has the entry at the base, so send from the one after.
-	if n.role == Leader {
-		for _, p := range n.peers {
-			n.nextIndex[p] = max(n.nextIndex[p], n.baseIndex+1)
-		}
-	}
+	// A leader's peer whose nextIndex is now at or below the base is sent the
+	// snapshot by its next request (sendAppendEntriesTo).
 	n.logger.Info("compacted the log",
 		"term", n.currentTerm, "role", n.role.String(), "base_index", index, "snapshot_index", snapshotIndex)
 }

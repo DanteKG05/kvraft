@@ -23,10 +23,13 @@ import (
 type scriptedTransport struct {
 	vote          func(ctx context.Context, peer string, args RequestVoteArgs) (RequestVoteReply, error)
 	appendEntries func(ctx context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error)
+	// installSnapshot is optional; without it InstallSnapshot fails.
+	installSnapshot func(ctx context.Context, peer string, args InstallSnapshotArgs) (InstallSnapshotReply, error)
 
-	mu      sync.Mutex
-	calls   []RequestVoteArgs
-	appends []AppendEntriesArgs
+	mu        sync.Mutex
+	calls     []RequestVoteArgs
+	appends   []AppendEntriesArgs
+	snapshots []InstallSnapshotArgs
 }
 
 func (s *scriptedTransport) RequestVote(ctx context.Context, peer string, args RequestVoteArgs) (RequestVoteReply, error) {
@@ -46,9 +49,23 @@ func (s *scriptedTransport) AppendEntries(ctx context.Context, peer string, args
 	return s.appendEntries(ctx, peer, args)
 }
 
-// InstallSnapshot fails: no leader sends one yet.
-func (s *scriptedTransport) InstallSnapshot(context.Context, string, InstallSnapshotArgs) (InstallSnapshotReply, error) {
-	return InstallSnapshotReply{}, errors.New("unreachable")
+// InstallSnapshot records the request and fails unless the test set
+// installSnapshot.
+func (s *scriptedTransport) InstallSnapshot(ctx context.Context, peer string, args InstallSnapshotArgs) (InstallSnapshotReply, error) {
+	s.mu.Lock()
+	s.snapshots = append(s.snapshots, args)
+	s.mu.Unlock()
+	if s.installSnapshot == nil {
+		return InstallSnapshotReply{}, errors.New("unreachable")
+	}
+	return s.installSnapshot(ctx, peer, args)
+}
+
+// snapshotsSent returns a copy of every InstallSnapshotArgs sent so far.
+func (s *scriptedTransport) snapshotsSent() []InstallSnapshotArgs {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]InstallSnapshotArgs(nil), s.snapshots...)
 }
 
 // appendEntriesSent returns a copy of every AppendEntriesArgs sent so far:

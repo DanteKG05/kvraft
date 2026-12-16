@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -550,6 +551,9 @@ func TestSettersRejectInvalidValues(t *testing.T) {
 		{"drop rate above 1", func() { net.SetDropRate(1.5) }},
 		{"NaN drop rate", func() { net.SetDropRate(nanFloat()) }},
 		{"negative delay", func() { net.SetMaxDelay(-time.Millisecond) }},
+		{"negative duplicate rate", func() { net.SetDuplicateRate(-0.1) }},
+		{"duplicate rate above 1", func() { net.SetDuplicateRate(1.5) }},
+		{"NaN duplicate rate", func() { net.SetDuplicateRate(nanFloat()) }},
 		{"nil handler", func() { net.Register("n1", nil) }},
 	}
 	for _, tt := range tests {
@@ -578,6 +582,7 @@ func TestConcurrentUse(t *testing.T) {
 	ids := []string{"n1", "n2", "n3"}
 	errs := make(chan error, 6*2*200)
 	var wg sync.WaitGroup
+	net.SetDuplicateRate(0.5)
 	for _, from := range ids {
 		for _, to := range ids {
 			if from == to {
@@ -604,6 +609,7 @@ func TestConcurrentUse(t *testing.T) {
 		net.Heal()
 		net.SetDropRate(0)
 		net.SetMaxDelay(0)
+		net.SetDuplicateRate(float64(i%2) / 2)
 		net.Register("n3", nodes["n3"])
 	}
 	wg.Wait()
@@ -663,5 +669,192 @@ func TestInstallSnapshotDelivery(t *testing.T) {
 	}
 	if n := nodes["n3"].calls(); n != 0 {
 		t.Errorf("n3 handled %d RPCs, want 0", n)
+	}
+}
+
+// appendTerms returns the terms of the AppendEntries r has been given, in
+// order. The duplication tests number their requests with Term.
+func (r *recorder) appendTerms() []int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var terms []int
+	for _, a := range r.appends {
+		terms = append(terms, a.Term)
+	}
+	return terms
+}
+
+// sendNumbered sends AppendEntries with terms from, from+1, ..., to from n1
+// to n2, and checks that each call returns the reply to its own request.
+func sendNumbered(t *testing.T, net *Network, from, to int) {
+	t.Helper()
+	for i := from; i <= to; i++ {
+		reply, err := net.Endpoint("n1").AppendEntries(context.Background(), "n2", raft.AppendEntriesArgs{Term: i})
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		if reply.Term != i {
+			t.Errorf("request %d got the reply to request %d", i, reply.Term)
+		}
+	}
+}
+
+// TestDuplicateRateExtremes checks that rate 0, the default, never delivers
+// a request twice, and that rate 1 delivers every one twice, the second time
+// right after the next request.
+func TestDuplicateRateExtremes(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		set  func(*Network)
+		want []int
+	}{
+		{"default", func(*Network) {}, []int{1, 2, 3, 4}},
+		{"rate 0", func(n *Network) { n.SetDuplicateRate(0) }, []int{1, 2, 3, 4}},
+		// The copy of the last request is still held.
+		{"rate 1", func(n *Network) { n.SetDuplicateRate(1) }, []int{1, 2, 1, 3, 2, 4, 3}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			net, nodes := newCluster(t, 1, 2)
+			tt.set(net)
+			sendNumbered(t, net, 1, 4)
+			if got := nodes["n2"].appendTerms(); !slices.Equal(got, tt.want) {
+				t.Errorf("n2 received requests %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDuplicatesAreSeeded(t *testing.T) {
+	const n = 200
+	run := func(seed uint64) []int {
+		net, nodes := newCluster(t, seed, 2)
+		net.SetDuplicateRate(0.5)
+		sendNumbered(t, net, 1, n)
+		return nodes["n2"].appendTerms()
+	}
+
+	first := run(42)
+	if again := run(42); !slices.Equal(first, again) {
+		t.Errorf("same seed delivered different sequences:\n%v\n%v", first, again)
+	}
+	if other := run(43); slices.Equal(first, other) {
+		t.Errorf("seeds 42 and 43 delivered the same sequence: %v", first)
+	}
+	if second := len(first) - n; second < n/4 || second > 3*n/4 {
+		t.Errorf("%d of %d requests delivered twice at rate 0.5", second, n)
+	}
+}
+
+// TestDuplicateDirectionsAreSeparate checks that a held copy is released only
+// by a request from the same sender to the same receiver.
+func TestDuplicateDirectionsAreSeparate(t *testing.T) {
+	net, nodes := newCluster(t, 1, 3)
+	net.SetDuplicateRate(1)
+	sendNumbered(t, net, 1, 1)
+	net.SetDuplicateRate(0)
+	for _, other := range []struct{ from, to string }{{"n3", "n2"}, {"n2", "n1"}, {"n1", "n3"}} {
+		if err := ping(net, other.from, other.to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := nodes["n2"].appendTerms(); len(got) != 2 {
+		t.Errorf("n2 received requests %v, want only its own two, neither a copy", got)
+	}
+	sendNumbered(t, net, 2, 2)
+	if got, want := nodes["n2"].appendTerms(), []int{1, 1, 2, 1}; !slices.Equal(got, want) {
+		// The second 1 is the ping from n3.
+		t.Errorf("n2 received requests %v, want %v", got, want)
+	}
+}
+
+// TestDuplicateHeldThroughFaults checks that a copy waits while nothing
+// reaches its receiver, whether the link is cut or requests are lost, and
+// then goes to whatever handler is registered.
+func TestDuplicateHeldThroughFaults(t *testing.T) {
+	net, nodes := newCluster(t, 1, 2)
+	net.SetDuplicateRate(1)
+	sendNumbered(t, net, 1, 1)
+	net.SetDuplicateRate(0)
+
+	net.Partition([]string{"n1"}, []string{"n2"})
+	if err := ping(net, "n1", "n2"); !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("across a partition: err = %v, want ErrUnreachable", err)
+	}
+	net.Heal()
+	net.SetDropRate(1)
+	if err := ping(net, "n1", "n2"); !errors.Is(err, ErrDropped) {
+		t.Fatalf("on a lossy link: err = %v, want ErrDropped", err)
+	}
+	net.SetDropRate(0)
+	restarted := &recorder{id: "n2"}
+	net.Register("n2", restarted)
+
+	sendNumbered(t, net, 2, 2)
+	if got, want := restarted.appendTerms(), []int{2, 1}; !slices.Equal(got, want) {
+		t.Errorf("the new handler received requests %v, want %v", got, want)
+	}
+	if got, want := nodes["n2"].appendTerms(), []int{1}; !slices.Equal(got, want) {
+		t.Errorf("the old handler received requests %v, want %v", got, want)
+	}
+}
+
+// TestDuplicateAfterLostReply checks that losing a reply does not affect the
+// second delivery: the request reached the receiver, so it is duplicated.
+func TestDuplicateAfterLostReply(t *testing.T) {
+	net, nodes := newCluster(t, 1, 2)
+	net.SetDuplicateRate(1)
+	nodes["n2"].onAppend = func() { net.Partition([]string{"n1"}, []string{"n2"}) }
+	if err := ping(net, "n1", "n2"); !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("partitioned while handling: err = %v, want ErrUnreachable", err)
+	}
+	nodes["n2"].onAppend = nil
+	net.Heal()
+	net.SetDuplicateRate(0)
+	sendNumbered(t, net, 2, 2)
+	if got, want := nodes["n2"].appendTerms(), []int{1, 2, 1}; !slices.Equal(got, want) {
+		t.Errorf("n2 received requests %v, want %v", got, want)
+	}
+}
+
+// TestDuplicateEveryRPC checks that all three RPCs are duplicated, that a
+// request of one kind releases the copy of another, and that the two
+// deliveries of a request share no bytes with each other or the sender.
+func TestDuplicateEveryRPC(t *testing.T) {
+	net, nodes := newCluster(t, 1, 2)
+	net.SetDuplicateRate(1)
+	ep := net.Endpoint("n1")
+	ctx := context.Background()
+	n2 := nodes["n2"]
+
+	command, data := []byte("cmd"), []byte("state")
+	if _, err := ep.AppendEntries(ctx, "n2", raft.AppendEntriesArgs{Term: 1, Entries: []raft.LogEntry{{Term: 1, Command: command}}}); err != nil {
+		t.Fatal(err)
+	}
+	// Neither the sender nor the receiver of the first delivery can reach
+	// into the second.
+	command[0] = 'X'
+	n2.appends[0].Entries[0].Command[1] = 'X'
+	if _, err := ep.InstallSnapshot(ctx, "n2", raft.InstallSnapshotArgs{Term: 2, Snapshot: raft.Snapshot{Data: data}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(n2.appends) != 2 || string(n2.appends[1].Entries[0].Command) != "cmd" {
+		t.Fatalf("n2 received AppendEntries %+v, want a second copy with command %q", n2.appends, "cmd")
+	}
+
+	data[0] = 'X'
+	n2.installs[0].Snapshot.Data[1] = 'X'
+	vote := raft.RequestVoteArgs{Term: 3, CandidateID: "n1"}
+	if _, err := ep.RequestVote(ctx, "n2", vote); err != nil {
+		t.Fatal(err)
+	}
+	if len(n2.installs) != 2 || string(n2.installs[1].Snapshot.Data) != "state" {
+		t.Fatalf("n2 received InstallSnapshot %+v, want a second copy with data %q", n2.installs, "state")
+	}
+
+	if err := ping(net, "n1", "n2"); err != nil {
+		t.Fatal(err)
+	}
+	if want := []raft.RequestVoteArgs{vote, vote}; !slices.Equal(n2.votes, want) {
+		t.Errorf("n2 received votes %+v, want %+v", n2.votes, want)
 	}
 }

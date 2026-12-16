@@ -21,6 +21,7 @@ import (
 //   - Partition cuts links between nodes until Heal.
 //   - SetDropRate loses requests and replies with a given probability.
 //   - SetMaxDelay delays each request by a random duration.
+//   - SetDuplicateRate delivers some requests a second time, later.
 //
 // Because the handler runs on the sender's goroutine, a sender must not
 // hold a lock the receiver's handler needs while it waits for a reply. A
@@ -31,7 +32,7 @@ import (
 // until the caller's context expires, so tests do not wait on timeouts;
 // Raft's own timers decide when to retry.
 //
-// Random choices (drops, delays) come from a generator seeded in
+// Random choices (drops, delays, duplicates) come from a generator seeded in
 // NewNetwork, so a sequence of RPCs sent one after another sees the same
 // faults on every run. RPCs sent concurrently, as a Raft candidate or
 // leader sends them, draw from the generator in scheduling order, so for
@@ -52,8 +53,17 @@ type Network struct {
 	cut      map[link]bool
 	dropRate float64
 	maxDelay time.Duration
-	rng      *rand.Rand
+	dupRate  float64
+	// held has, for a direction of a link, the second delivery of a
+	// duplicated request that is still to be made (SetDuplicateRate).
+	// There is at most one: the request that releases it is the only one
+	// that can put another in its place.
+	held map[direction]func(Handler)
+	rng  *rand.Rand
 }
+
+// direction is one way along a link: from a sender to a receiver.
+type direction struct{ from, to string }
 
 // link is an undirected connection between two nodes, stored with a <= b so
 // that (x, y) and (y, x) are the same key.
@@ -66,14 +76,15 @@ func newLink(x, y string) link {
 	return link{x, y}
 }
 
-// NewNetwork returns a network with no nodes, no partitions, no drops and
-// no delay. seed fixes the random choices made once drops or delays are
-// enabled.
+// NewNetwork returns a network with no nodes, no partitions, no drops, no
+// delay and no duplicates. seed fixes the random choices made once drops,
+// delays or duplicates are enabled.
 func NewNetwork(seed uint64) *Network {
 	return &Network{
 		sleep:    sleepCtx,
 		handlers: make(map[string]Handler),
 		cut:      make(map[link]bool),
+		held:     make(map[direction]func(Handler)),
 		rng:      rand.New(rand.NewPCG(seed, seed)),
 	}
 }
@@ -116,7 +127,7 @@ func (n *Network) Partition(a, b []string) {
 }
 
 // Heal restores every link cut by Partition. It does not change the drop
-// rate or delay.
+// rate, delay or duplicate rate.
 func (n *Network) Heal() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -148,11 +159,36 @@ func (n *Network) SetMaxDelay(d time.Duration) {
 	n.maxDelay = d
 }
 
+// SetDuplicateRate makes the network deliver each request, with probability
+// p, a second time. The first delivery is made as usual. The second is held
+// until the next request from the same sender reaches the same receiver, and
+// is made right after that one, so the receiver gets an old request after a
+// newer one. The sender of the newer request waits for both. The reply to a
+// second delivery is discarded: a call returns one reply, the one to its own
+// request's first delivery.
+//
+// Only a request that reaches its receiver is duplicated, and only such a
+// request releases the copies held for its direction. A held copy therefore
+// outlasts a partition, Heal, later rate changes (0 makes no new copies) and
+// Register, which hands it to the new handler. A copy that no later request
+// follows is never delivered.
+//
+// It panics unless 0 <= p <= 1.
+func (n *Network) SetDuplicateRate(p float64) {
+	if !(p >= 0 && p <= 1) { // also rejects NaN
+		panic(fmt.Sprintf("transport: duplicate rate %v not in [0, 1]", p))
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.dupRate = p
+}
+
 // fate is what the network decided for one RPC before sending it.
 type fate struct {
 	dropRequest bool
 	dropReply   bool
 	delay       time.Duration
+	duplicate   bool
 }
 
 // decide draws the random faults for one RPC. It draws the same number of
@@ -168,6 +204,9 @@ func (n *Network) decide() fate {
 	}
 	if n.maxDelay > 0 {
 		f.delay = time.Duration(n.rng.Int64N(int64(n.maxDelay) + 1))
+	}
+	if n.dupRate > 0 {
+		f.duplicate = n.rng.Float64() < n.dupRate
 	}
 	return f
 }
@@ -195,6 +234,20 @@ func (n *Network) linkUp(from, to string) bool {
 	return !n.cut[newLink(from, to)]
 }
 
+// swapHeld returns the second delivery held for d, or nil, which the caller
+// must now make, and holds next in its place; a nil next holds nothing.
+func (n *Network) swapHeld(d direction, next func(Handler)) func(Handler) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	due := n.held[d]
+	if next != nil {
+		n.held[d] = next
+	} else {
+		delete(n.held, d)
+	}
+	return due
+}
+
 // Endpoint is one node's view of a Network: it sends RPCs from that node.
 // It implements raft.Transport.
 type Endpoint struct {
@@ -213,27 +266,34 @@ func (e *Endpoint) RequestVote(ctx context.Context, peer string, args raft.Reque
 
 // AppendEntries delivers a deep copy of args to peer's HandleAppendEntries
 // (§5.3). The copy is taken before any delay, so the receiver never shares
-// Entries or any Command with the sender, as raft.Transport requires.
+// Entries or any Command with the sender, as raft.Transport requires. A
+// duplicated request's two deliveries do not share them with each other
+// either.
 func (e *Endpoint) AppendEntries(ctx context.Context, peer string, args raft.AppendEntriesArgs) (raft.AppendEntriesReply, error) {
 	args.Entries = cloneEntries(args.Entries)
 	return call(ctx, e, peer, func(h Handler) raft.AppendEntriesReply {
-		return h.HandleAppendEntries(args)
+		delivered := args
+		delivered.Entries = cloneEntries(args.Entries)
+		return h.HandleAppendEntries(delivered)
 	})
 }
 
 // InstallSnapshot delivers a deep copy of args to peer's
 // HandleInstallSnapshot (§7). As for AppendEntries, the copy is taken before
 // any delay, so the receiver never shares the snapshot's Data with the
-// sender.
+// sender, and each delivery of it gets its own.
 func (e *Endpoint) InstallSnapshot(ctx context.Context, peer string, args raft.InstallSnapshotArgs) (raft.InstallSnapshotReply, error) {
 	args.Snapshot.Data = bytes.Clone(args.Snapshot.Data)
 	return call(ctx, e, peer, func(h Handler) raft.InstallSnapshotReply {
-		return h.HandleInstallSnapshot(args)
+		delivered := args
+		delivered.Snapshot.Data = bytes.Clone(args.Snapshot.Data)
+		return h.HandleInstallSnapshot(delivered)
 	})
 }
 
 // call is the delivery path shared by the RPCs. handle invokes the right
-// Handler method; Reply is the RPC's reply type.
+// Handler method, and is called a second time, for a later call to make, if
+// the request is duplicated; Reply is the RPC's reply type.
 //
 // The link is checked when the request is delivered and again when the
 // reply comes back, so a partition made while a request is delayed, or
@@ -260,6 +320,15 @@ func call[Reply any](ctx context.Context, e *Endpoint, peer string, handle func(
 		return zero, err
 	}
 	reply := handle(h)
+	// The request has arrived, so a copy of an earlier one that is on its
+	// way arrives behind it, whatever then happens to its reply.
+	var second func(Handler)
+	if f.duplicate {
+		second = func(h Handler) { handle(h) }
+	}
+	if earlier := e.net.swapHeld(direction{e.id, peer}, second); earlier != nil {
+		earlier(h)
+	}
 	if !e.net.linkUp(peer, e.id) {
 		return zero, fmt.Errorf("%w: reply %s -> %s", ErrUnreachable, peer, e.id)
 	}

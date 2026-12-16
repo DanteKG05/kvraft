@@ -5,8 +5,8 @@
 // Why an in-memory network first: Raft's hard cases (split votes, a leader
 // cut off from the majority, lost replies, a lagging follower catching up)
 // all come from the network misbehaving. Network runs every node of a
-// cluster inside one process and lets a test partition nodes, drop messages
-// and delay them. Faults come from a seeded generator, so their rates are
+// cluster inside one process and lets a test partition nodes and drop, delay
+// and duplicate messages. Faults come from a seeded generator, so their rates are
 // reproducible and a sequence of RPCs sent one at a time replays exactly.
 // That makes the election and replication tests in M1 and M2, and the
 // fault-injection harness in M6, possible without sockets or sleeps on a
@@ -24,7 +24,8 @@ import (
 // node when a RequestVote, AppendEntries or InstallSnapshot arrives.
 // *raft.Node satisfies it, with every receiver rule of Figures 2 and 13.
 //
-// Handlers may be called concurrently from many goroutines and should return
+// Handlers may be called concurrently from many goroutines, may be given a
+// request they have handled before, even after newer ones, and should return
 // promptly. HandleInstallSnapshot is the exception: it takes time in
 // proportion to the snapshot's size and waits for an Apply or a snapshot in
 // progress. The in-memory Network runs it, like the others, on the sender's

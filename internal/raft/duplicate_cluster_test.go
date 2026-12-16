@@ -14,28 +14,62 @@ import (
 // D031). settle checks Election Safety and State Machine Safety after every
 // step, as in every cluster test.
 
-// repeatCounter passes a node's RPCs through and counts the AppendEntries
-// with entries that the node has been given before. Heartbeats are left out:
-// a leader sends identical ones without any help from the network.
+// repeatCounter passes a node's RPCs through and counts the requests the node
+// has been given before: AppendEntries with entries, and InstallSnapshot.
+// Heartbeats are left out, since a leader sends identical ones without any
+// help from the network. Nothing in these tests makes a leader resend the
+// other two after they have arrived, so a repeat is the network's copy.
 type repeatCounter struct {
 	*raft.Node
 
-	mu      sync.Mutex
-	seen    map[string]bool
-	repeats int
+	mu              sync.Mutex
+	seen            map[string]bool
+	appendRepeats   int
+	snapshotRepeats int
+}
+
+// countRepeats registers a repeatCounter in front of every node of c.
+func countRepeats(c *cluster) map[string]*repeatCounter {
+	counters := make(map[string]*repeatCounter)
+	for _, id := range c.ids {
+		counters[id] = &repeatCounter{Node: c.nodes[id], seen: make(map[string]bool)}
+		c.net.Register(id, counters[id])
+	}
+	return counters
+}
+
+// count adds one to n if the request key names has arrived before.
+func (r *repeatCounter) count(key string, n *int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.seen[key] {
+		*n++
+	}
+	r.seen[key] = true
+}
+
+// repeats returns how many repeated AppendEntries and InstallSnapshot
+// requests the counters have seen between them.
+func repeats(counters map[string]*repeatCounter) (appends, snapshots int) {
+	for _, r := range counters {
+		r.mu.Lock()
+		appends += r.appendRepeats
+		snapshots += r.snapshotRepeats
+		r.mu.Unlock()
+	}
+	return appends, snapshots
 }
 
 func (r *repeatCounter) HandleAppendEntries(args raft.AppendEntriesArgs) raft.AppendEntriesReply {
 	if len(args.Entries) > 0 {
-		key := fmt.Sprintf("%v", args)
-		r.mu.Lock()
-		if r.seen[key] {
-			r.repeats++
-		}
-		r.seen[key] = true
-		r.mu.Unlock()
+		r.count(fmt.Sprintf("append %v", args), &r.appendRepeats)
 	}
 	return r.Node.HandleAppendEntries(args)
+}
+
+func (r *repeatCounter) HandleInstallSnapshot(args raft.InstallSnapshotArgs) raft.InstallSnapshotReply {
+	r.count(fmt.Sprintf("snapshot %v", args), &r.snapshotRepeats)
+	return r.Node.HandleInstallSnapshot(args)
 }
 
 // TestClusterToleratesDuplicates replicates through two leader changes while
@@ -49,11 +83,7 @@ func TestClusterToleratesDuplicates(t *testing.T) {
 		for seed := range uint64(10) {
 			t.Run(fmt.Sprintf("rate %v, seed %d", rate, seed), func(t *testing.T) {
 				c, logs := newAppliedCluster(t, 3, seed)
-				counters := make(map[string]*repeatCounter)
-				for _, id := range c.ids {
-					counters[id] = &repeatCounter{Node: c.nodes[id], seen: make(map[string]bool)}
-					c.net.Register(id, counters[id])
-				}
+				counters := countRepeats(c)
 				c.net.SetDuplicateRate(rate)
 
 				old := c.electLeader()
@@ -74,9 +104,19 @@ func TestClusterToleratesDuplicates(t *testing.T) {
 
 				c.net.Heal()
 				c.converge()
-				last := c.electLeader()
+
+				// The second change: cut the new leader off as well.
+				others := otherIDs(c.ids, next.ID)
+				c.net.Partition([]string{next.ID}, others)
+				var last raft.Status
+				c.fireUntil(100, "a leader among "+fmt.Sprint(others), func() bool {
+					var ok bool
+					last, ok = c.leaderAmong(others, next.Term)
+					return ok
+				})
 				c.propose(last.ID, "e")
 				c.propose(last.ID, "f")
+				c.net.Heal()
 				final := c.converge()
 
 				got := slices.DeleteFunc(commands(final), func(cmd string) bool { return cmd == "" })
@@ -87,7 +127,6 @@ func TestClusterToleratesDuplicates(t *testing.T) {
 				for i, e := range final {
 					applied = append(applied, appliedEntry{i + 1, string(e.Command)})
 				}
-				repeats := 0
 				for _, id := range c.ids {
 					if err := c.waitApplied(id, len(final), final[len(final)-1].Term); err != nil {
 						t.Fatalf("%s: %v", id, err)
@@ -95,14 +134,11 @@ func TestClusterToleratesDuplicates(t *testing.T) {
 					if got := logs[id].get(); !slices.Equal(got, applied) {
 						t.Errorf("%s applied %v, want %v", id, got, applied)
 					}
-					counters[id].mu.Lock()
-					repeats += counters[id].repeats
-					counters[id].mu.Unlock()
 				}
 				// At rate 0.5 which request is duplicated depends on the order
 				// of the leader's parallel sends (D006), so only rate 1
 				// guarantees that some entries arrived twice.
-				if rate == 1 && repeats == 0 {
+				if appends, _ := repeats(counters); rate == 1 && appends == 0 {
 					t.Error("no node was given the same entries twice; the test exercised no duplicates")
 				}
 			})
@@ -125,6 +161,7 @@ func TestClusterInstallsSnapshotWithDuplicates(t *testing.T) {
 					return logs[id]
 				},
 			})
+			counters := countRepeats(c)
 			c.net.SetDuplicateRate(1)
 			w := &writer{c: c}
 			leader := c.electLeader()
@@ -142,6 +179,9 @@ func TestClusterInstallsSnapshotWithDuplicates(t *testing.T) {
 			current := c.electLeader()
 			w.write(current.ID, testThreshold)
 			checkSameState(c, logs, current)
+			if _, snapshots := repeats(counters); snapshots == 0 {
+				t.Error("no InstallSnapshot arrived twice; the test exercised no duplicated snapshot")
+			}
 		})
 	}
 }

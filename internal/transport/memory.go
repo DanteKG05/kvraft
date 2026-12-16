@@ -54,10 +54,10 @@ type Network struct {
 	dropRate float64
 	maxDelay time.Duration
 	dupRate  float64
-	// held has, for a direction of a link, the second delivery of a
-	// duplicated request that is still to be made (SetDuplicateRate).
-	// There is at most one: the request that releases it is the only one
-	// that can put another in its place.
+	// held is, for each direction of a link, the second delivery waiting
+	// for the next request to arrive there (SetDuplicateRate). swapHeld
+	// takes it and puts the new one in its place in one step, so there is
+	// never more than one.
 	held map[direction]func(Handler)
 	rng  *rand.Rand
 }
@@ -163,12 +163,14 @@ func (n *Network) SetMaxDelay(d time.Duration) {
 // p, a second time. The first delivery is made as usual. The second is held
 // until the next request from the same sender reaches the same receiver, and
 // is made right after that one, so the receiver gets an old request after a
-// newer one. The sender of the newer request waits for both. The reply to a
-// second delivery is discarded: a call returns one reply, the one to its own
-// request's first delivery.
+// newer one. That order holds for requests sent one at a time on a link; of
+// two in flight together, the copy of either may follow the other in the
+// order their handlers return. The sender of the releasing request waits for
+// both. The reply to a second delivery is discarded: a call returns one reply,
+// the one to its own request's first delivery.
 //
 // Only a request that reaches its receiver is duplicated, and only such a
-// request releases the copies held for its direction. A held copy therefore
+// request releases the copy held for its direction. A held copy therefore
 // outlasts a partition, Heal, later rate changes (0 makes no new copies) and
 // Register, which hands it to the new handler. A copy that no later request
 // follows is never delivered.
@@ -234,8 +236,9 @@ func (n *Network) linkUp(from, to string) bool {
 	return !n.cut[newLink(from, to)]
 }
 
-// swapHeld returns the second delivery held for d, or nil, which the caller
-// must now make, and holds next in its place; a nil next holds nothing.
+// swapHeld holds next for d and returns the copy it replaces, which the
+// caller must now deliver. A nil next holds nothing, and a nil result means
+// that no copy was waiting.
 func (n *Network) swapHeld(d direction, next func(Handler)) func(Handler) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -292,8 +295,8 @@ func (e *Endpoint) InstallSnapshot(ctx context.Context, peer string, args raft.I
 }
 
 // call is the delivery path shared by the RPCs. handle invokes the right
-// Handler method, and is called a second time, for a later call to make, if
-// the request is duplicated; Reply is the RPC's reply type.
+// Handler method; for a duplicated request it is kept, and called again when a
+// later request releases it. Reply is the RPC's reply type.
 //
 // The link is checked when the request is delivered and again when the
 // reply comes back, so a partition made while a request is delayed, or

@@ -750,42 +750,45 @@ func TestDuplicatesAreSeeded(t *testing.T) {
 func TestDuplicateDirectionsAreSeparate(t *testing.T) {
 	net, nodes := newCluster(t, 1, 3)
 	net.SetDuplicateRate(1)
-	sendNumbered(t, net, 1, 1)
+	sendNumbered(t, net, 2, 2)
 	net.SetDuplicateRate(0)
+	// ping sends term 1. Only the first of these reaches n2.
 	for _, other := range []struct{ from, to string }{{"n3", "n2"}, {"n2", "n1"}, {"n1", "n3"}} {
 		if err := ping(net, other.from, other.to); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := nodes["n2"].appendTerms(); len(got) != 2 {
-		t.Errorf("n2 received requests %v, want only its own two, neither a copy", got)
-	}
-	sendNumbered(t, net, 2, 2)
-	if got, want := nodes["n2"].appendTerms(), []int{1, 1, 2, 1}; !slices.Equal(got, want) {
-		// The second 1 is the ping from n3.
+	sendNumbered(t, net, 3, 3)
+	// n2 gets the copy of request 2 behind request 3, not behind n3's ping.
+	if got, want := nodes["n2"].appendTerms(), []int{2, 1, 3, 2}; !slices.Equal(got, want) {
 		t.Errorf("n2 received requests %v, want %v", got, want)
 	}
 }
 
 // TestDuplicateHeldThroughFaults checks that a copy waits while nothing
 // reaches its receiver, whether the link is cut or requests are lost, and
-// then goes to whatever handler is registered.
+// then goes to whatever handler is registered. A request that does not arrive
+// is not duplicated either, so it does not take the held copy's place.
 func TestDuplicateHeldThroughFaults(t *testing.T) {
 	net, nodes := newCluster(t, 1, 2)
 	net.SetDuplicateRate(1)
 	sendNumbered(t, net, 1, 1)
-	net.SetDuplicateRate(0)
+	send := func(term int) error {
+		_, err := net.Endpoint("n1").AppendEntries(context.Background(), "n2", raft.AppendEntriesArgs{Term: term})
+		return err
+	}
 
 	net.Partition([]string{"n1"}, []string{"n2"})
-	if err := ping(net, "n1", "n2"); !errors.Is(err, ErrUnreachable) {
+	if err := send(8); !errors.Is(err, ErrUnreachable) {
 		t.Fatalf("across a partition: err = %v, want ErrUnreachable", err)
 	}
 	net.Heal()
 	net.SetDropRate(1)
-	if err := ping(net, "n1", "n2"); !errors.Is(err, ErrDropped) {
+	if err := send(9); !errors.Is(err, ErrDropped) {
 		t.Fatalf("on a lossy link: err = %v, want ErrDropped", err)
 	}
 	net.SetDropRate(0)
+	net.SetDuplicateRate(0)
 	restarted := &recorder{id: "n2"}
 	net.Register("n2", restarted)
 

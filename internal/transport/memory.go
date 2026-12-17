@@ -19,6 +19,7 @@ import (
 // on the sender's goroutine and returns its reply, after optional faults:
 //
 //   - Partition cuts links between nodes until Heal.
+//   - CutLink cuts one direction of a link until RestoreLink or Heal.
 //   - SetDropRate loses requests and replies with a given probability.
 //   - SetMaxDelay delays each request by a random duration.
 //   - SetDuplicateRate delivers some requests a second time, later.
@@ -48,9 +49,9 @@ type Network struct {
 
 	mu       sync.Mutex
 	handlers map[string]Handler
-	// cut holds the partitioned links. Links are undirected: a cut
-	// stops traffic both ways.
-	cut      map[link]bool
+	// cut holds the directions that carry nothing, neither requests nor
+	// replies. Partition cuts both directions of a link, CutLink one.
+	cut      map[direction]bool
 	dropRate float64
 	maxDelay time.Duration
 	dupRate  float64
@@ -65,17 +66,6 @@ type Network struct {
 // direction is one way along a link: from a sender to a receiver.
 type direction struct{ from, to string }
 
-// link is an undirected connection between two nodes, stored with a <= b so
-// that (x, y) and (y, x) are the same key.
-type link struct{ a, b string }
-
-func newLink(x, y string) link {
-	if x > y {
-		x, y = y, x
-	}
-	return link{x, y}
-}
-
 // NewNetwork returns a network with no nodes, no partitions, no drops, no
 // delay and no duplicates. seed fixes the random choices made once drops,
 // delays or duplicates are enabled.
@@ -83,7 +73,7 @@ func NewNetwork(seed uint64) *Network {
 	return &Network{
 		sleep:    sleepCtx,
 		handlers: make(map[string]Handler),
-		cut:      make(map[link]bool),
+		cut:      make(map[direction]bool),
 		held:     make(map[direction]func(Handler)),
 		rng:      rand.New(rand.NewPCG(seed, seed)),
 	}
@@ -102,7 +92,7 @@ func (n *Network) Register(id string, h Handler) {
 }
 
 // Endpoint returns the raft.Transport that node id uses to send RPCs. The
-// sender's ID is what partitions are checked against. Endpoint can be
+// sender's ID is what cuts are checked against. Endpoint can be
 // called before id registers, which is what lets a raft.Node be built with
 // its transport and then registered as the handler.
 func (n *Network) Endpoint(id string) *Endpoint {
@@ -120,14 +110,35 @@ func (n *Network) Partition(a, b []string) {
 	for _, x := range a {
 		for _, y := range b {
 			if x != y {
-				n.cut[newLink(x, y)] = true
+				n.cut[direction{x, y}] = true
+				n.cut[direction{y, x}] = true
 			}
 		}
 	}
 }
 
-// Heal restores every link cut by Partition. It does not change the drop
-// rate, delay or duplicate rate.
+// CutLink cuts the direction from node from to node to, and leaves the
+// opposite one as it is. Replies are cut like any other message: after
+// CutLink("a", "b"), a request from a to b fails before b's handler runs, and
+// a request from b to a is handled by a but its reply is lost. Cuts
+// accumulate with each other and with those of Partition, until RestoreLink
+// or Heal.
+func (n *Network) CutLink(from, to string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.cut[direction{from, to}] = true
+}
+
+// RestoreLink restores the direction from from to to, whether CutLink or
+// Partition cut it, and leaves the opposite direction as it is.
+func (n *Network) RestoreLink(from, to string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	delete(n.cut, direction{from, to})
+}
+
+// Heal restores every direction cut by Partition or CutLink. It does not
+// change the drop rate, delay or duplicate rate.
 func (n *Network) Heal() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -171,7 +182,7 @@ func (n *Network) SetMaxDelay(d time.Duration) {
 //
 // Only a request that reaches its receiver is duplicated, and only such a
 // request releases the copy held for its direction. A held copy therefore
-// outlasts a partition, Heal, later rate changes (0 makes no new copies) and
+// outlasts a cut, Heal, later rate changes (0 makes no new copies) and
 // Register, which hands it to the new handler. A copy that no later request
 // follows is never delivered.
 //
@@ -213,27 +224,27 @@ func (n *Network) decide() fate {
 	return f
 }
 
-// route returns the handler registered for to if the link from -> to is
-// up. Only the receiver has to be registered: a sender may be an endpoint
+// route returns the handler registered for to if the direction from -> to is
+// not cut. Only the receiver has to be registered: a sender may be an endpoint
 // with no handler (a test probing a node directly, or a node that has not
 // registered yet).
 func (n *Network) route(from, to string) (Handler, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	h, ok := n.handlers[to]
-	if !ok || n.cut[newLink(from, to)] {
+	if !ok || n.cut[direction{from, to}] {
 		return nil, fmt.Errorf("%w: %s -> %s", ErrUnreachable, from, to)
 	}
 	return h, nil
 }
 
-// linkUp reports whether the link between from and to is not partitioned.
-// The reply path uses it: the reply goes back to the sender's endpoint,
-// whether or not the sender has registered a handler.
+// linkUp reports whether the direction from -> to is not cut. The reply path
+// uses it, from the receiver back to the sender: the reply goes to the
+// sender's endpoint, whether or not the sender has registered a handler.
 func (n *Network) linkUp(from, to string) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return !n.cut[newLink(from, to)]
+	return !n.cut[direction{from, to}]
 }
 
 // swapHeld holds next for d and returns the copy it replaces, which the
@@ -298,9 +309,9 @@ func (e *Endpoint) InstallSnapshot(ctx context.Context, peer string, args raft.I
 // Handler method; for a duplicated request it is kept, and called again when a
 // later request releases it. Reply is the RPC's reply type.
 //
-// The link is checked when the request is delivered and again when the
-// reply comes back, so a partition made while a request is delayed, or
-// while the receiver is handling it, still stops the message.
+// The way there is checked when the request is delivered and the way back when
+// the reply comes back, so a cut made while a request is delayed, or while
+// the receiver is handling it, still stops the message.
 func call[Reply any](ctx context.Context, e *Endpoint, peer string, handle func(Handler) Reply) (Reply, error) {
 	var zero Reply
 	// Draw before checking ctx so that a call with a cancelled context

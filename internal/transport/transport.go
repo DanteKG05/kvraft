@@ -6,12 +6,12 @@
 // cut off from the majority, lost replies, a lagging follower catching up)
 // all come from the network misbehaving. Network runs every node of a
 // cluster inside one process and lets a test partition nodes, cut one
-// direction of a link, and drop, delay and duplicate messages. Faults come from a seeded generator, so their rates are
-// reproducible and a sequence of RPCs sent one at a time replays exactly.
-// That makes the election and replication tests in M1 and M2, and the
-// fault-injection harness in M6, possible without sockets or sleeps on a
-// real network. A transport for multi-process clusters will be added to
-// this package later.
+// direction of a link, and drop, delay and duplicate messages. Faults come
+// from a seeded generator, so their rates are reproducible and a sequence of
+// RPCs sent one at a time replays exactly. That makes the election and
+// replication tests in M1 and M2, and the fault-injection harness in M6,
+// possible without sockets or sleeps on a real network. A transport for
+// multi-process clusters will be added to this package later.
 package transport
 
 import (
@@ -48,8 +48,8 @@ type Handler interface {
 // retrying later (§5.1).
 var (
 	// ErrUnreachable means the peer is unknown to the network, or that the
-	// way to it or back from it is cut. If only the way back is cut, or a
-	// cut is made while the peer is handling the request, the request's side
+	// way to it or back from it is cut. If only the way back is cut, including
+	// by a cut made while the peer is handling the request, the request's side
 	// effects have happened and only the reply is lost.
 	ErrUnreachable = errors.New("transport: peer unreachable")
 	// ErrDropped means the network lost the request or the reply. When the

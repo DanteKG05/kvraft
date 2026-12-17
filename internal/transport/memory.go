@@ -18,7 +18,7 @@ import (
 // Delivery is a direct function call: an RPC runs the receiver's handler
 // on the sender's goroutine and returns its reply, after optional faults:
 //
-//   - Partition cuts links between nodes until Heal.
+//   - Partition cuts links between nodes until Heal or RestoreLink.
 //   - CutLink cuts one direction of a link until RestoreLink or Heal.
 //   - SetDropRate loses requests and replies with a given probability.
 //   - SetMaxDelay delays each request by a random duration.
@@ -66,8 +66,8 @@ type Network struct {
 // direction is one way along a link: from a sender to a receiver.
 type direction struct{ from, to string }
 
-// NewNetwork returns a network with no nodes, no partitions, no drops, no
-// delay and no duplicates. seed fixes the random choices made once drops,
+// NewNetwork returns a network with no nodes, no cuts, no drops, no delay and
+// no duplicates. seed fixes the random choices made once drops,
 // delays or duplicates are enabled.
 func NewNetwork(seed uint64) *Network {
 	return &Network{
@@ -102,7 +102,7 @@ func (n *Network) Endpoint(id string) *Endpoint {
 // Partition cuts every link between a node in a and a node in b, in both
 // directions. Links within a or within b are unaffected, and a node that
 // appears in both sets is not cut off from itself. Partitions accumulate
-// until Heal. For example, Partition([]string{"n1"},
+// until Heal, or RestoreLink undoes one direction of them. For example, Partition([]string{"n1"},
 // []string{"n2", "n3"}) isolates n1 from the rest of a 3-node cluster.
 func (n *Network) Partition(a, b []string) {
 	n.mu.Lock()
@@ -238,13 +238,13 @@ func (n *Network) route(from, to string) (Handler, error) {
 	return h, nil
 }
 
-// linkUp reports whether the direction from -> to is not cut. The reply path
-// uses it, from the receiver back to the sender: the reply goes to the
-// sender's endpoint, whether or not the sender has registered a handler.
-func (n *Network) linkUp(from, to string) bool {
+// isCut reports whether the direction from -> to is cut. The reply path uses
+// it, from the receiver back to the sender: the reply goes to the sender's
+// endpoint, whether or not the sender has registered a handler.
+func (n *Network) isCut(from, to string) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return !n.cut[direction{from, to}]
+	return n.cut[direction{from, to}]
 }
 
 // swapHeld holds next for d and returns the copy it replaces, which the
@@ -343,7 +343,7 @@ func call[Reply any](ctx context.Context, e *Endpoint, peer string, handle func(
 	if earlier := e.net.swapHeld(direction{e.id, peer}, second); earlier != nil {
 		earlier(h)
 	}
-	if !e.net.linkUp(peer, e.id) {
+	if e.net.isCut(peer, e.id) {
 		return zero, fmt.Errorf("%w: reply %s -> %s", ErrUnreachable, peer, e.id)
 	}
 	if f.dropReply {

@@ -2,7 +2,7 @@
 
 A replicated, fault-tolerant key-value store built on the [Raft consensus algorithm](https://raft.github.io/raft.pdf), written in Go from scratch (no Raft library).
 
-A cluster of 3–5 nodes elects a leader, replicates every write to a majority before acknowledging it, and keeps serving reads and writes as long as a majority of nodes is alive.
+A cluster of 3–5 nodes elects a leader, replicates every write to a majority before acknowledging it, and keeps serving reads and writes as long as a majority of nodes is alive and connected. A network that fails in one direction only can stall it ([D032](DECISIONS.md)).
 
 ## Status
 

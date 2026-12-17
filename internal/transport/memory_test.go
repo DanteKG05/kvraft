@@ -228,6 +228,99 @@ func TestOverlappingPartitionKeepsSelfLinks(t *testing.T) {
 	}
 }
 
+// A one-way cut n1 -> n2 stops n1's requests before n2 sees them, and stops
+// n1's replies, so n2's requests are handled and then reported lost. No other
+// link is touched.
+func TestCutLinkIsOneWay(t *testing.T) {
+	net, nodes := newCluster(t, 1, 3)
+	net.CutLink("n1", "n2")
+
+	if err := ping(net, "n1", "n2"); !errors.Is(err, ErrUnreachable) {
+		t.Errorf("n1 -> n2 = %v, want ErrUnreachable", err)
+	}
+	if got := nodes["n2"].calls(); got != 0 {
+		t.Errorf("n2 handled %d requests sent along the cut, want 0", got)
+	}
+	if err := ping(net, "n2", "n1"); !errors.Is(err, ErrUnreachable) {
+		t.Errorf("n2 -> n1 = %v, want ErrUnreachable for the lost reply", err)
+	}
+	if got := nodes["n1"].calls(); got != 1 {
+		t.Errorf("n1 handled %d requests, want 1: only the reply is cut", got)
+	}
+	for _, p := range [][2]string{{"n1", "n3"}, {"n3", "n1"}, {"n2", "n3"}, {"n3", "n2"}} {
+		if err := ping(net, p[0], p[1]); err != nil {
+			t.Errorf("%s -> %s = %v, want nil", p[0], p[1], err)
+		}
+	}
+}
+
+// RestoreLink restores one direction only, however it was cut, and Heal
+// restores them all.
+func TestRestoreLinkAndHeal(t *testing.T) {
+	net, nodes := newCluster(t, 1, 2)
+	// handled sends from -> to and reports whether the request arrived.
+	handled := func(from, to string) bool {
+		before := nodes[to].calls()
+		_ = ping(net, from, to)
+		return nodes[to].calls() > before
+	}
+	check := func(when string, there, back bool) {
+		t.Helper()
+		if got := handled("n1", "n2"); got != there {
+			t.Errorf("%s: n1's request arrived = %v, want %v", when, got, there)
+		}
+		if got := handled("n2", "n1"); got != back {
+			t.Errorf("%s: n2's request arrived = %v, want %v", when, got, back)
+		}
+	}
+
+	net.CutLink("n1", "n2")
+	net.CutLink("n2", "n1")
+	check("both directions cut", false, false)
+	net.RestoreLink("n2", "n1")
+	check("n2 -> n1 restored", false, true)
+	net.RestoreLink("n1", "n2")
+	check("both restored", true, true)
+
+	net.Partition([]string{"n1"}, []string{"n2"})
+	net.RestoreLink("n1", "n2")
+	check("one direction of a partition restored", true, false)
+
+	net.Heal()
+	net.CutLink("n1", "n2")
+	net.Heal()
+	check("healed", true, true)
+	if err := ping(net, "n1", "n2"); err != nil {
+		t.Errorf("after Heal, n1 -> n2 = %v, want nil", err)
+	}
+}
+
+// A cut of the way back made while the receiver is handling a request loses
+// the reply; a cut of the way there, which the request has already taken,
+// does not.
+func TestCutLinkWhileHandling(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		from, to string
+		lost     bool
+	}{
+		{"way back", "n2", "n1", true},
+		{"way there", "n1", "n2", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			net, nodes := newCluster(t, 1, 2)
+			nodes["n2"].onAppend = func() { net.CutLink(tt.from, tt.to) }
+			err := ping(net, "n1", "n2")
+			if got := errors.Is(err, ErrUnreachable); got != tt.lost {
+				t.Errorf("ping = %v, want reply lost = %v", err, tt.lost)
+			}
+			if got := nodes["n2"].calls(); got != 1 {
+				t.Errorf("n2 handled %d requests, want 1", got)
+			}
+		})
+	}
+}
+
 // TestPartitionedSenderHandlerNotCalled checks that a cut link stops the
 // request itself, not only the reply.
 func TestPartitionedSenderHandlerNotCalled(t *testing.T) {

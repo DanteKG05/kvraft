@@ -14,6 +14,11 @@ import (
 // among them, and the leader then sends it again), and AppendEntries carries
 // on from there. All three end in the same state, also after the follower
 // restarts.
+//
+// Lost heartbeats can move leadership during the lossy phase. The later
+// writes then go to whichever node leads once the loss stops, and that node,
+// not the first leader, brings the others up to date, so the test asserts the
+// final state and not which node sent the snapshot.
 func TestClusterLeaderBringsAFollowerUpWithItsSnapshot(t *testing.T) {
 	for _, storage := range []struct {
 		name string
@@ -55,12 +60,13 @@ func TestClusterLeaderBringsAFollowerUpWithItsSnapshot(t *testing.T) {
 					return c.nodes[behind].Status().LastApplied >= snap.LastIncludedIndex
 				})
 				c.net.SetDropRate(0)
-				// A run of lost heartbeats lets a follower time out and win
-				// an election while messages are being dropped (D006: which
-				// ones depends on scheduling, so the same seed does not always
-				// lose the same ones). Whichever node leads now takes the
-				// later writes, not the one found before the lossy phase.
-				current := c.electLeader()
+				// Which messages are lost depends on scheduling (D006), so
+				// lost heartbeats may have moved leadership: write to the
+				// node that leads now, not the one found before the loss.
+				current := c.currentLeader()
+				if current.ID != leader.ID {
+					t.Logf("leadership moved from %s to %s during the lossy phase", leader.ID, current.ID)
+				}
 				w.write(current.ID, testThreshold)
 				checkSameState(c, logs, c.nodes[current.ID].Status())
 				if base := c.nodes[behind].BaseIndex(); base <= held {
@@ -70,10 +76,33 @@ func TestClusterLeaderBringsAFollowerUpWithItsSnapshot(t *testing.T) {
 				// behind may be the leader by now; if so, the others elect
 				// another one while it restarts.
 				c.restart(behind)
-				current = c.electLeader()
+				current = c.currentLeader()
 				w.write(current.ID, 1)
 				checkSameState(c, logs, c.nodes[current.ID].Status())
 			})
 		}
 	}
+}
+
+// currentLeader fires timers until exactly one node leads and every node is in
+// its term, and returns that leader. electLeader alone could return a leader
+// that is about to be deposed: one that a candidate of a higher term, which
+// has not won yet, has not reached.
+func (c *cluster) currentLeader() raft.Status {
+	c.t.Helper()
+	var leader raft.Status
+	c.fireUntil(100, "one leader that every node is following", func() bool {
+		leaders := c.leaders()
+		if len(leaders) != 1 {
+			return false
+		}
+		leader = leaders[0]
+		for _, id := range c.ids {
+			if c.nodes[id].Status().Term != leader.Term {
+				return false
+			}
+		}
+		return true
+	})
+	return leader
 }

@@ -18,7 +18,9 @@ import (
 
 const (
 	// faultSeeds is how many seeds each configuration of the schedule test
-	// runs. A seed that fails is reproduced by running that subtest alone.
+	// runs. A seed that fails gives the step list to rebuild the situation
+	// from; with loss or duplication on it may need -count to fail again
+	// (D033).
 	faultSeeds = 20
 	// faultSteps is how many steps each schedule has before the cluster is
 	// healed and checked for convergence.
@@ -40,14 +42,26 @@ type faultRun struct {
 	writes int
 }
 
-// faultStats says what a schedule did, so the test can tell that a set of
-// seeds exercised the faults it exists to combine.
+// faultStats says what schedules did, so the test can tell that a set of seeds
+// exercised the faults it exists to combine. A run's stats count its steps;
+// add sums runs.
 type faultStats struct {
 	writes     int // proposals a leader accepted
 	restarts   int
-	compacted  bool // some node discarded part of its log
 	partitions int
 	cuts       int
+	// compacted is 1 if, when the run ended, some node's log started after
+	// index 0, whether it discarded entries itself, installed a snapshot or
+	// came back from one; summed over runs it counts the runs that did.
+	compacted int
+}
+
+func (s *faultStats) add(o faultStats) {
+	s.writes += o.writes
+	s.restarts += o.restarts
+	s.partitions += o.partitions
+	s.cuts += o.cuts
+	s.compacted += o.compacted
 }
 
 // faultDropRates and faultDuplicateRates are the rates the schedule chooses
@@ -69,20 +83,19 @@ func (r *faultRun) step(stats *faultStats) {
 	case k < 6: // write through the leader
 		r.writes++
 		cmd := fmt.Sprintf("w%d", r.writes)
-		leader, ok := r.currentLeader()
+		leader, ok := r.highestTermLeader()
 		if !ok {
+			// Nothing was sent, but the checks below still run.
 			r.note("write %s: no node thinks it leads", cmd)
-			return
+			break
 		}
+		r.note("write %s through %s (term %d)", cmd, leader.ID, leader.Term)
 		// A leader that is cut off or deposed without knowing it still accepts
 		// the entry; it will never commit, which is part of the point.
-		index, _, ok := c.nodes[leader.ID].Propose([]byte(cmd))
-		if !ok {
+		if _, _, ok := c.nodes[leader.ID].Propose([]byte(cmd)); !ok {
 			c.t.Fatalf("%s: Propose refused %q although Status = %+v", leader.ID, cmd, c.nodes[leader.ID].Status())
 		}
 		stats.writes++
-		r.note("write %s through %s (term %d) at index %d", cmd, leader.ID, leader.Term, index)
-		c.settle()
 	case k < 12: // advance the clock
 		n := 1 + r.rng.IntN(4)
 		r.note("fire %d timers", n)
@@ -135,10 +148,12 @@ func (r *faultRun) note(format string, args ...any) {
 	r.steps = append(r.steps, fmt.Sprintf("%d: ", len(r.steps)+1)+fmt.Sprintf(format, args...))
 }
 
-// currentLeader returns the node that thinks it leads the highest term. In a
-// partition more than one may lead; the one with the higher term is the one a
-// client that could reach any node would most likely find.
-func (r *faultRun) currentLeader() (raft.Status, bool) {
+// highestTermLeader returns the node that thinks it leads the highest term, or
+// false if none does. It only reads the nodes' statuses, unlike
+// cluster.currentLeader, which fires timers until one stable leader exists. In
+// a partition more than one node may lead; the one with the higher term is the
+// one a client that could reach any node would most likely find.
+func (r *faultRun) highestTermLeader() (raft.Status, bool) {
 	var best raft.Status
 	for _, l := range r.c.leaders() {
 		if l.Term > best.Term {
@@ -185,6 +200,7 @@ func runFaultSchedule(t *testing.T, size int, seed uint64, open func(*testing.T)
 	c.net.Heal()
 	c.net.SetDropRate(0)
 	c.net.SetDuplicateRate(0)
+	r.note("fire timers until one leader is followed by every node")
 	leader := c.currentLeader()
 	r.note("final write through %s (term %d)", leader.ID, leader.Term)
 	c.propose(leader.ID, "final")
@@ -205,7 +221,8 @@ func runFaultSchedule(t *testing.T, size int, seed uint64, open func(*testing.T)
 	}
 	for _, id := range c.ids {
 		if c.nodes[id].BaseIndex() > 0 {
-			stats.compacted = true
+			stats.compacted = 1
+			break
 		}
 	}
 	return stats
@@ -224,30 +241,24 @@ func TestClusterSurvivesRandomFaultSchedules(t *testing.T) {
 		for _, size := range []int{3, 5} {
 			t.Run(fmt.Sprintf("%s/%d nodes", storage.name, size), func(t *testing.T) {
 				var total faultStats
-				var compactedRuns int
 				for seed := range uint64(faultSeeds) {
 					t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
 						s := runFaultSchedule(t, size, seed, storage.open, faultSteps)
-						total.writes += s.writes
-						total.restarts += s.restarts
-						total.partitions += s.partitions
-						total.cuts += s.cuts
-						if s.compacted {
-							compactedRuns++
-						}
+						total.add(s)
 					})
 				}
 				// A schedule that drew none of a fault, or whose writes never
 				// reached a snapshot, tests nothing about it; across the seeds
-				// each must have happened.
+				// each must have happened. A failed seed leaves the totals
+				// incomplete, and is what to look at first.
 				if t.Failed() {
-					return // a failed seed leaves the totals incomplete
+					return
 				}
 				if total.writes == 0 || total.restarts == 0 || total.partitions == 0 || total.cuts == 0 {
 					t.Errorf("the %d schedules did too little between them: %+v", faultSeeds, total)
 				}
-				if compactedRuns < faultSeeds/2 {
-					t.Errorf("only %d of %d schedules compacted a log; they do not exercise snapshots", compactedRuns, faultSeeds)
+				if total.compacted < faultSeeds/2 {
+					t.Errorf("only %d of %d schedules compacted a log; they do not exercise snapshots", total.compacted, faultSeeds)
 				}
 			})
 		}

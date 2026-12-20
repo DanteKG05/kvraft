@@ -254,7 +254,10 @@ func TestClusterCrashedFollowerCatchesUp(t *testing.T) {
 		// The leader and the other follower are a majority without f.
 		c.propose(l.ID, "b")
 		c.propose(l.ID, "c")
-		c.fireNext() // a heartbeat to the follower that is up, and one that fails
+		// Commit needs no timer: the proposals above already reached the follower
+		// that is up. This fires the leader's next heartbeat, which fails at the
+		// crashed node, to show that settle and the checks go on without it.
+		c.fireNext()
 		if s := c.nodes[l.ID].Status(); s.CommitIndex != 4 {
 			t.Fatalf("leader CommitIndex = %d, want 4: \"b\" and \"c\" are on the leader and one follower", s.CommitIndex)
 		}

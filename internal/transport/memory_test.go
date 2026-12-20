@@ -206,6 +206,23 @@ func TestUnregisterMakesNodeUnreachable(t *testing.T) {
 	}
 }
 
+// TestUnregisterDuringRequest checks what Unregister's doc says about a
+// request already in a handler: it finishes and its reply comes back, and
+// only the requests after it find the node gone.
+func TestUnregisterDuringRequest(t *testing.T) {
+	net, nodes := newCluster(t, 1, 2)
+	nodes["n2"].onAppend = func() { net.Unregister("n2") }
+	if err := ping(net, "n1", "n2"); err != nil {
+		t.Fatalf("request in the handler when n2 was unregistered: %v, want its reply", err)
+	}
+	if err := ping(net, "n1", "n2"); !errors.Is(err, ErrUnreachable) {
+		t.Errorf("request after Unregister: err = %v, want ErrUnreachable", err)
+	}
+	if n := len(nodes["n2"].appends); n != 1 {
+		t.Errorf("n2 handled %d AppendEntries, want 1", n)
+	}
+}
+
 // TestUnregisterKeepsCutsAndHeldCopies checks what Unregister leaves alone:
 // a cut still applies after the node registers again, and a copy held for
 // the node goes to its new handler, as it would to a restarted process.

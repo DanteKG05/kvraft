@@ -23,6 +23,8 @@ import (
 //   - SetDropRate loses requests and replies with a given probability.
 //   - SetMaxDelay delays each request by a random duration.
 //   - SetDuplicateRate delivers some requests a second time, later.
+//   - Unregister removes a node's handler, as a crash does, until Register
+//     gives the node a new one.
 //
 // Because the handler runs on the sender's goroutine, a sender must not
 // hold a lock the receiver's handler needs while it waits for a reply. A
@@ -81,7 +83,7 @@ func NewNetwork(seed uint64) *Network {
 
 // Register makes h the handler for RPCs sent to id, replacing any handler
 // previously registered for id. Until a node registers, RPCs to it fail
-// with ErrUnreachable.
+// with ErrUnreachable, and so they do after Unregister.
 func (n *Network) Register(id string, h Handler) {
 	if h == nil {
 		panic("transport: Register with nil handler")
@@ -89,6 +91,20 @@ func (n *Network) Register(id string, h Handler) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.handlers[id] = h
+}
+
+// Unregister removes the handler for id, so that RPCs sent to id fail with
+// ErrUnreachable, as they did before id registered: the network of a node
+// whose process is gone. Cuts, which describe links and not nodes, are not
+// touched, and neither are the copies held for later delivery
+// (SetDuplicateRate): a copy held for id waits for the next request that
+// reaches id, which is one to the handler that Register then installs. A
+// request that was routed to the old handler before the call still runs on
+// it and gets its reply. Unregister of an id with no handler does nothing.
+func (n *Network) Unregister(id string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	delete(n.handlers, id)
 }
 
 // Endpoint returns the raft.Transport that node id uses to send RPCs. The

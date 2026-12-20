@@ -1,11 +1,14 @@
 package raft_test
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
 
 	"github.com/DanteKG05/kvraft/internal/raft"
+	"github.com/DanteKG05/kvraft/internal/transport"
 )
 
 // Crash-recovery tests on whole clusters (#34): a node is replaced by a new
@@ -14,6 +17,10 @@ import (
 // Machine Safety after every step, so every test here also checks that the
 // restart never lets two leaders share a term or a committed entry be
 // replaced.
+//
+// cluster.restart crashes a node and recovers it in the same step. The tests
+// of a crash window, with the others running while a node is down, use crash
+// and recover separately (#51).
 //
 // Each scenario runs over both Persisters. Over MemoryPersister it tests the
 // restart logic alone. Over FilePersister the restarted node reads its term,
@@ -223,4 +230,108 @@ func TestClusterRestartedNodeKeepsItsVote(t *testing.T) {
 			t.Errorf("%s refused %s a vote in the higher term %d", f, rival[0], after.Term+1)
 		}
 	})
+}
+
+// TestClusterCrashedFollowerCatchesUp keeps a follower down, with no
+// partition, while the other two commit entries. The crashed node answers no
+// RPC, and nothing that the leader sends reaches it. After recover it has
+// the log it saved before the crash, and the leader brings it up to date.
+func TestClusterCrashedFollowerCatchesUp(t *testing.T) {
+	runRestartTest(t, 3, func(t *testing.T, c *cluster) {
+		l := c.electLeader()
+		f := otherIDs(c.ids, l.ID)[0]
+		c.propose(l.ID, "a")
+
+		c.crash(f)
+		probe := c.net.Endpoint("probe")
+		if _, err := probe.AppendEntries(context.Background(), f, raft.AppendEntriesArgs{Term: l.Term, LeaderID: l.ID}); !errors.Is(err, transport.ErrUnreachable) {
+			t.Fatalf("AppendEntries to crashed %s: err = %v, want transport.ErrUnreachable", f, err)
+		}
+		if _, err := probe.RequestVote(context.Background(), f, raft.RequestVoteArgs{Term: l.Term + 1, CandidateID: "probe"}); !errors.Is(err, transport.ErrUnreachable) {
+			t.Fatalf("RequestVote to crashed %s: err = %v, want transport.ErrUnreachable", f, err)
+		}
+
+		// The leader and the other follower are a majority without f.
+		c.propose(l.ID, "b")
+		c.propose(l.ID, "c")
+		// Commit needs no timer: the proposals above already reached the follower
+		// that is up. This fires the leader's next heartbeat, which fails at the
+		// crashed node, to show that settle and the checks go on without it.
+		c.fireNext()
+		if s := c.nodes[l.ID].Status(); s.CommitIndex != 4 {
+			t.Fatalf("leader CommitIndex = %d, want 4: \"b\" and \"c\" are on the leader and one follower", s.CommitIndex)
+		}
+		if got := commands(c.nodes[f].Log()); !slices.Equal(got, []string{"", "a"}) {
+			t.Fatalf("crashed %s holds %v, want [\"\" a]: it should have missed \"b\" and \"c\"", f, got)
+		}
+		if got := c.leaders(); len(got) != 1 || got[0].ID != l.ID {
+			t.Fatalf("leaders while %s is down = %+v, want only %s", f, got, l.ID)
+		}
+
+		c.recover(f)
+		if got := commands(c.nodes[f].Log()); !slices.Equal(got, []string{"", "a"}) {
+			t.Fatalf("%s recovered with log %v, want [\"\" a], what it saved before the crash", f, got)
+		}
+		c.fireUntil(100, f+" caught up", func() bool {
+			return c.nodes[f].Status().CommitIndex == 4
+		})
+		if got := commands(c.nodes[f].Log()); !slices.Equal(got, []string{"", "a", "b", "c"}) {
+			t.Errorf("%s caught up with log %v, want [\"\" a b c]", f, got)
+		}
+	})
+}
+
+// TestClusterCrashedLeaderIsReplaced crashes the leader. A crashed node is
+// not a leader whatever its last Status says: the other two elect a new
+// leader and commit with it, and the old one comes back as a follower that
+// adopts the new leader's log.
+func TestClusterCrashedLeaderIsReplaced(t *testing.T) {
+	runRestartTest(t, 3, func(t *testing.T, c *cluster) {
+		old := c.electLeader()
+		c.propose(old.ID, "a")
+		c.fireNext() // a heartbeat carries LeaderCommit 2 to the followers
+
+		c.crash(old.ID)
+		if s := c.nodes[old.ID].Status(); s.Role != raft.Leader {
+			t.Fatalf("stopped %s has Role %v: the test needs a stale leader to show that leaders skips it", old.ID, s.Role)
+		}
+		if got := c.leaders(); len(got) != 0 {
+			t.Fatalf("leaders after crashing %s = %+v, want none", old.ID, got)
+		}
+
+		rest := otherIDs(c.ids, old.ID)
+		var next raft.Status
+		c.fireUntil(100, "a new leader among "+fmt.Sprint(rest), func() bool {
+			var ok bool
+			next, ok = c.leaderAmong(rest, old.Term)
+			return ok
+		})
+		c.propose(next.ID, "b")
+		final := c.converge() // waits for the two running nodes only
+		if !hasPrefix(final, "", "a") || !slices.Contains(commands(final), "b") {
+			t.Fatalf("log of the new leader %s = %v, want [\"\" a ...] with \"b\"", next.ID, commands(final))
+		}
+
+		c.recover(old.ID)
+		if s := c.nodes[old.ID].Status(); s.Role != raft.Follower {
+			t.Fatalf("%s recovered as %v, want a follower", old.ID, s.Role)
+		}
+		if got := c.converge(); !sameLog(got, c.nodes[old.ID].Log()) {
+			t.Errorf("%s ended with log %v, want the leader's %v", old.ID, commands(c.nodes[old.ID].Log()), commands(got))
+		}
+	})
+}
+
+// TestClusterCrashAndRecoverTrackRunningNodes checks that running leaves out
+// a crashed node and takes it back once it has recovered.
+func TestClusterCrashAndRecoverTrackRunningNodes(t *testing.T) {
+	c := newCluster(t, 3, 0)
+	c.crash("n2")
+	if got := c.running(); !slices.Equal(got, []string{"n1", "n3"}) {
+		t.Errorf("running after crashing n2 = %v, want [n1 n3]", got)
+	}
+	c.recover("n2")
+	if got := c.running(); !slices.Equal(got, []string{"n1", "n2", "n3"}) {
+		t.Errorf("running after recovering n2 = %v, want all three", got)
+	}
 }

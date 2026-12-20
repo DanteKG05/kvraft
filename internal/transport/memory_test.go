@@ -165,6 +165,93 @@ func TestRegisterReplacesHandler(t *testing.T) {
 	}
 }
 
+// TestUnregisterMakesNodeUnreachable checks that a node whose handler is
+// removed is unreachable from every other node, whatever the links are,
+// that its own endpoint still sends (a stopped node's last RPCs, or a test
+// probing from it), that unregistering twice or an unknown ID changes
+// nothing, and that Register brings it back.
+func TestUnregisterMakesNodeUnreachable(t *testing.T) {
+	net, nodes := newCluster(t, 1, 3)
+	net.Unregister("n2")
+	net.Unregister("n2")
+	net.Unregister("n9")
+
+	for _, from := range []string{"n1", "n3", "probe"} {
+		if err := ping(net, from, "n2"); !errors.Is(err, ErrUnreachable) {
+			t.Errorf("%s -> n2 after Unregister: err = %v, want ErrUnreachable", from, err)
+		}
+		if _, err := net.Endpoint(from).RequestVote(context.Background(), "n2", raft.RequestVoteArgs{Term: 1}); !errors.Is(err, ErrUnreachable) {
+			t.Errorf("RequestVote %s -> n2 after Unregister: err = %v, want ErrUnreachable", from, err)
+		}
+	}
+	if n := nodes["n2"].calls(); n != 0 {
+		t.Errorf("n2 handled %d RPCs after Unregister, want 0", n)
+	}
+	// The others are not affected.
+	if err := ping(net, "n1", "n3"); err != nil {
+		t.Errorf("n1 -> n3: %v", err)
+	}
+	// An unregistered node can still send, and gets its reply.
+	if err := ping(net, "n2", "n3"); err != nil {
+		t.Errorf("n2 -> n3: %v", err)
+	}
+
+	back := &recorder{id: "n2"}
+	net.Register("n2", back)
+	if err := ping(net, "n1", "n2"); err != nil {
+		t.Fatalf("n1 -> n2 after Register: %v", err)
+	}
+	if back.calls() != 1 || nodes["n2"].calls() != 0 {
+		t.Errorf("new handler got %d calls, old handler %d; want 1 and 0", back.calls(), nodes["n2"].calls())
+	}
+}
+
+// TestUnregisterDuringRequest checks what Unregister's doc says about a
+// request already in a handler: it finishes and its reply comes back, and
+// only the requests after it find the node gone.
+func TestUnregisterDuringRequest(t *testing.T) {
+	net, nodes := newCluster(t, 1, 2)
+	nodes["n2"].onAppend = func() { net.Unregister("n2") }
+	if err := ping(net, "n1", "n2"); err != nil {
+		t.Fatalf("request in the handler when n2 was unregistered: %v, want its reply", err)
+	}
+	if err := ping(net, "n1", "n2"); !errors.Is(err, ErrUnreachable) {
+		t.Errorf("request after Unregister: err = %v, want ErrUnreachable", err)
+	}
+	if n := len(nodes["n2"].appends); n != 1 {
+		t.Errorf("n2 handled %d AppendEntries, want 1", n)
+	}
+}
+
+// TestUnregisterKeepsCutsAndHeldCopies checks what Unregister leaves alone:
+// a cut still applies after the node registers again, and a copy held for
+// the node goes to its new handler, as it would to a restarted process.
+func TestUnregisterKeepsCutsAndHeldCopies(t *testing.T) {
+	net, nodes := newCluster(t, 1, 3)
+	net.SetDuplicateRate(1)
+	sendNumbered(t, net, 1, 1) // the copy of term 1 is held for n1 -> n2
+	net.SetDuplicateRate(0)
+	net.CutLink("n3", "n2")
+
+	net.Unregister("n2")
+	if err := ping(net, "n1", "n2"); !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("n1 -> n2 while unregistered: err = %v, want ErrUnreachable", err)
+	}
+	back := &recorder{id: "n2"}
+	net.Register("n2", back)
+
+	if err := ping(net, "n3", "n2"); !errors.Is(err, ErrUnreachable) {
+		t.Errorf("n3 -> n2 after Register: err = %v, want the cut to still apply", err)
+	}
+	sendNumbered(t, net, 2, 2)
+	if got, want := back.appendTerms(), []int{2, 1}; !slices.Equal(got, want) {
+		t.Errorf("the new handler received requests %v, want %v: the held copy arrives behind the next request", got, want)
+	}
+	if got, want := nodes["n2"].appendTerms(), []int{1}; !slices.Equal(got, want) {
+		t.Errorf("the old handler received requests %v, want %v", got, want)
+	}
+}
+
 func TestPartitionAndHeal(t *testing.T) {
 	net, _ := newCluster(t, 1, 5)
 	// A minority {n1, n2} and a majority {n3, n4, n5}.

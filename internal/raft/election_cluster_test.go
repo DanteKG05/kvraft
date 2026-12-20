@@ -102,6 +102,7 @@ type cluster struct {
 	clock *fakeclock.Clock
 	net   *transport.Network
 	gate  *gate
+	// ids lists every node, crashed or not; use running for the ones that are up.
 	ids   []string
 	nodes map[string]*raft.Node
 	// leaderOf records, for every term, the node seen leading it at any
@@ -111,12 +112,18 @@ type cluster struct {
 	// seen to have committed there, so State Machine Safety is checked
 	// across the whole run too.
 	committed map[int]raft.LogEntry
-	// opts are the settings startNodes used; restart builds a node again
+	// opts are the settings startNodes used; recover builds a node again
 	// with them, over the storage opts.openPersister opens for it.
 	opts nodeOptions
-	// restarts counts the restarts of each node, so a restarted node's
+	// restarts counts the recoveries of each node, so a recovered node's
 	// random timeouts differ from those of the node it replaces.
 	restarts map[string]int
+	// down holds the nodes that are crashed: stopped, and unregistered from
+	// the network, until recover builds a new node for each. nodes keeps the
+	// stopped Node of each, for a test that wants to see what it held, but
+	// its Status is that of a process that is gone, so settle and leaders
+	// skip it.
+	down map[string]bool
 	// dropMu guards drop, which, if set, selects the AppendEntries RPCs the
 	// cluster loses (see setDrop).
 	dropMu sync.Mutex
@@ -171,6 +178,7 @@ func startCluster(t *testing.T, size int, seed uint64, o nodeOptions) *cluster {
 		leaderOf:  make(map[int]string),
 		committed: make(map[int]raft.LogEntry),
 		restarts:  make(map[string]int),
+		down:      make(map[string]bool),
 	}
 	for i := 1; i <= size; i++ {
 		c.ids = append(c.ids, fmt.Sprintf("n%d", i))
@@ -187,36 +195,90 @@ func startCluster(t *testing.T, size int, seed uint64, o nodeOptions) *cluster {
 	return c
 }
 
-// restart stops node id and replaces it with a new Node built over the
-// same storage, opened again by opts.openPersister, registered on the
-// network in its place and started, as a process that crashed and came back
-// would be (a stopped Node cannot be started again, D009). The new node
-// resumes as a follower with the term, vote and log it had saved; its commit
-// index and applied index start at 0, and its random timeouts come from a
-// stream of their own, seeded by the cluster's seed and the number of times
-// id has restarted (stream 0 is the first start).
+// crash stops node id and makes the network treat it as gone: RPCs sent to
+// it fail with transport.ErrUnreachable, as they did before it registered,
+// and it sends none, until recover brings it back. Its storage is as it was
+// at the last step, and the rest of the cluster carries on without it:
+// timers fire, entries commit, a new leader can be elected by the majority.
+// A crash is not a partition: a partitioned node keeps running, and keeps
+// its timers and its memory, while a crashed node loses them.
 //
-// A restarted node gets its state machine from the same constructor as the
+// The stopped node's Persister is not closed (a FilePersister stays open
+// until the test ends), and recover opens another one on the same files; that
+// is safe while nothing writes through the old one, and a test that makes
+// writes fail (#44, #62) will have to close it here.
+//
+// The crash happens between two steps in simulated time, so no write is cut
+// short; cutting one short is #62. crash then settles the others. The node
+// must be running.
+func (c *cluster) crash(id string) {
+	c.t.Helper()
+	n, ok := c.nodes[id]
+	if !ok {
+		c.t.Fatalf("crash: unknown node %q", id)
+	}
+	if c.down[id] {
+		c.t.Fatalf("crash: node %q is already crashed", id)
+	}
+	// Unregister first, so that nothing new reaches the node while it stops.
+	c.net.Unregister(id)
+	n.Stop()
+	c.down[id] = true
+	c.settle()
+}
+
+// recover replaces the crashed node id with a new Node built over the same
+// storage, opened again by opts.openPersister, registers it on the network
+// in its place and starts it, as a process that came back would be (a
+// stopped Node cannot be started again, D009). The new node resumes as a
+// follower with the term, vote and log it had saved; its commit index and
+// applied index start at 0, and its random timeouts come from a stream of
+// its own, seeded by the cluster's seed and the number of times id has
+// recovered (stream 0 is the first start).
+//
+// A recovered node gets its state machine from the same constructor as the
 // first one, so a stateful state machine that the constructor returns again
 // sees the log applied from index 1 once more, unless the node saved a
 // snapshot (nodeOptions.snapshotThreshold) and restores it from that.
 //
-// To keep a node down for a while, partition it before the restart and heal
-// afterwards: the stop and the start are one step in simulated time.
-func (c *cluster) restart(id string) {
+// recover then settles the cluster. The node must be crashed.
+func (c *cluster) recover(id string) {
 	c.t.Helper()
-	old, ok := c.nodes[id]
-	if !ok {
-		c.t.Fatalf("restart: unknown node %q", id)
+	if _, ok := c.nodes[id]; !ok {
+		c.t.Fatalf("recover: unknown node %q", id)
 	}
-	old.Stop()
+	if !c.down[id] {
+		c.t.Fatalf("recover: node %q is not crashed", id)
+	}
 	c.restarts[id]++
 	n := buildNode(c.t, c.net, id, c.ids, c.opts.openPersister(id), c.opts, c.restarts[id])
 	c.net.Register(id, n)
 	c.nodes[id] = n
+	delete(c.down, id)
 	n.Start()
 	c.t.Cleanup(n.Stop) // Stop is idempotent, so this does not depend on startNodes' cleanup
 	c.settle()
+}
+
+// restart crashes node id and recovers it at once, in the same step of
+// simulated time, so the others never run without it. To keep a node down
+// while they run, call crash and recover with the steps between them.
+func (c *cluster) restart(id string) {
+	c.t.Helper()
+	c.crash(id)
+	c.recover(id)
+}
+
+// running returns the IDs of the nodes that are not crashed, in the order of
+// c.ids.
+func (c *cluster) running() []string {
+	var out []string
+	for _, id := range c.ids {
+		if !c.down[id] {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // nodeOptions are the settings startNodes varies between tests.
@@ -364,13 +426,16 @@ func (c *cluster) fireNext() {
 //     checks what reached the state machines.
 //
 // It also checks that every node's Persister holds exactly the node's log,
-// since a restarted node resumes from the Persister (DECISIONS.md D016).
+// since a restarted node resumes from the Persister (DECISIONS.md D016). A
+// crashed node is skipped: it has no process to check, and what its storage
+// holds is checked again once it recovers.
 func (c *cluster) settle() {
 	c.t.Helper()
-	for _, id := range c.ids {
+	up := c.running()
+	for _, id := range up {
 		c.nodes[id].WaitForRPCs()
 	}
-	for _, id := range c.ids {
+	for _, id := range up {
 		s := c.nodes[id].Status()
 		base, log, stored, err := c.nodes[id].LogState()
 		if err != nil {
@@ -403,10 +468,10 @@ func (c *cluster) settle() {
 	}
 }
 
-// leaders returns the status of every node that thinks it is leader.
+// leaders returns the status of every running node that thinks it is leader.
 func (c *cluster) leaders() []raft.Status {
 	var out []raft.Status
-	for _, id := range c.ids {
+	for _, id := range c.running() {
 		if s := c.nodes[id].Status(); s.Role == raft.Leader {
 			out = append(out, s)
 		}

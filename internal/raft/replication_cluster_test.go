@@ -51,7 +51,7 @@ func (c *cluster) leaderAmong(ids []string, minTerm int) (raft.Status, bool) {
 }
 
 // converge waits for the cluster to agree on one log: a single leader
-// whose whole log is committed, and every node holding that log. Its last
+// whose whole log is committed, and every running node holding that log. Its last
 // entry is always from its own term, the no-op it appended on winning (D018),
 // so the entries before it can commit (§5.4.2). It returns the leader's log.
 func (c *cluster) converge() []raft.LogEntry {
@@ -68,7 +68,7 @@ func (c *cluster) converge() []raft.LogEntry {
 			return false
 		}
 		final = c.nodes[leader.ID].Log()
-		for _, id := range c.ids {
+		for _, id := range c.running() {
 			s := c.nodes[id].Status()
 			if s.CommitIndex != len(final) || !sameLog(c.nodes[id].Log(), final) {
 				return false

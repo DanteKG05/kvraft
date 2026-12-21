@@ -526,3 +526,17 @@ Neither breaks safety.
 - A test that crashes a node must not read the crashed node's `Status` as if it were live: its role is as it was at the crash (a crashed leader still says `Leader`). The harness helpers skip it; a test that goes round `c.ids` itself must use `c.running()`.
 - `crash` and `recover` each settle the cluster, so `restart` makes one more check than before, between the two. The checks only read.
 - A crash is still between two steps. Cutting a write short, a torn log file or a failed rename needs a persister that fails on command (#62, #44).
+
+---
+
+## D035 — Linearizability is checked by our own per-key search; a write that never returned is placed only before a read that needs it
+
+**Context:** The cluster tests check Raft's internal invariants (terms, committed entries, convergence), not what a client could observe. M6's fault runs need a judge for a whole recorded history of puts, deletes and gets (#110).
+**Decision:**
+- `internal/linearize` checks a history against a sequential map, one key at a time: linearizability is local, so a history passes exactly when every key's part does.
+- The search is Wing and Gong's depth-first search with remembered dead ends, plus two rules that leave the answer unchanged. A read that sees the current state is placed at once. A write that never returned is not a choice of its own; it is placed only just before a read that needs its effect, the earliest-called one first. A dead end also covers any later attempt at the same position that has spent at least the same such writes.
+- The witness of a failure is the failing key's operations called up to the first return that cannot be explained, which the search learns from how far it got, with the read that returned then moved to the end. It is the shortest failing prefix in time, not the smallest failing subset.
+- A test compares the verdict and the witness with a brute-force checker on random histories, since both rules and the witness are shortcuts that could be subtly wrong.
+
+**Alternatives:** An existing checker such as Porcupine (a dependency, against D002, for a problem small enough to write and explain). Trying timed-out writes like any other operation (they overlap everything after them, so the number of positions can double with each one). Remembering only exact positions, spent writes included (with 30% of 300 operations timing out and two distinct values, a failing history took up to 19 s against 26 ms, and larger ones ran out of memory). Returning the whole key's history as the witness (hundreds of operations, most after the failure).
+**Consequences:** Cost still grows exponentially with how many returned operations on one key overlap, as deciding linearizability is NP-complete: with about 8 in flight and a different value on every put, a failing history of 1,000 operations checked in under a second, while 300 operations with about 15 in flight took up to 36 s. Lost writes of repeated values are worse: 1,000 operations with 5% lost and five values took up to 105 s. A linearizable history took milliseconds at 8 in flight. Harnesses should bound the clients per key and give every put its own value. `Check` has no time budget and cannot answer "unknown". The model is a plain map, so client sessions (D020) are not modeled: a retried request must be recorded as one operation. Nothing records histories from a cluster yet. (PR for #110)

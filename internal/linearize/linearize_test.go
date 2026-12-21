@@ -3,7 +3,7 @@ package linearize
 import (
 	"cmp"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
@@ -183,7 +183,13 @@ func TestCheck(t *testing.T) {
 			get("c", "k", "9", 3, 4),
 			put("d", "k", "3", 4, 30),
 			put("e", "k", "4", 5, 6),
-		}, violation: "a b c d"},
+		}, violation: "a b d c"},
+		{name: "witness with negative timestamps stops at the failing read", history: []Op{
+			put("a", "k", "1", -100, -99),
+			get("b", "k", "9", -90, -89),
+			put("c", "k", "2", -50, -49),
+			get("d", "k", "2", -40, -39),
+		}, violation: "a b"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -279,7 +285,8 @@ func bruteForce(ops []Op) bool {
 
 // shortestViolation is the witness Check documents for a history of one key
 // that is not linearizable, found the slow way: replay the history return by
-// return until brute force can no longer explain what has been seen.
+// return until brute force can no longer explain what has been seen, and put
+// the read that returned then last.
 func shortestViolation(history []Op) []Op {
 	ops := slices.Clone(history)
 	slices.SortStableFunc(ops, func(a, b Op) int { return cmp.Compare(a.Call, b.Call) })
@@ -308,7 +315,9 @@ func shortestViolation(history []Op) []Op {
 			if bruteForce(called) {
 				panic("cutting the history made it harder to explain")
 			}
-			return called
+			i := slices.IndexFunc(called, func(op Op) bool { return op.Kind == Get && op.Return == now })
+			read := called[i]
+			return append(slices.Delete(called, i, i+1), read)
 		}
 	}
 	return nil
@@ -320,17 +329,17 @@ func shortestViolation(history []Op) []Op {
 func TestCheckMatchesBruteForce(t *testing.T) {
 	verdicts := make(map[bool]int)
 	for seed := range int64(20000) {
-		rng := rand.New(rand.NewSource(seed))
-		history := make([]Op, 2+rng.Intn(6))
+		rng := rand.New(rand.NewPCG(uint64(seed), 0))
+		history := make([]Op, 2+rng.IntN(6))
 		for i := range history {
 			client := fmt.Sprint(i)
-			call := rng.Int63n(12)
-			ret := call + rng.Int63n(6)
-			if rng.Intn(4) == 0 {
+			call := rng.Int64N(12) - 6 // times may be negative
+			ret := call + rng.Int64N(6)
+			if rng.IntN(4) == 0 {
 				ret = NoReturn
 			}
-			v := fmt.Sprint(rng.Intn(2))
-			switch rng.Intn(6) {
+			v := fmt.Sprint(rng.IntN(2))
+			switch rng.IntN(6) {
 			case 0, 1:
 				history[i] = put(client, "k", v, call, ret)
 			case 2:
@@ -362,21 +371,21 @@ func TestCheckMatchesBruteForce(t *testing.T) {
 // about eight in flight at once. One in every lostOneIn never returns. Puts
 // write values distinct values, or each its own if values is 0.
 func randomRun(seed int64, n, lostOneIn, values int) []Op {
-	rng := rand.New(rand.NewSource(seed))
+	rng := rand.New(rand.NewPCG(uint64(seed), 0))
 	history := make([]Op, n)
 	instant := make([]int64, n) // when each operation takes effect
 	order := make([]int, n)
 	for i := range history {
-		call := int64(10*i) + rng.Int63n(10)
-		took := 1 + rng.Int63n(150)
+		call := int64(10*i) + rng.Int64N(10)
+		took := 1 + rng.Int64N(150)
 		history[i] = Op{Client: fmt.Sprint(i), Key: "k", Call: call, Return: call + took}
-		instant[i] = call + rng.Int63n(took+1)
+		instant[i] = call + rng.Int64N(took+1)
 		order[i] = i
-		switch rng.Intn(5) {
+		switch rng.IntN(5) {
 		case 0, 1:
 			v := i
 			if values > 0 {
-				v = rng.Intn(values)
+				v = rng.IntN(values)
 			}
 			history[i].Kind, history[i].Input = Put, fmt.Sprint(v)
 		case 2:
@@ -384,9 +393,9 @@ func randomRun(seed int64, n, lostOneIn, values int) []Op {
 		default:
 			history[i].Kind = Get
 		}
-		if rng.Intn(lostOneIn) == 0 {
+		if rng.IntN(lostOneIn) == 0 {
 			history[i].Return = NoReturn
-			instant[i] = call + rng.Int63n(1000)
+			instant[i] = call + rng.Int64N(1000)
 		}
 	}
 	slices.SortFunc(order, func(a, b int) int { return int(instant[a] - instant[b]) })
@@ -421,18 +430,20 @@ func TestCheckLongHistories(t *testing.T) {
 				if ok, witness := Check(history); !ok {
 					t.Fatalf("seed %d: rejected a linearizable history:\n%v", seed, witness)
 				}
-				for i := len(history) - 20; ; i++ {
-					if history[i].Kind == Get && history[i].Return != NoReturn {
-						history[i].Found, history[i].Output = true, "never written"
-						break
-					}
+				late := len(history) - 1
+				for late >= 0 && (history[late].Kind != Get || history[late].Return == NoReturn) {
+					late--
 				}
+				if late < 0 {
+					t.Fatalf("seed %d: no read returned", seed)
+				}
+				history[late].Found, history[late].Output = true, "never written"
 				ok, witness := Check(history)
 				if ok {
 					t.Fatalf("seed %d: accepted a read of a value never written", seed)
 				}
-				if !slices.ContainsFunc(witness, func(op Op) bool { return op.Output == "never written" }) {
-					t.Fatalf("seed %d: witness lacks the altered read", seed)
+				if last := witness[len(witness)-1]; last.Output != "never written" {
+					t.Fatalf("seed %d: witness ends with %v, want the altered read", seed, last)
 				}
 			}
 		})

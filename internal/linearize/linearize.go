@@ -12,9 +12,13 @@
 //
 // Record one Op per operation, not per attempt: a write retried under the
 // same request ID (D020) is one Op, from its first call to the return that
-// answered it. An operation with no known outcome, such as a write that timed
-// out, gets Return = NoReturn: it may have taken effect at any time after its
-// call, or never. Leave an operation out only if it certainly had no effect.
+// answered it. Give every Put a value of its own where possible, which keeps
+// the search cheap (see below) and catches more: a read then shows exactly
+// which write it saw.
+//
+// An operation with no known outcome, such as a write that timed out, gets
+// Return = NoReturn: it may have taken effect at any time after its call, or
+// never. Leave an operation out only if it certainly had no effect.
 //
 // # What it does not check
 //
@@ -40,9 +44,12 @@
 // current state is placed at once, without trying anything else. And a write
 // that never returned, which overlaps everything after it, is not picked like
 // the others: it matters only if a read sees it, so it is placed just before
-// a read that needs it, or not at all. Many such writes of the same value,
-// deletes included, still add cost, since a position can be reached having
-// spent different numbers of them.
+// a read that needs it, or not at all.
+//
+// Lost writes of the same value are what these rules handle worst, since a
+// position can be reached having spent different numbers of them. A long
+// history that has many and is not linearizable can take minutes. Deletes all
+// write the same thing, but puts need not.
 package linearize
 
 import (
@@ -125,8 +132,10 @@ func (op Op) String() string {
 //
 // If it is, witness is nil. If it is not, witness is evidence for one key,
 // the first in byte order that fails: every operation on that key called up to
-// the earliest return at which the history can no longer be explained, in
-// call order. Those operations alone are not linearizable either.
+// the earliest return at which the history can no longer be explained. The
+// last of them is a read that returned then, so its answer is the one that
+// could not be explained (one of them, if several returned at once), and the
+// rest are in call order. The witness is not linearizable on its own either.
 //
 // Check panics on a history that cannot have been recorded: an unknown Kind,
 // or a Return before its Call.
@@ -145,14 +154,26 @@ func Check(history []Op) (ok bool, witness []Op) {
 		ops := byKey[key]
 		slices.SortStableFunc(ops, func(a, b Op) int { return cmp.Compare(a.Call, b.Call) })
 		if ok, stuck := linearize(ops); !ok {
-			n := slices.IndexFunc(ops, func(op Op) bool { return op.Call > stuck })
-			if n < 0 {
-				n = len(ops)
-			}
-			return false, slices.Clone(ops[:n])
+			return false, evidence(ops, stuck)
 		}
 	}
 	return true, nil
+}
+
+// evidence returns the witness Check documents, given one key's history in
+// call order and the return at which it stops being explicable.
+func evidence(ops []Op, stuck int64) []Op {
+	var called []Op
+	for _, op := range ops {
+		if op.Call <= stuck {
+			called = append(called, op)
+		}
+	}
+	// A write can be applied to any state, so the search gets past the
+	// return of every write: what it is stuck on is a read.
+	i := slices.IndexFunc(called, func(op Op) bool { return op.Kind == Get && op.Return == stuck })
+	read := called[i]
+	return append(slices.Delete(called, i, i+1), read)
 }
 
 // value is the model's state for one key. The zero value is a missing key.
@@ -180,9 +201,10 @@ type search struct {
 	placed   bitset // which of returned are in the order so far
 	used     bitset // which of writes are
 	left     int    // operations of returned still to place
-	// stuck is the latest return the search has had to get past: every
-	// operation that returned before it has been placed in some order, and
-	// after a failed search no order has placed them all.
+	// stuck is how far the search got: the latest, over the positions it
+	// visited, of the earliest return among the unplaced operations. Some
+	// order places everything that returned before stuck; if the search
+	// fails, none also places all that returned at stuck.
 	stuck int64
 	// deadEnds holds, for each position that failed, which writes had been
 	// used on reaching it.
@@ -200,7 +222,7 @@ type position struct {
 // linearizable. If it is not, stuck is the earliest return at which the
 // history can no longer be explained: what had happened before then can be.
 func linearize(ops []Op) (ok bool, stuck int64) {
-	var s search
+	s := search{stuck: math.MinInt64}
 	for _, op := range ops {
 		switch {
 		case op.Return != NoReturn:
@@ -226,8 +248,8 @@ func (s *search) from(state value, first int) bool {
 	for s.placed.has(first) {
 		first++
 	}
-	// An earlier attempt from here that had used no write this one has not
-	// could do everything this one can, and failed.
+	// An earlier attempt failed here having used only writes that this one
+	// has used too. It had every option this one has, so this one fails.
 	here := position{s.placed.key(), state}
 	for _, used := range s.deadEnds[here] {
 		if used.subsetOf(s.used) {
@@ -250,11 +272,7 @@ func (s *search) from(state value, first int) bool {
 	for i := first; i < end; i++ {
 		op := s.returned[i]
 		if !s.placed.has(i) && op.Call <= earliest && op.Kind == Get && op.after() == state {
-			if s.place(i, state, first) {
-				return true
-			}
-			s.deadEnds[here] = append(s.deadEnds[here], slices.Clone(s.used))
-			return false
+			return s.place(i, state, first) || s.deadEnd(here)
 		}
 	}
 	// Then the writes that returned, and only after them the reads that
@@ -274,7 +292,7 @@ func (s *search) from(state value, first int) bool {
 		// This read does not see the current state. The writes that returned
 		// were tried above, so what is left is to put one that never returned
 		// just before it.
-		write := s.unused(op.after(), earliest)
+		write := s.firstUnused(op.after(), earliest)
 		if write < 0 {
 			continue
 		}
@@ -285,6 +303,12 @@ func (s *search) from(state value, first int) bool {
 			return true
 		}
 	}
+	return s.deadEnd(here)
+}
+
+// deadEnd records that the search failed from here with the writes now used,
+// and returns false.
+func (s *search) deadEnd(here position) bool {
 	s.deadEnds[here] = append(s.deadEnds[here], slices.Clone(s.used))
 	return false
 }
@@ -300,10 +324,11 @@ func (s *search) place(i int, next value, first int) bool {
 	return found
 }
 
-// unused returns the first unused write that leaves the key in state want and
-// was called no later than by, or -1. Writes with the same effect that never
-// returned are interchangeable once called, so taking the earliest is enough.
-func (s *search) unused(want value, by int64) int {
+// firstUnused returns the first unused write that leaves the key in state
+// want and was called no later than by, or -1. Writes with the same effect
+// that never returned are interchangeable once called, so taking the earliest
+// is enough.
+func (s *search) firstUnused(want value, by int64) int {
 	for i, w := range s.writes {
 		if w.Call > by {
 			break

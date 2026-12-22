@@ -281,6 +281,18 @@ func (c *cluster) running() []string {
 	return out
 }
 
+// crashed returns the IDs of the nodes that are crashed, in the order of c.ids:
+// the ones running leaves out.
+func (c *cluster) crashed() []string {
+	var out []string
+	for _, id := range c.ids {
+		if c.down[id] {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // nodeOptions are the settings startNodes varies between tests.
 type nodeOptions struct {
 	// clock is shared by every node; nil means raft.SystemClock.

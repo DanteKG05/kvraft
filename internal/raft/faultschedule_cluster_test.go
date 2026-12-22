@@ -40,6 +40,10 @@ type faultRun struct {
 	steps []string
 	// writes counts the commands the schedule has proposed, for their names.
 	writes int
+	// lastIndexAtCrash is the index of the last entry in the log of each node
+	// that is crashed, read from the stopped node's stored log after the crash:
+	// what the node will recover with. Recovery removes the entry.
+	lastIndexAtCrash map[string]int
 }
 
 // faultStats says what schedules did, so the test can tell that a set of seeds
@@ -48,8 +52,16 @@ type faultRun struct {
 type faultStats struct {
 	writes     int // proposals a leader accepted
 	restarts   int
+	crashes    int
+	recoveries int
 	partitions int
 	cuts       int
+	// compactedWhileDown counts the recoveries of a node whose log ended before
+	// the base of some running node's log: entries it lacks were discarded
+	// while it was down, so it may need a snapshot to catch up (whether one is
+	// sent depends on which node leads, #114). Only recoveries made by steps of
+	// the schedule count, not the ones that end it.
+	compactedWhileDown int
 	// compacted is 1 if, when the run ended, some node's log started after
 	// index 0, whether it discarded entries itself, installed a snapshot or
 	// came back from one; summed over runs it counts the runs that did.
@@ -59,6 +71,9 @@ type faultStats struct {
 func (s *faultStats) add(o faultStats) {
 	s.writes += o.writes
 	s.restarts += o.restarts
+	s.crashes += o.crashes
+	s.recoveries += o.recoveries
+	s.compactedWhileDown += o.compactedWhileDown
 	s.partitions += o.partitions
 	s.cuts += o.cuts
 	s.compacted += o.compacted
@@ -72,14 +87,15 @@ var (
 )
 
 // step chooses the next step from the schedule's generator and takes it. The
-// choices depend only on the generator, never on what the cluster looks like,
-// so the sequence of choices is the same on every run of a seed. What a step
-// does can still depend on the cluster: a write goes to whichever node leads at
-// that moment, and is skipped if none does.
+// choices depend only on the generator and on which nodes the schedule has
+// itself crashed so far, never on what else the cluster looks like, so the
+// sequence of choices is the same on every run of a seed. What a step does can
+// still depend on the cluster: a write goes to whichever node leads at that
+// moment, and is skipped if none does.
 func (r *faultRun) step(stats *faultStats) {
 	c := r.c
 	c.t.Helper()
-	switch k := r.rng.IntN(20); {
+	switch k := r.rng.IntN(24); {
 	case k < 6: // write through the leader
 		r.writes++
 		cmd := fmt.Sprintf("w%d", r.writes)
@@ -133,14 +149,66 @@ func (r *faultRun) step(stats *faultStats) {
 		p := faultDuplicateRates[r.rng.IntN(len(faultDuplicateRates))]
 		r.note("duplicate rate %v", p)
 		c.net.SetDuplicateRate(p)
-	default: // restart a node
-		id := c.ids[r.rng.IntN(len(c.ids))]
+	case k < 20: // restart a running node, in one step
+		up := c.running()
+		id := up[r.rng.IntN(len(up))]
 		stats.restarts++
 		r.note("restart %s", id)
 		c.restart(id)
+	case k < 22: // crash a running node, and leave it down
+		up := c.running()
+		id := up[r.rng.IntN(len(up))]
+		if len(c.down) >= (len(c.ids)-1)/2 {
+			// A majority must stay up, or nothing could commit while the
+			// nodes are down. The draw is made anyway, so that the
+			// generator's sequence does not depend on this check.
+			r.note("crash %s: skipped, a minority is down already", id)
+			break
+		}
+		stats.crashes++
+		r.note("crash %s", id)
+		c.crash(id)
+		base, log, _, err := c.nodes[id].LogState()
+		if err != nil {
+			c.t.Fatalf("%s: reading its stored log after the crash: %v", id, err)
+		}
+		r.lastIndexAtCrash[id] = base + len(log)
+	default: // recover a crashed node
+		down := c.crashed()
+		if len(down) == 0 {
+			r.note("recover: skipped, no node is down")
+			break
+		}
+		r.recoverNode(down[r.rng.IntN(len(down))], stats)
 	}
 	// Every step ends with the checks, also the ones that send nothing.
 	c.settle()
+}
+
+// compactedPast reports whether some running node has discarded entries that
+// the crashed node id lacks: its base is above the last index id had.
+func (r *faultRun) compactedPast(id string) bool {
+	for _, other := range r.c.running() {
+		if r.c.nodes[other].BaseIndex() > r.lastIndexAtCrash[id] {
+			return true
+		}
+	}
+	return false
+}
+
+// recoverNode recovers the crashed node id and counts the recovery in stats,
+// and counts it as one across a compaction if the log it comes back to ends
+// before the base of a running node's.
+func (r *faultRun) recoverNode(id string, stats *faultStats) {
+	c := r.c
+	c.t.Helper()
+	if r.compactedPast(id) {
+		stats.compactedWhileDown++
+	}
+	stats.recoveries++
+	delete(r.lastIndexAtCrash, id)
+	r.note("recover %s", id)
+	c.recover(id)
 }
 
 // note records the step being taken.
@@ -170,8 +238,9 @@ func (r *faultRun) highestTermLeader() (raft.Status, bool) {
 func runFaultSchedule(t *testing.T, size int, seed uint64, open func(*testing.T) persisterOpener, steps int) faultStats {
 	t.Helper()
 	r := &faultRun{
-		logs: make(map[string]*appliedLog),
-		rng:  rand.New(rand.NewPCG(seed, 0x6661756c74)), // "fault"
+		logs:             make(map[string]*appliedLog),
+		lastIndexAtCrash: make(map[string]int),
+		rng:              rand.New(rand.NewPCG(seed, 0x6661756c74)), // "fault"
 	}
 	r.c = startCluster(t, size, seed, nodeOptions{
 		openPersister:     open(t),
@@ -200,6 +269,12 @@ func runFaultSchedule(t *testing.T, size int, seed uint64, open func(*testing.T)
 	c.net.Heal()
 	c.net.SetDropRate(0)
 	c.net.SetDuplicateRate(0)
+	// A crashed node has to come back before the nodes can be compared. These
+	// recoveries are not steps of the schedule, so they are not counted: the
+	// stats say what the steps did.
+	for _, id := range c.crashed() {
+		r.recoverNode(id, new(faultStats))
+	}
 	r.note("fire timers until one leader is followed by every node")
 	leader := c.currentLeader()
 	r.note("final write through %s (term %d)", leader.ID, leader.Term)
@@ -254,8 +329,23 @@ func TestClusterSurvivesRandomFaultSchedules(t *testing.T) {
 				if t.Failed() {
 					return
 				}
-				if total.writes == 0 || total.restarts == 0 || total.partitions == 0 || total.cuts == 0 {
-					t.Errorf("the %d schedules did too little between them: %+v", faultSeeds, total)
+				for _, f := range []struct {
+					name string
+					n    int
+				}{
+					{"writes", total.writes}, {"restarts", total.restarts},
+					{"crashes", total.crashes}, {"recoveries", total.recoveries},
+					{"partitions", total.partitions}, {"cuts", total.cuts},
+				} {
+					if f.n == 0 {
+						t.Errorf("the %d schedules took no %s between them: %+v", faultSeeds, f.name, total)
+					}
+				}
+				// The point of keeping a node down: the others compact their logs
+				// behind a snapshot while it is gone, so that it comes back to a
+				// log that ends before theirs begin.
+				if total.compactedWhileDown == 0 {
+					t.Errorf("no node of the %d schedules was recovered by a step with a log compacted past its end, so they do not exercise a crash across a compaction: %+v", faultSeeds, total)
 				}
 				if total.compacted < faultSeeds/2 {
 					t.Errorf("only %d of %d schedules compacted a log; they do not exercise snapshots", total.compacted, faultSeeds)

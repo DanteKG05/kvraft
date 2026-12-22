@@ -41,7 +41,8 @@ type faultRun struct {
 	// writes counts the commands the schedule has proposed, for their names.
 	writes int
 	// lastIndexAtCrash is the index of the last entry in the log of each node
-	// that is crashed, as it was when it crashed.
+	// that is crashed, read from the stopped node's stored log after the crash:
+	// what the node will recover with. Recovery removes the entry.
 	lastIndexAtCrash map[string]int
 }
 
@@ -56,8 +57,10 @@ type faultStats struct {
 	partitions int
 	cuts       int
 	// compactedWhileDown counts the recoveries of a node whose log ended before
-	// the base of some running node's log, so the entries it lacks were
-	// discarded while it was down and it can only catch up from a snapshot.
+	// the base of some running node's log: entries it lacks were discarded
+	// while it was down, so it may need a snapshot to catch up (whether one is
+	// sent depends on which node leads, #114). Only recoveries made by steps of
+	// the schedule count, not the ones that end it.
 	compactedWhileDown int
 	// compacted is 1 if, when the run ended, some node's log started after
 	// index 0, whether it discarded entries itself, installed a snapshot or
@@ -171,7 +174,7 @@ func (r *faultRun) step(stats *faultStats) {
 		}
 		r.lastIndexAtCrash[id] = base + len(log)
 	default: // recover a crashed node
-		down := r.crashed()
+		down := c.crashed()
 		if len(down) == 0 {
 			r.note("recover: skipped, no node is down")
 			break
@@ -182,29 +185,28 @@ func (r *faultRun) step(stats *faultStats) {
 	c.settle()
 }
 
-// crashed returns the IDs of the nodes that are down, in the order of c.ids.
-func (r *faultRun) crashed() []string {
-	var out []string
-	for _, id := range r.c.ids {
-		if r.c.down[id] {
-			out = append(out, id)
+// compactedPast reports whether some running node has discarded entries that
+// the crashed node id lacks: its base is above the last index id had.
+func (r *faultRun) compactedPast(id string) bool {
+	for _, other := range r.c.running() {
+		if r.c.nodes[other].BaseIndex() > r.lastIndexAtCrash[id] {
+			return true
 		}
 	}
-	return out
+	return false
 }
 
-// recoverNode recovers the crashed node id, and counts the recovery, and
-// whether the log it comes back to was compacted past the end of its own.
+// recoverNode recovers the crashed node id and counts the recovery in stats,
+// and counts it as one across a compaction if the log it comes back to ends
+// before the base of a running node's.
 func (r *faultRun) recoverNode(id string, stats *faultStats) {
 	c := r.c
 	c.t.Helper()
-	for _, other := range c.running() {
-		if c.nodes[other].BaseIndex() > r.lastIndexAtCrash[id] {
-			stats.compactedWhileDown++
-			break
-		}
+	if r.compactedPast(id) {
+		stats.compactedWhileDown++
 	}
 	stats.recoveries++
+	delete(r.lastIndexAtCrash, id)
 	r.note("recover %s", id)
 	c.recover(id)
 }
@@ -267,9 +269,11 @@ func runFaultSchedule(t *testing.T, size int, seed uint64, open func(*testing.T)
 	c.net.Heal()
 	c.net.SetDropRate(0)
 	c.net.SetDuplicateRate(0)
-	// A crashed node has to come back before the nodes can be compared.
-	for _, id := range r.crashed() {
-		r.recoverNode(id, &stats)
+	// A crashed node has to come back before the nodes can be compared. These
+	// recoveries are not steps of the schedule, so they are not counted: the
+	// stats say what the steps did.
+	for _, id := range c.crashed() {
+		r.recoverNode(id, new(faultStats))
 	}
 	r.note("fire timers until one leader is followed by every node")
 	leader := c.currentLeader()
@@ -325,14 +329,23 @@ func TestClusterSurvivesRandomFaultSchedules(t *testing.T) {
 				if t.Failed() {
 					return
 				}
-				if total.writes == 0 || total.restarts == 0 || total.crashes == 0 || total.recoveries == 0 || total.partitions == 0 || total.cuts == 0 {
-					t.Errorf("the %d schedules did too little between them: %+v", faultSeeds, total)
+				for _, f := range []struct {
+					name string
+					n    int
+				}{
+					{"writes", total.writes}, {"restarts", total.restarts},
+					{"crashes", total.crashes}, {"recoveries", total.recoveries},
+					{"partitions", total.partitions}, {"cuts", total.cuts},
+				} {
+					if f.n == 0 {
+						t.Errorf("the %d schedules took no %s between them: %+v", faultSeeds, f.name, total)
+					}
 				}
 				// The point of keeping a node down: the others compact their logs
 				// behind a snapshot while it is gone, so that it comes back to a
-				// log that no longer holds what it lacks.
+				// log that ends before theirs begin.
 				if total.compactedWhileDown == 0 {
-					t.Errorf("no node of the %d schedules came back to a log compacted past its end; they do not exercise a crash across a compaction: %+v", faultSeeds, total)
+					t.Errorf("no node of the %d schedules was recovered by a step with a log compacted past its end, so they do not exercise a crash across a compaction: %+v", faultSeeds, total)
 				}
 				if total.compacted < faultSeeds/2 {
 					t.Errorf("only %d of %d schedules compacted a log; they do not exercise snapshots", total.compacted, faultSeeds)

@@ -39,7 +39,10 @@ const (
 	// operation's outcome is then unknown.
 	faultOpTimeout = 10
 	// finalClient names the reads made once the cluster is healed and
-	// converged; they are not drawn by the schedule.
+	// converged; they are not drawn by the schedule. A final read that is dropped
+	// or not served is a failure of the test, not an outcome to record: nothing is
+	// faulty by then, so it can only mean a node refuses or hangs on a healthy
+	// cluster. giveUp and finishRead check that.
 	finalClient = "final"
 )
 
@@ -246,8 +249,12 @@ func (r *faultRun) clientRead(stats *faultStats) {
 // barrier's entry is in the node's log, adding the operation to r.ops.
 //
 // Waiting for the entry matters: Propose starts the RPCs for it, which must
-// not race with the settle that ends the step (see WaitForRPCs, and
-// startBarrier in read_cluster_test.go).
+// not race with the settle that ends the step (see WaitForRPCs).
+//
+// This is cluster.startBarrier (read_cluster_test.go) with two differences
+// that a shared helper would have to carry: a node that refuses is a result
+// here, not a failure, and the caller needs the index of the entry. Change the
+// polling of one and look at the other.
 func (r *faultRun) startRead(op linearize.Op, id string) bool {
 	c := r.c
 	c.t.Helper()
@@ -372,8 +379,10 @@ func (r *faultRun) finishWrite(p *clientOp, stats *faultStats) {
 // finishRead records a read whose barrier entry is committed on its node: it
 // reads the node's store if the barrier passed. The store is read once the
 // node has applied everything it has committed, which the barrier does not
-// ask for but which makes the value the same on every run of a seed; the read
-// is still after the barrier, so it is still current.
+// ask for but which takes away one source of difference between runs of a
+// seed (how many of the entries committed in the same step the apply loop has
+// reached); the read is still after the barrier, so it is still current. It
+// does not make runs of a seed identical: see D037.
 func (r *faultRun) finishRead(p *clientOp, stats *faultStats) {
 	c := r.c
 	c.t.Helper()
@@ -408,7 +417,11 @@ func (r *faultRun) finishRead(p *clientOp, stats *faultStats) {
 	}
 	p.op.Return = r.tick()
 	r.history = append(r.history, p.op)
-	stats.readsReturned++
+	if p.op.Client != finalClient {
+		// The final reads are made in every run; counting them would let the
+		// assertion on returned reads pass with every client read dropped.
+		stats.readsReturned++
+	}
 	r.note("%v: returned", p.op)
 }
 
@@ -445,7 +458,9 @@ func (r *faultRun) finalReads(leader string, stats *faultStats) {
 
 // checkHistory fails the test if the operations the clients recorded cannot
 // be explained as a linearizable history, and prints the witness the checker
-// found.
+// found. The seed fixes the steps, not the history (D033, D037), so the witness
+// and the steps that the test logs are the evidence; the seed is where to start
+// looking, and a rerun may need -count to fail again.
 func (r *faultRun) checkHistory(seed uint64) {
 	c := r.c
 	c.t.Helper()

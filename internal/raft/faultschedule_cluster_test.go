@@ -347,8 +347,9 @@ func TestClusterSurvivesRandomFaultSchedules(t *testing.T) {
 				// A schedule that drew none of a fault, or whose writes never
 				// reached a snapshot, tests nothing about it, and a history with no
 				// returned read or no write of unknown outcome tests little of the
-				// linearizability check; across the seeds each must have happened. A failed seed leaves the totals
-				// incomplete, and is what to look at first.
+				// linearizability check; across the seeds each must have happened.
+				// A failed seed leaves the totals incomplete, and is what to look
+				// at first.
 				if t.Failed() {
 					return
 				}

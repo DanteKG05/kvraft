@@ -1,12 +1,15 @@
 package raft_test
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand/v2"
 	"strings"
 	"testing"
 
+	"github.com/DanteKG05/kvraft/internal/linearize"
 	"github.com/DanteKG05/kvraft/internal/raft"
+	"github.com/DanteKG05/kvraft/internal/store"
 )
 
 // Randomized fault schedules (#97, DECISIONS.md D033). The other cluster tests
@@ -14,7 +17,9 @@ import (
 // comes from a seed, and relies on the checks the cluster harness already
 // makes after every step (Election Safety, State Machine Safety, each node's
 // log equal to what its Persister holds) to notice when a mixture breaks
-// something.
+// something. Clients read and write while the faults happen, and the run ends
+// with a check that what they saw is linearizable (#120, D037; the clients are
+// in faultclient_cluster_test.go).
 
 const (
 	// faultSeeds is how many seeds each configuration of the schedule test
@@ -31,6 +36,9 @@ const (
 type faultRun struct {
 	c    *cluster
 	logs map[string]*appliedLog
+	// stores holds the key-value store of each node's state machine, the one
+	// that node's current process started with.
+	stores map[string]*store.Store
 	// rng draws every choice of the schedule, and only the schedule: the nodes'
 	// random timeouts and the network's faults have generators of their own,
 	// seeded from the same seed (startCluster).
@@ -38,8 +46,19 @@ type faultRun struct {
 	// steps describes each step taken so far, the one in progress last, so a
 	// failure can print how it was reached.
 	steps []string
-	// writes counts the commands the schedule has proposed, for their names.
+	// writes counts the writes the schedule's clients have drawn, for the names
+	// of their values.
 	writes int
+	// stepNo is the number of steps started, the one in progress included.
+	stepNo int
+	// clock is the last timestamp tick gave out. ops are the operations the
+	// clients have sent and have no answer to yet, in call order, and history
+	// the ones whose outcome is known (see faultclient_cluster_test.go).
+	clock   int64
+	ops     []*clientOp
+	history []linearize.Op
+	// lastNode is the node each client's last request reached.
+	lastNode map[string]string
 	// lastIndexAtCrash is the index of the last entry in the log of each node
 	// that is crashed, read from the stopped node's stored log after the crash:
 	// what the node will recover with. Recovery removes the entry.
@@ -50,7 +69,8 @@ type faultRun struct {
 // exercised the faults it exists to combine. A run's stats count its steps;
 // add sums runs.
 type faultStats struct {
-	writes     int // proposals a leader accepted
+	writes     int // writes a node accepted as leader, puts and deletes
+	reads      int // reads a node accepted a barrier for
 	restarts   int
 	crashes    int
 	recoveries int
@@ -66,10 +86,18 @@ type faultStats struct {
 	// index 0, whether it discarded entries itself, installed a snapshot or
 	// came back from one; summed over runs it counts the runs that did.
 	compacted int
+	// writesReturned and readsReturned count the operations of the history that
+	// a client got an answer to; lost counts the writes in it that it did not
+	// (NoReturn).
+	writesReturned, readsReturned, lost int
 }
 
 func (s *faultStats) add(o faultStats) {
 	s.writes += o.writes
+	s.reads += o.reads
+	s.writesReturned += o.writesReturned
+	s.readsReturned += o.readsReturned
+	s.lost += o.lost
 	s.restarts += o.restarts
 	s.crashes += o.crashes
 	s.recoveries += o.recoveries
@@ -90,35 +118,25 @@ var (
 // choices depend only on the generator and on which nodes the schedule has
 // itself crashed so far, never on what else the cluster looks like, so the
 // sequence of choices is the same on every run of a seed. What a step does can
-// still depend on the cluster: a write goes to whichever node leads at that
-// moment, and is skipped if none does.
+// still depend on the cluster: a client's request goes to whichever node leads
+// at that moment, as far as the node it first asked knows, and is skipped if
+// none does.
 func (r *faultRun) step(stats *faultStats) {
 	c := r.c
 	c.t.Helper()
-	switch k := r.rng.IntN(24); {
-	case k < 6: // write through the leader
-		r.writes++
-		cmd := fmt.Sprintf("w%d", r.writes)
-		leader, ok := r.highestTermLeader()
-		if !ok {
-			// Nothing was sent, but the checks below still run.
-			r.note("write %s: no node thinks it leads", cmd)
-			break
-		}
-		r.note("write %s through %s (term %d)", cmd, leader.ID, leader.Term)
-		// A leader that is cut off or deposed without knowing it still accepts
-		// the entry; it will never commit, which is part of the point.
-		if _, _, ok := c.nodes[leader.ID].Propose([]byte(cmd)); !ok {
-			c.t.Fatalf("%s: Propose refused %q although Status = %+v", leader.ID, cmd, c.nodes[leader.ID].Status())
-		}
-		stats.writes++
-	case k < 12: // advance the clock
+	r.stepNo++
+	switch k := r.rng.IntN(31); {
+	case k < 9: // a client writes
+		r.clientWrite(stats)
+	case k < 13: // a client reads
+		r.clientRead(stats)
+	case k < 19: // advance the clock
 		n := 1 + r.rng.IntN(4)
 		r.note("fire %d timers", n)
 		for range n {
 			c.fireNext()
 		}
-	case k < 14: // partition a minority from the rest
+	case k < 21: // partition a minority from the rest
 		size := 1 + r.rng.IntN((len(c.ids)-1)/2)
 		order := r.rng.Perm(len(c.ids))
 		var minority, rest []string
@@ -132,30 +150,30 @@ func (r *faultRun) step(stats *faultStats) {
 		stats.partitions++
 		r.note("partition %v from %v", minority, rest)
 		c.net.Partition(minority, rest)
-	case k == 14: // cut one direction of one link
+	case k == 21: // cut one direction of one link
 		i := r.rng.IntN(len(c.ids))
 		j := (i + 1 + r.rng.IntN(len(c.ids)-1)) % len(c.ids)
 		stats.cuts++
 		r.note("cut %s -> %s", c.ids[i], c.ids[j])
 		c.net.CutLink(c.ids[i], c.ids[j])
-	case k == 15:
+	case k == 22:
 		r.note("heal")
 		c.net.Heal()
-	case k == 16:
+	case k == 23:
 		p := faultDropRates[r.rng.IntN(len(faultDropRates))]
 		r.note("drop rate %v", p)
 		c.net.SetDropRate(p)
-	case k == 17:
+	case k == 24:
 		p := faultDuplicateRates[r.rng.IntN(len(faultDuplicateRates))]
 		r.note("duplicate rate %v", p)
 		c.net.SetDuplicateRate(p)
-	case k < 20: // restart a running node, in one step
+	case k < 27: // restart a running node, in one step
 		up := c.running()
 		id := up[r.rng.IntN(len(up))]
 		stats.restarts++
 		r.note("restart %s", id)
 		c.restart(id)
-	case k < 22: // crash a running node, and leave it down
+	case k < 29: // crash a running node, and leave it down
 		up := c.running()
 		id := up[r.rng.IntN(len(up))]
 		if len(c.down) >= (len(c.ids)-1)/2 {
@@ -181,8 +199,10 @@ func (r *faultRun) step(stats *faultStats) {
 		}
 		r.recoverNode(down[r.rng.IntN(len(down))], stats)
 	}
-	// Every step ends with the checks, also the ones that send nothing.
+	// Every step ends with the checks, also the ones that send nothing, and
+	// then with a look at what the clients are waiting for.
 	c.settle()
+	r.pollOps(stats)
 }
 
 // compactedPast reports whether some running node has discarded entries that
@@ -216,29 +236,17 @@ func (r *faultRun) note(format string, args ...any) {
 	r.steps = append(r.steps, fmt.Sprintf("%d: ", len(r.steps)+1)+fmt.Sprintf(format, args...))
 }
 
-// highestTermLeader returns the node that thinks it leads the highest term, or
-// false if none does. It only reads the nodes' statuses, unlike
-// cluster.currentLeader, which fires timers until one stable leader exists. In
-// a partition more than one node may lead; the one with the higher term is the
-// one a client that could reach any node would most likely find.
-func (r *faultRun) highestTermLeader() (raft.Status, bool) {
-	var best raft.Status
-	for _, l := range r.c.leaders() {
-		if l.Term > best.Term {
-			best = l
-		}
-	}
-	return best, best.ID != ""
-}
-
 // runFaultSchedule plays steps steps from seed against a cluster of size nodes
 // over the storage that open returns, then lifts every fault and checks that
-// the cluster converges on one log that every node has applied, and that no
-// entry committed during the run was lost on the way.
+// the cluster converges on one log that every node has applied, that no
+// entry committed during the run was lost on the way, and that what the
+// clients saw is a linearizable history.
 func runFaultSchedule(t *testing.T, size int, seed uint64, open func(*testing.T) persisterOpener, steps int) faultStats {
 	t.Helper()
 	r := &faultRun{
 		logs:             make(map[string]*appliedLog),
+		stores:           make(map[string]*store.Store),
+		lastNode:         make(map[string]string),
 		lastIndexAtCrash: make(map[string]int),
 		rng:              rand.New(rand.NewPCG(seed, 0x6661756c74)), // "fault"
 	}
@@ -246,8 +254,9 @@ func runFaultSchedule(t *testing.T, size int, seed uint64, open func(*testing.T)
 		openPersister:     open(t),
 		snapshotThreshold: testThreshold,
 		sm: func(id string) raft.StateMachine {
-			r.logs[id] = &appliedLog{} // a new, empty one at every start
-			return r.logs[id]
+			m := newKVMachine() // a new, empty one at every start
+			r.logs[id], r.stores[id] = m.log, m.kv
+			return m
 		},
 	})
 	t.Cleanup(func() {
@@ -278,8 +287,14 @@ func runFaultSchedule(t *testing.T, size int, seed uint64, open func(*testing.T)
 	r.note("fire timers until one leader is followed by every node")
 	leader := c.currentLeader()
 	r.note("final write through %s (term %d)", leader.ID, leader.Term)
-	c.propose(leader.ID, "final")
+	c.propose(leader.ID, string(store.EncodePut("final", "final")))
 	checkSameState(c, r.logs, c.nodes[leader.ID].Status())
+	want := r.stores[leader.ID].Snapshot()
+	for _, id := range c.ids {
+		if got := r.stores[id].Snapshot(); !bytes.Equal(got, want) {
+			t.Errorf("%s's store holds %q, but %s's holds %q", id, got, leader.ID, want)
+		}
+	}
 
 	// State Machine Safety over the whole run: what any node was seen to have
 	// committed is what every node applied at that index, including the
@@ -300,6 +315,13 @@ func runFaultSchedule(t *testing.T, size int, seed uint64, open func(*testing.T)
 			break
 		}
 	}
+
+	// What the clients saw. Nothing outstanding can still be answered, so each
+	// operation ends here; the final reads then see what is left of every key.
+	r.note("end the clients' requests, then read every key through %s", leader.ID)
+	r.finishClients(&stats)
+	r.finalReads(leader.ID, &stats)
+	r.checkHistory(seed)
 	return stats
 }
 
@@ -323,8 +345,9 @@ func TestClusterSurvivesRandomFaultSchedules(t *testing.T) {
 					})
 				}
 				// A schedule that drew none of a fault, or whose writes never
-				// reached a snapshot, tests nothing about it; across the seeds
-				// each must have happened. A failed seed leaves the totals
+				// reached a snapshot, tests nothing about it, and a history with no
+				// returned read or no write of unknown outcome tests little of the
+				// linearizability check; across the seeds each must have happened. A failed seed leaves the totals
 				// incomplete, and is what to look at first.
 				if t.Failed() {
 					return
@@ -333,7 +356,11 @@ func TestClusterSurvivesRandomFaultSchedules(t *testing.T) {
 					name string
 					n    int
 				}{
-					{"writes", total.writes}, {"restarts", total.restarts},
+					{"writes", total.writes}, {"reads", total.reads},
+					{"writes that returned", total.writesReturned},
+					{"reads that returned", total.readsReturned},
+					{"writes whose outcome stayed unknown", total.lost},
+					{"restarts", total.restarts},
 					{"crashes", total.crashes}, {"recoveries", total.recoveries},
 					{"partitions", total.partitions}, {"cuts", total.cuts},
 				} {

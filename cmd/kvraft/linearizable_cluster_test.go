@@ -1,6 +1,8 @@
 package main
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -37,9 +39,16 @@ const (
 	historyCommitTimeout = 150 * time.Millisecond
 )
 
-// historyKeys are the keys the clients use; two more, "p" and "q", belong to
-// the probes of the test itself.
+// historyKeys are the keys the clients use. The test's own probes use two
+// more: probeKey is written through the new leader and then read at the
+// deposed one, and lostKey is written at the deposed one, where it cannot
+// commit.
 var historyKeys = []string{"k0", "k1", "k2"}
+
+const (
+	probeKey = "p"
+	lostKey  = "q"
+)
 
 // historyRecorder sends requests to the cluster and records each as one
 // linearize.Op, from the moment it is sent to the moment the final answer,
@@ -65,21 +74,98 @@ func newHistoryRecorder(t *testing.T) *historyRecorder {
 	return &historyRecorder{t: t, client: &http.Client{Transport: tr}, statuses: make(map[int]int)}
 }
 
-// request sends one operation to the node at base and records it. It returns
-// the status of the final response, or 0 if the client got none.
-//
-// What goes into the history follows what each answer means (handlers in
-// main.go, D014, D021):
-//   - a write answered 204 returned; one answered 504 (or one whose answer
-//     never arrived) may or may not have been applied, so it has no return;
+// outcome is what the answer to a request puts in the history.
+type outcome int
+
+const (
+	// omitted: the request certainly had no effect, or read nothing.
+	omitted outcome = iota
+	// returned: the request returned, with the answer it got.
+	returned
+	// unknown: a write that may or may not have been applied.
+	unknown
+	// unexpected: an answer the clients' requests never get.
+	unexpected
+)
+
+// classify says what a request's answer means for the history (handlers in
+// main.go, D014, D021). err is not nil if no answer arrived.
+//   - a write answered 204 returned; one answered 504, or never answered, may
+//     or may not have been applied, so it has no return;
 //   - a write answered 503 either was never proposed or was replaced in the
 //     log before it committed, so it certainly had no effect and is left out;
 //   - a read answered 200 or 404 returned with what it read; a read answered
-//     503 or 504 read nothing and constrains nothing, so it is left out.
+//     503 or 504, or never answered, read nothing and constrains nothing, so
+//     it is left out.
 //
 // Anything else is a failure of the test: the clients send nothing the
 // handlers refuse.
-func (h *historyRecorder) request(client string, kind linearize.Kind, base, key, value string) int {
+func classify(kind linearize.Kind, code int, err error) outcome {
+	write := kind != linearize.Get
+	switch {
+	case err != nil && write:
+		return unknown
+	case err != nil:
+		return omitted
+	case write && code == http.StatusNoContent:
+		return returned
+	case write && code == http.StatusGatewayTimeout:
+		return unknown
+	case write && code == http.StatusServiceUnavailable:
+		return omitted
+	case !write && (code == http.StatusOK || code == http.StatusNotFound):
+		return returned
+	case !write && (code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout):
+		return omitted
+	}
+	return unexpected
+}
+
+// TestClassifyHistoryRequest pins the mapping from answers to history entries,
+// which the linearizability check relies on: a write wrongly left out would
+// make the check unsound, a 503 wrongly kept would make it fail on a correct
+// system.
+func TestClassifyHistoryRequest(t *testing.T) {
+	someErr := errors.New("connection reset")
+	tests := []struct {
+		kind linearize.Kind
+		code int
+		err  error
+		want outcome
+	}{
+		{linearize.Put, 204, nil, returned},
+		{linearize.Delete, 204, nil, returned},
+		{linearize.Put, 504, nil, unknown},
+		{linearize.Delete, 504, nil, unknown},
+		{linearize.Put, 503, nil, omitted},
+		{linearize.Delete, 503, nil, omitted},
+		{linearize.Put, 0, someErr, unknown},
+		{linearize.Delete, 0, someErr, unknown},
+		{linearize.Get, 200, nil, returned},
+		{linearize.Get, 404, nil, returned},
+		{linearize.Get, 503, nil, omitted},
+		{linearize.Get, 504, nil, omitted},
+		{linearize.Get, 0, someErr, omitted},
+		{linearize.Put, 200, nil, unexpected},
+		{linearize.Put, 400, nil, unexpected},
+		{linearize.Put, 413, nil, unexpected},
+		{linearize.Delete, 404, nil, unexpected},
+		{linearize.Get, 204, nil, unexpected},
+		{linearize.Get, 307, nil, unexpected},
+		{linearize.Get, 500, nil, unexpected},
+	}
+	for _, tt := range tests {
+		if got := classify(tt.kind, tt.code, tt.err); got != tt.want {
+			t.Errorf("classify(%v, %d, %v) = %d, want %d", tt.kind, tt.code, tt.err, got, tt.want)
+		}
+	}
+}
+
+// request sends one operation to the node at base and records it, as classify
+// says. fromClient is true for the free-running clients, whose answers the
+// sanity check at the end counts. It returns the status of the final response,
+// or 0 if the client got none.
+func (h *historyRecorder) request(client string, fromClient bool, kind linearize.Kind, base, key, value string) int {
 	var method string
 	var body io.Reader
 	switch kind {
@@ -114,41 +200,32 @@ func (h *historyRecorder) request(client string, kind linearize.Kind, base, key,
 	defer h.mu.Unlock()
 	if err != nil {
 		code = 0
+		h.t.Logf("%s %v %s: %v", client, kind, key, err)
 	}
 	h.statuses[code]++
-	isClient := strings.HasPrefix(client, "c")
 	write := kind != linearize.Get
-	switch {
-	case err != nil:
-		// No answer is not an answer: the request may have reached a leader.
-		h.t.Logf("%s %v %s: %v", client, kind, key, err)
-		if write {
-			h.unknown++
-			op.Return = linearize.NoReturn
-			h.ops = append(h.ops, op)
-		} else {
-			h.omitted++
-		}
-	case write && code == http.StatusNoContent:
-		if isClient {
+	switch classify(kind, code, err) {
+	case returned:
+		if write && fromClient {
 			h.acked++
 		}
+		if !write {
+			if fromClient {
+				h.served++
+			}
+			op.Found = code == http.StatusOK
+			if op.Found {
+				op.Output = out
+			}
+		}
 		h.ops = append(h.ops, op)
-	case write && code == http.StatusGatewayTimeout:
+	case unknown:
 		h.unknown++
 		op.Return = linearize.NoReturn
 		h.ops = append(h.ops, op)
-	case write && code == http.StatusServiceUnavailable:
+	case omitted:
 		h.omitted++
-	case !write && (code == http.StatusOK || code == http.StatusNotFound):
-		if isClient {
-			h.served++
-		}
-		op.Found, op.Output = code == http.StatusOK, out
-		h.ops = append(h.ops, op)
-	case !write && (code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout):
-		h.omitted++
-	default:
+	case unexpected:
 		h.t.Errorf("%s %v %s: unexpected status %d %q", client, kind, key, code, out)
 	}
 	return code
@@ -159,58 +236,80 @@ func (h *historyRecorder) history() []linearize.Op {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	out := slices.Clone(h.ops)
-	slices.SortStableFunc(out, func(a, b linearize.Op) int { return int(a.Call - b.Call) })
+	slices.SortFunc(out, func(a, b linearize.Op) int { return cmp.Compare(a.Call, b.Call) })
 	return out
 }
 
-// startClients runs the clients c1..c3. In stage s each sends
-// historyOpsPerStage requests, to a node of its own random choice, once
-// release[s] is closed, and then calls done[s]. Every put writes a value of
-// its own (D035). The draws depend on the seed alone; what the requests
-// meet does not.
-func (h *historyRecorder) startClients(c *httpCluster, seed uint64, release []chan struct{}, done []*sync.WaitGroup) {
+// clientStages is the three stages the clients play, and the clients.
+type clientStages struct {
+	release []chan struct{}
+	once    []sync.Once
+	// done[s] is complete when every client has finished stage s.
+	done    []sync.WaitGroup
+	running sync.WaitGroup // the client goroutines
+	stopped atomic.Bool
+}
+
+// begin lets the clients start stage s.
+func (cs *clientStages) begin(s int) {
+	cs.once[s].Do(func() { close(cs.release[s]) })
+}
+
+// startClients starts the clients c1..c3, which wait for begin(s) and then
+// each send historyOpsPerStage requests of stage s, to a node of its own random
+// choice. Every put writes a value of its own (D035). The draws depend on the
+// seed alone; what the requests meet does not.
+//
+// When the test ends, normally or not, a cleanup skips the requests still to
+// be sent and waits for the clients, so that none of them logs to a finished
+// test. It runs before the cluster's own cleanup, which closes the servers.
+func (h *historyRecorder) startClients(c *httpCluster, seed uint64) *clientStages {
+	cs := &clientStages{
+		release: make([]chan struct{}, historyStages),
+		once:    make([]sync.Once, historyStages),
+		done:    make([]sync.WaitGroup, historyStages),
+	}
+	for s := range cs.release {
+		cs.release[s] = make(chan struct{})
+		cs.done[s].Add(historyClients)
+	}
+	cs.running.Add(historyClients)
 	for i := range historyClients {
 		go func() {
+			defer cs.running.Done()
 			name := fmt.Sprintf("c%d", i+1)
 			rng := rand.New(rand.NewPCG(seed, uint64(i)+1))
 			n := 0
-			for s := range release {
-				<-release[s]
+			for s := range cs.release {
+				<-cs.release[s]
 				for range historyOpsPerStage {
+					if cs.stopped.Load() {
+						break
+					}
 					n++
 					key := historyKeys[rng.IntN(len(historyKeys))]
 					base := c.urls[c.ids[rng.IntN(len(c.ids))]]
 					switch r := rng.IntN(20); {
 					case r < 8:
-						h.request(name, linearize.Put, base, key, fmt.Sprintf("%s.%d", name, n))
+						h.request(name, true, linearize.Put, base, key, fmt.Sprintf("%s.%d", name, n))
 					case r < 11:
-						h.request(name, linearize.Delete, base, key, "")
+						h.request(name, true, linearize.Delete, base, key, "")
 					default:
-						h.request(name, linearize.Get, base, key, "")
+						h.request(name, true, linearize.Get, base, key, "")
 					}
 				}
-				done[s].Done()
+				cs.done[s].Done()
 			}
 		}()
 	}
-}
-
-// waitFor waits until wg is done, calling tick (if not nil) while it waits.
-func (c *httpCluster) waitFor(what string, tick func(), wg *sync.WaitGroup) {
-	c.t.Helper()
-	finished := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(finished)
-	}()
-	c.eventually(what, tick, func() bool {
-		select {
-		case <-finished:
-			return true
-		default:
-			return false
+	h.t.Cleanup(func() {
+		cs.stopped.Store(true)
+		for s := range cs.release {
+			cs.begin(s)
 		}
+		cs.running.Wait()
 	})
+	return cs
 }
 
 // TestClusterHTTPHistoryIsLinearizable records what concurrent HTTP clients
@@ -221,33 +320,35 @@ func (c *httpCluster) waitFor(what string, tick func(), wg *sync.WaitGroup) {
 // while the leader has just been cut off and the other two nodes elect a new
 // one, so that requests meet a leader that cannot commit and followers that
 // still name it; and after the partition has healed, while the old leader
-// learns of the new term. Besides them the test itself sends, with the old
-// leader cut off, a write to the new leader that is acknowledged, and then a
-// read and a write to the old leader, which still calls itself leader: the
-// read has to be refused rather than answered from its stale store (D021), the
-// write cannot commit. Last, after everything has settled, one read of every
-// key through the leader shows an acknowledged write that was lost even if no
-// client happened to read the key again.
+// learns of the new term. The test does not use deposeLeader because that
+// returns only once the new leader exists, and the second stage's clients
+// have to start before.
+//
+// Besides the clients the test itself sends, with the old leader cut off, a
+// write to the new leader that is acknowledged, and then a read and a write to
+// the old leader, which still calls itself leader. The read has to be refused
+// rather than answered from its stale store (D021), and the write cannot
+// commit. Free-running clients seldom reach that case (#126), so these probes
+// are what puts it in every run, and the explicit checks of their answers are
+// what the test relies on for it: a refused read is left out of the history,
+// so linearize.Check does not see it. Do not remove those checks because
+// Check "covers" the read.
+//
+// Last, after everything has settled, one read of every key through the leader
+// shows an acknowledged write that was lost even if no client happened to read
+// the key again.
 func TestClusterHTTPHistoryIsLinearizable(t *testing.T) {
 	for seed := uint64(1); seed <= historySeeds; seed++ {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
 			c := startHTTPCluster(t, seed, historyCommitTimeout)
 			h := newHistoryRecorder(t)
+			cs := h.startClients(c, seed)
 			tick := func() { c.clock.AdvanceToNext() }
-
-			release := make([]chan struct{}, historyStages)
-			done := make([]*sync.WaitGroup, historyStages)
-			for s := range release {
-				release[s] = make(chan struct{})
-				done[s] = new(sync.WaitGroup)
-				done[s].Add(historyClients)
-			}
-			h.startClients(c, seed, release, done)
 
 			// Stage 1: a healthy cluster. Clients that reach a follower are
 			// redirected.
-			close(release[0])
-			c.waitFor("stage 1 of the clients", nil, done[0])
+			cs.begin(0)
+			c.waitFor("stage 1 of the clients", nil, &cs.done[0])
 
 			// Stage 2: the leader is cut off, and the clients start at once,
 			// before the others have elected a new one. The clock moves only
@@ -255,7 +356,7 @@ func TestClusterHTTPHistoryIsLinearizable(t *testing.T) {
 			old := c.leader()
 			rest := otherIDs(c.ids, old)
 			c.net.Partition([]string{old}, rest)
-			close(release[1])
+			cs.begin(1)
 			var next string
 			c.eventually("a new leader among the majority", tick, func() bool {
 				for _, id := range rest {
@@ -267,10 +368,14 @@ func TestClusterHTTPHistoryIsLinearizable(t *testing.T) {
 				return false
 			})
 
-			// The new leader acknowledges a write the old one cannot have.
+			// The new leader acknowledges a write the old one cannot have. Each
+			// attempt writes a value of its own: an attempt that got a 504 may
+			// have been applied, and is in the history as a write of unknown
+			// outcome (D035).
 			acked := false
 			for attempt := range 5 {
-				if h.request("probe", linearize.Put, c.urls[next], "p", fmt.Sprintf("p.%d", attempt)) == http.StatusNoContent {
+				value := fmt.Sprintf("%s.%d", probeKey, attempt)
+				if h.request("probe", false, linearize.Put, c.urls[next], probeKey, value) == http.StatusNoContent {
 					acked = true
 					break
 				}
@@ -281,20 +386,20 @@ func TestClusterHTTPHistoryIsLinearizable(t *testing.T) {
 			// The old leader still calls itself leader and its store lacks that
 			// write. It must not answer a read from the store, and it cannot
 			// commit a write.
-			if code := h.request("probe", linearize.Get, c.urls[old], "p", ""); code != http.StatusGatewayTimeout {
-				t.Errorf("GET p on the deposed leader %s = %d, want 504 (it must not answer from its stale store)", old, code)
+			if code := h.request("probe", false, linearize.Get, c.urls[old], probeKey, ""); code != http.StatusGatewayTimeout {
+				t.Errorf("GET %s on the deposed leader %s = %d, want 504 (it must not answer from its stale store)", probeKey, old, code)
 			}
-			if code := h.request("probe", linearize.Put, c.urls[old], "q", "q.1"); code != http.StatusGatewayTimeout {
-				t.Errorf("PUT q on the deposed leader %s = %d, want 504", old, code)
+			if code := h.request("probe", false, linearize.Put, c.urls[old], lostKey, lostKey+".1"); code != http.StatusGatewayTimeout {
+				t.Errorf("PUT %s on the deposed leader %s = %d, want 504", lostKey, old, code)
 			}
-			c.waitFor("stage 2 of the clients", nil, done[1])
+			c.waitFor("stage 2 of the clients", nil, &cs.done[1])
 
 			// Stage 3: the partition heals while clients are sending, so
 			// requests that waited on the old leader's log meet the new
 			// leader's entries.
 			c.net.Heal()
-			close(release[2])
-			c.waitFor("stage 3 of the clients", tick, done[2])
+			cs.begin(2)
+			c.waitFor("stage 3 of the clients", tick, &cs.done[2])
 			c.eventually("one leader that every node knows, with every store caught up", tick, func() bool {
 				leader, leaders := "", 0
 				for _, id := range c.ids {
@@ -315,8 +420,8 @@ func TestClusterHTTPHistoryIsLinearizable(t *testing.T) {
 			})
 
 			// Last, read everything through the leader.
-			for _, key := range append(slices.Clone(historyKeys), "p", "q") {
-				code := h.request("final", linearize.Get, c.urls[c.leader()], key, "")
+			for _, key := range append(slices.Clone(historyKeys), probeKey, lostKey) {
+				code := h.request("final", false, linearize.Get, c.urls[c.leader()], key, "")
 				if code != http.StatusOK && code != http.StatusNotFound {
 					t.Errorf("final GET %s = %d, want 200 or 404", key, code)
 				}
@@ -324,7 +429,7 @@ func TestClusterHTTPHistoryIsLinearizable(t *testing.T) {
 
 			history := h.history()
 			h.mu.Lock()
-			t.Logf("%d operations: %d writes acknowledged, %d reads served, %d writes of unknown outcome, %d requests left out; final statuses %v",
+			t.Logf("%d operations: %d client writes acknowledged, %d client reads served, %d writes of unknown outcome, %d requests left out; answers to all requests, probes and final reads included: %v",
 				len(history), h.acked, h.served, h.unknown, h.omitted, h.statuses)
 			acks, served := h.acked, h.served
 			h.mu.Unlock()

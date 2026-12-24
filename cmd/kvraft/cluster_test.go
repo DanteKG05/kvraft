@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -129,6 +130,25 @@ func (c *httpCluster) eventually(what string, tick func(), cond func() bool) {
 		}
 		time.Sleep(2 * time.Millisecond) // only the poll interval
 	}
+}
+
+// waitFor waits until wg is done, calling tick (if not nil) while it waits,
+// and fails the test after the same 10 seconds as eventually.
+func (c *httpCluster) waitFor(what string, tick func(), wg *sync.WaitGroup) {
+	c.t.Helper()
+	finished := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(finished)
+	}()
+	c.eventually(what, tick, func() bool {
+		select {
+		case <-finished:
+			return true
+		default:
+			return false
+		}
+	})
 }
 
 // leader returns the ID of the node that is leader, or "" if none is.

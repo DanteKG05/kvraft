@@ -355,7 +355,7 @@ Short, append-only log of design choices. A later entry may add an `(Update: Dnn
 - The CRC-32 detects accidental damage. A damaged snapshot is an error and there is no older one to fall back to; once the log is compacted (#72), recovering means getting the state from another node or an operator's backup.
 - The data directory holds up to three files; the snapshot file does not exist until the node saves one.
 - `Persister` implementations outside this package, none today, would have to add the two methods.
-- The tests fail a save before the rename (no temporary file, a failed rename, a missing directory). A failed fsync is not injected here (#44), and no test kills a process mid-save (M6).
+- The tests fail a save before the rename (no temporary file, a failed rename, a missing directory). A failed fsync is not injected here (#44), and no test kills a process mid-save (M6). (Update: D039: it is now.)
 
 ## D026 — The stored log can start after a base index; `CompactLog` replaces the log file, under a version 2 header
 
@@ -376,7 +376,7 @@ Short, append-only log of design choices. A later entry may add an `(Update: Dnn
 - The kept entries are written as one record, which the format limits to 4 GiB. A larger remainder makes `CompactLog` fail and leaves the log as it was.
 - A build from before this change refuses a compacted log (`unsupported version 2`) instead of misreading it.
 - `FilePersister` still keeps no entries in memory: `CompactLog` reads them from the file. It does remember the base, so `NewNode`'s `LoadLog` and `LoadLogBase` read the file once between them.
-- The tests fail a compaction before the rename and fail the directory fsync after it. No test kills a process mid-compaction (M6), and a failed write or fsync of the temporary file is not injected (#44).
+- The tests fail a compaction before the rename and fail the directory fsync after it. No test kills a process mid-compaction (M6), and a failed write or fsync of the temporary file is not injected (#44). (Update: D039: they are now.)
 
 ## D027 — Snapshots every `SnapshotThreshold` entries; a node discards only what every node has stored
 
@@ -599,3 +599,17 @@ Neither breaks safety.
 - To check that the test can fail, `read` in `cmd/kvraft/main.go` was changed locally in two ways. With the barrier removed and the redirect kept, so that a deposed leader answers from its store, all 60 runs (20 times 3 seeds) were rejected, by the explicit check of the read at the old leader and by `linearize.Check`. With the whole `ReadBarrier` call removed, so that followers answer from their stores too, all 60 were rejected. Neither change is in the tree. Because of the probe, these numbers say that the deposed leader's read is caught every time; they do not measure how often free-running clients would reach it.
 - Not covered: client IDs and retries (#128), crashes and restarts of whole nodes behind the HTTP layer, storage failures, and requests with a body over the limit or a malformed header (those are 4xx and are tested one at a time in `main_test.go`).
 (PR for #127)
+
+## D039 — Disk failures in `replaceFile` are injected through the temporary file: `openTemp` and `syncDir` on `FilePersister`
+
+**Context:** Issue #44. D015, D025 and D026 each argue that a failure at a step of "write a temporary file, fsync it, rename it, fsync the directory" leaves the old contents or the new ones, and that a node which saw the save fail only ever refuses more. Only the directory fsync could be made to fail (`FilePersister.syncDir`, added for the compaction tests), and the log file's own writes and fsyncs (`logFile`). The write and the fsync of the temporary file were direct `os` calls, so those claims were untested for the state file and the snapshot file, and for the replacement of the log file.
+**Decision:**
+- `replaceFile` is a method of `FilePersister` and takes its temporary file from `FilePersister.openTemp`, which returns a `tempFile` (`Write`, `Chmod`, `Sync`, `Close`, the part of `*os.File` that it uses). The default is the function `openTemp`, which opens the file as before. The state, the snapshot and the replaced log file all go through it, so one wrapper in a test covers all three. `syncDir` stays as it was.
+- The tests wrap the temporary file (`faultyTemp`, in `syncfail_test.go`) to fail the write (after half the bytes), the fsync, or the rename (the wrapper deletes the file on `Close`, so that the rename has nothing to move), and replace `syncDir` to fail the directory fsync. For each of `SaveState`, `SaveSnapshot` and `CompactLog`: a failure before the rename leaves the old contents readable by the same persister and by a new one, leaves no temporary file, and the next call succeeds; a failure of the directory fsync returns `errRenameNotSynced`, and a new persister reads the old record or the new one, never an error.
+- One node-level test (`TestNodeRefusesVoteItCouldNotSync`) has a vote's save fail at the file fsync and at the directory fsync. The node denies the vote and keeps its term and vote; the file holds the old state (file fsync) or either (directory fsync); a node restarted over it holds exactly what the file holds and refuses a second candidate in that term; once the disk works the same request is granted.
+(PR for #44)
+**Alternatives:** A `syncFile func(*os.File) error` field, as the issue suggested: smaller, but it can only fail the fsync, and the issue also asks for a failed write on snapshots. Wrapping the whole sequence in one `fs` interface (open, rename, remove, sync): the rename and the removal could then fail on command too, but it is a larger seam than the failures here need, and the rename is already made to fail without it. Killing a process mid-save: that is M6 (#62).
+**Consequences:**
+- The failure of a write is simulated by an error after a partial write, not by a full disk, and a failed rename by a missing source file; the real calls fail in the same way for `replaceFile`, which handles any error from them the same way, but the tests do not show how a file system behaves after a failed fsync (on Linux a failed fsync can drop the dirty pages, D017).
+- The fsync of the log file's header, when `AppendEntries` first creates it, still calls the real `Sync`; the directory fsync next to it is injected (`TestFilePersisterFirstAppendSyncFailure`), and so is every later write and fsync (`failingFile`).
+- `Persister` implementations and the interface are unchanged, and no file format changed.

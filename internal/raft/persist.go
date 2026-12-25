@@ -502,8 +502,9 @@ type tempFile interface {
 	Close() error
 }
 
-// openTemp is the openTemp of a FilePersister outside tests: it creates or
-// truncates the file at path, for writing.
+// openTemp creates or truncates the file at path for writing, with mode 0600.
+// It is the default of FilePersister.openTemp; a test replaces the field to
+// make a write or an fsync fail.
 func openTemp(path string) (tempFile, error) {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -513,12 +514,12 @@ func openTemp(path string) (tempFile, error) {
 }
 
 // replaceFile durably replaces the contents of the file at path with data: it
-// writes path+".tmp", fsyncs it, renames it over path and fsyncs the
-// directory. The rename is atomic, so after a crash path holds its
-// old contents or data. An error leaves path as it was, except an error from
-// the directory fsync, which comes after the rename and wraps
-// errRenameNotSynced. Calls for one path must not overlap, since they share
-// the temporary file.
+// writes path+".tmp", fsyncs it, renames it over path and fsyncs the directory
+// with p.syncDir. The rename is atomic, so after a crash path holds its old
+// contents or data. An error leaves path as it was, except an error from the
+// directory fsync, which comes after the rename and wraps errRenameNotSynced.
+// Calls for one path must not overlap, since they share the temporary file;
+// the callers hold p.mu (state, log) or p.snapshotMu (snapshot).
 func (p *FilePersister) replaceFile(path string, data []byte) error {
 	tmpPath := path + ".tmp"
 	tmp, err := p.openTemp(tmpPath)

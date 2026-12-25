@@ -13,41 +13,55 @@ import (
 // the old contents must survive; the last comes after the rename, so a reload
 // finds the old record or the new one.
 
+// tempFault is the step of replacing a file that a faultyTemp fails.
+type tempFault string
+
+const (
+	faultWrite  tempFault = "write"
+	faultFsync  tempFault = "fsync"
+	faultRename tempFault = "rename"
+)
+
+// errInjected is what a faultyTemp returns from a failed write or fsync.
+var errInjected = errors.New("injected disk failure")
+
 // faultyTemp wraps the temporary file of replaceFile and makes one step fail.
 type faultyTemp struct {
 	tempFile
 	path string
-	mode string // "write", "fsync" or "rename"
+	mode tempFault
 }
 
 func (f *faultyTemp) Write(b []byte) (int, error) {
-	if f.mode == "write" {
+	if f.mode == faultWrite {
 		// A write that got part of the way, as a full disk does.
 		n, _ := f.tempFile.Write(b[:len(b)/2])
-		return n, errors.New("disk full")
+		return n, errInjected
 	}
 	return f.tempFile.Write(b)
 }
 
 func (f *faultyTemp) Sync() error {
-	if f.mode == "fsync" {
-		return errors.New("fsync failed")
+	if f.mode == faultFsync {
+		return errInjected
 	}
 	return f.tempFile.Sync()
 }
 
-// Close removes the file in "rename" mode, so that the rename that follows
-// has nothing to move and fails, with the real file still in place.
+// Close removes the file in rename mode, so that the rename that follows has
+// nothing to move and fails, with the real file still in place. Because the
+// wrapper removes the file itself, this mode does not test replaceFile's
+// cleanup of a temporary file; the write and fsync modes do.
 func (f *faultyTemp) Close() error {
 	err := f.tempFile.Close()
-	if f.mode == "rename" {
+	if f.mode == faultRename {
 		_ = os.Remove(f.path)
 	}
 	return err
 }
 
 // failTemp makes every file replacement of p fail in mode until healTemp.
-func failTemp(p *FilePersister, mode string) {
+func failTemp(p *FilePersister, mode tempFault) {
 	p.openTemp = func(path string) (tempFile, error) {
 		f, err := openTemp(path)
 		if err != nil {
@@ -60,7 +74,21 @@ func failTemp(p *FilePersister, mode string) {
 func healTemp(p *FilePersister) { p.openTemp = openTemp }
 
 // failedBeforeRename are the failures that leave the real file untouched.
-var failedBeforeRename = []string{"write", "fsync", "rename"}
+var failedBeforeRename = []tempFault{faultWrite, faultFsync, faultRename}
+
+// wantFault fails the test unless err is the failure that mode injects: the
+// injected error for a write or an fsync, a missing source file for a rename.
+// Without it a failure at another step (an open, a chmod) would pass too.
+func wantFault(t *testing.T, mode tempFault, err error) {
+	t.Helper()
+	want := errInjected
+	if mode == faultRename {
+		want = os.ErrNotExist
+	}
+	if !errors.Is(err, want) {
+		t.Errorf("error = %v, want one wrapping %v", err, want)
+	}
+}
 
 // noTempFile fails the test if a temporary file is left at path+".tmp".
 func noTempFile(t *testing.T, path string) {
@@ -83,16 +111,18 @@ func TestFilePersisterSaveStateSyncFailures(t *testing.T) {
 	}
 
 	for _, mode := range failedBeforeRename {
-		t.Run(mode+" fails", func(t *testing.T) {
+		t.Run(string(mode)+" fails", func(t *testing.T) {
 			path := statePath(t)
 			p := NewFilePersister(path)
 			if err := p.SaveState(old); err != nil {
 				t.Fatal(err)
 			}
 			failTemp(p, mode)
-			if err := p.SaveState(next); err == nil {
+			err := p.SaveState(next)
+			if err == nil {
 				t.Fatal("SaveState succeeded although the disk failed")
 			}
+			wantFault(t, mode, err)
 			if got := load(t, p); got != old {
 				t.Errorf("LoadState after the failure = %+v, want the old %+v", got, old)
 			}
@@ -114,10 +144,12 @@ func TestFilePersisterSaveStateSyncFailures(t *testing.T) {
 	t.Run("fsync fails with no earlier record", func(t *testing.T) {
 		path := statePath(t)
 		p := NewFilePersister(path)
-		failTemp(p, "fsync")
-		if err := p.SaveState(next); err == nil {
+		failTemp(p, faultFsync)
+		err := p.SaveState(next)
+		if err == nil {
 			t.Fatal("SaveState succeeded although the disk failed")
 		}
+		wantFault(t, faultFsync, err)
 		if got := load(t, NewFilePersister(path)); got != (PersistentState{}) {
 			t.Errorf("LoadState = %+v, want the zero state of a node that never saved", got)
 		}
@@ -137,8 +169,11 @@ func TestFilePersisterSaveStateSyncFailures(t *testing.T) {
 			t.Fatalf("SaveState error = %v, want errRenameNotSynced wrapping the fsync error", err)
 		}
 		// The rename has happened, so the file holds the new record; it is
-		// the old one only if the crash undoes the rename. Either reads back
-		// without an error (D015).
+		// the old one only if a crash undoes the rename. A new persister
+		// may therefore read either, without an error (D015).
+		if got := load(t, p); got != next {
+			t.Errorf("the same persister reads %+v, want %+v, which the rename put in place", got, next)
+		}
 		if got := load(t, NewFilePersister(path)); got != old && got != next {
 			t.Errorf("a restarted persister reads %+v, want %+v or %+v", got, old, next)
 		}
@@ -162,14 +197,16 @@ func TestFilePersisterSaveSnapshotSyncFailures(t *testing.T) {
 	next := snapshot(9, 3, "new")
 
 	for _, mode := range failedBeforeRename {
-		t.Run(mode+" fails", func(t *testing.T) {
+		t.Run(string(mode)+" fails", func(t *testing.T) {
 			path := statePath(t)
 			p := NewFilePersister(path)
 			mustSaveSnapshot(t, p, old)
 			failTemp(p, mode)
-			if err := p.SaveSnapshot(next); err == nil {
+			err := p.SaveSnapshot(next)
+			if err == nil {
 				t.Fatal("SaveSnapshot succeeded although the disk failed")
 			}
+			wantFault(t, mode, err)
 			if got := storedSnapshot(t, p); !sameSnapshot(got, old) {
 				t.Errorf("LoadSnapshot after the failure = %+v, want the old %+v", got, old)
 			}
@@ -196,6 +233,9 @@ func TestFilePersisterSaveSnapshotSyncFailures(t *testing.T) {
 		if !errors.Is(err, errRenameNotSynced) || !errors.Is(err, failure) {
 			t.Fatalf("SaveSnapshot error = %v, want errRenameNotSynced wrapping the fsync error", err)
 		}
+		if got := storedSnapshot(t, p); !sameSnapshot(got, next) {
+			t.Errorf("the same persister reads %+v, want %+v, which the rename put in place", got, next)
+		}
 		got := storedSnapshot(t, NewFilePersister(path))
 		if !sameSnapshot(got, old) && !sameSnapshot(got, next) {
 			t.Errorf("a restarted persister reads %+v, want %+v or %+v", got, old, next)
@@ -216,14 +256,16 @@ func TestFilePersisterSaveSnapshotSyncFailures(t *testing.T) {
 func TestFilePersisterLogReplacementSyncFailures(t *testing.T) {
 	a, b, c := entry(1, "a"), entry(1, "b"), entry(2, "c")
 	for _, mode := range failedBeforeRename {
-		t.Run(mode+" fails", func(t *testing.T) {
+		t.Run(string(mode)+" fails", func(t *testing.T) {
 			path := statePath(t)
 			p := NewFilePersister(path)
 			mustAppend(t, p, 1, a, b)
 			failTemp(p, mode)
-			if err := p.CompactLog(1); err == nil {
+			err := p.CompactLog(1)
+			if err == nil {
 				t.Fatal("CompactLog succeeded although the disk failed")
 			}
+			wantFault(t, mode, err)
 			checkLog(t, p, 0, 0, a, b)
 			checkLog(t, NewFilePersister(path), 0, 0, a, b)
 			noTempFile(t, path+".log")
@@ -273,7 +315,7 @@ func TestNodeRefusesVoteItCouldNotSync(t *testing.T) {
 	}{
 		{
 			"file fsync",
-			func(p *FilePersister) { failTemp(p, "fsync") },
+			func(p *FilePersister) { failTemp(p, faultFsync) },
 			healTemp,
 			[]PersistentState{old},
 		},

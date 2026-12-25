@@ -206,7 +206,7 @@ func startCluster(t *testing.T, size int, seed uint64, o nodeOptions) *cluster {
 // The stopped node's Persister is not closed (a FilePersister stays open
 // until the test ends), and recover opens another one on the same files; that
 // is safe while nothing writes through the old one, and a test that makes
-// writes fail (#44, #62) will have to close it here.
+// writes fail through it will have to close it here.
 //
 // The crash happens between two steps in simulated time, so no write is cut
 // short; cutting one short is #62. crash then settles the others. The node

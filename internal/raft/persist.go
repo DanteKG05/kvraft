@@ -451,9 +451,12 @@ type FilePersister struct {
 	logOnDisk   int64   // length of the file when it was last read or written
 	logBroken   error   // set when the file's state is unknown after a failure
 
-	// syncDir makes a rename in a directory durable. It is the function of
-	// the same name except in tests, which make it fail.
-	syncDir func(dir string) error
+	// openTemp creates the temporary file that replaceFile writes, and
+	// syncDir makes a rename in a directory durable. They are the functions
+	// of the same names except in tests, which make a write, an fsync or the
+	// directory fsync fail.
+	openTemp func(path string) (tempFile, error)
+	syncDir  func(dir string) error
 
 	snapshotMu sync.Mutex // serializes the snapshot file's operations
 }
@@ -464,7 +467,7 @@ var _ Persister = (*FilePersister)(nil)
 // path, its log at path+".log" and its snapshot at path+".snapshot". It
 // touches no file until one of its methods is called.
 func NewFilePersister(path string) *FilePersister {
-	return &FilePersister{path: path, syncDir: syncDir}
+	return &FilePersister{path: path, openTemp: openTemp, syncDir: syncDir}
 }
 
 // SaveState durably replaces the stored state with s. If it returns an
@@ -480,7 +483,7 @@ func (p *FilePersister) SaveState(s PersistentState) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err := replaceFile(p.path, data, p.syncDir); err != nil {
+	if err := p.replaceFile(p.path, data); err != nil {
 		return fmt.Errorf("raft: saving state: %w", err)
 	}
 	return nil
@@ -490,16 +493,36 @@ func (p *FilePersister) SaveState(s PersistentState) error {
 // new file is in place but the rename may not survive a crash.
 var errRenameNotSynced = errors.New("file replaced, but the rename may not be durable")
 
+// tempFile is the part of *os.File that replaceFile uses on its temporary
+// file, so that a test can make the write or the fsync fail.
+type tempFile interface {
+	Write(b []byte) (int, error)
+	Chmod(mode os.FileMode) error
+	Sync() error
+	Close() error
+}
+
+// openTemp creates or truncates the file at path for writing, with mode 0600.
+// It is the default of FilePersister.openTemp; a test replaces the field to
+// make a write or an fsync fail.
+func openTemp(path string) (tempFile, error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
 // replaceFile durably replaces the contents of the file at path with data: it
-// writes path+".tmp", fsyncs it, renames it over path and fsyncs the
-// directory with sync. The rename is atomic, so after a crash path holds its
-// old contents or data. An error leaves path as it was, except an error from
-// the directory fsync, which comes after the rename and wraps
-// errRenameNotSynced. Calls for one path must not overlap, since they share
-// the temporary file.
-func replaceFile(path string, data []byte, sync func(dir string) error) error {
+// writes path+".tmp", fsyncs it, renames it over path and fsyncs the directory
+// with p.syncDir. The rename is atomic, so after a crash path holds its old
+// contents or data. An error leaves path as it was, except an error from the
+// directory fsync, which comes after the rename and wraps errRenameNotSynced.
+// Calls for one path must not overlap, since they share the temporary file;
+// the callers hold p.mu (state, log) or p.snapshotMu (snapshot).
+func (p *FilePersister) replaceFile(path string, data []byte) error {
 	tmpPath := path + ".tmp"
-	tmp, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	tmp, err := p.openTemp(tmpPath)
 	if err != nil {
 		return err
 	}
@@ -530,7 +553,7 @@ func replaceFile(path string, data []byte, sync func(dir string) error) error {
 		return err
 	}
 	renamed = true
-	if err := sync(filepath.Dir(path)); err != nil {
+	if err := p.syncDir(filepath.Dir(path)); err != nil {
 		return fmt.Errorf("%w: syncing directory: %w", errRenameNotSynced, err)
 	}
 	return nil

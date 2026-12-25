@@ -424,7 +424,7 @@ func (p *FilePersister) replaceLogLocked(base, term int, kept []LogEntry) error 
 		_ = p.logF.Close()
 		p.logF = nil
 	}
-	if err := replaceFile(p.logPath(), data, p.syncDir); err != nil {
+	if err := p.replaceFile(p.logPath(), data); err != nil {
 		err = fmt.Errorf("raft: replacing log: %w", err)
 		if errors.Is(err, errRenameNotSynced) {
 			p.logBroken = err

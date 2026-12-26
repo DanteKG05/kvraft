@@ -23,6 +23,10 @@ func (nopTransport) RequestVote(context.Context, string, RequestVoteArgs) (Reque
 	return RequestVoteReply{}, nil
 }
 
+func (nopTransport) PreVote(context.Context, string, PreVoteArgs) (PreVoteReply, error) {
+	return PreVoteReply{}, nil
+}
+
 func (nopTransport) AppendEntries(context.Context, string, AppendEntriesArgs) (AppendEntriesReply, error) {
 	return AppendEntriesReply{}, nil
 }

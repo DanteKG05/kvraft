@@ -164,6 +164,11 @@ func (noPeers) RequestVote(context.Context, string, raft.RequestVoteArgs) (raft.
 	return raft.RequestVoteReply{}, errNoPeers
 }
 
+// PreVote returns errNoPeers.
+func (noPeers) PreVote(context.Context, string, raft.PreVoteArgs) (raft.PreVoteReply, error) {
+	return raft.PreVoteReply{}, errNoPeers
+}
+
 // AppendEntries returns errNoPeers.
 func (noPeers) AppendEntries(context.Context, string, raft.AppendEntriesArgs) (raft.AppendEntriesReply, error) {
 	return raft.AppendEntriesReply{}, errNoPeers

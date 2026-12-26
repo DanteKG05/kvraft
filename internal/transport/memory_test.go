@@ -17,9 +17,11 @@ import (
 type recorder struct {
 	id string
 
-	mu      sync.Mutex
-	votes   []raft.RequestVoteArgs
-	appends []raft.AppendEntriesArgs
+	mu    sync.Mutex
+	votes []raft.RequestVoteArgs
+	// preVotes are the PreVote requests received.
+	preVotes []raft.PreVoteArgs
+	appends  []raft.AppendEntriesArgs
 	// installs are the InstallSnapshot requests received.
 	installs []raft.InstallSnapshotArgs
 	// onAppend, if set, runs inside HandleAppendEntries before it
@@ -32,6 +34,13 @@ func (r *recorder) HandleRequestVote(args raft.RequestVoteArgs) raft.RequestVote
 	defer r.mu.Unlock()
 	r.votes = append(r.votes, args)
 	return raft.RequestVoteReply{Term: args.Term, VoteGranted: r.id == "n2"}
+}
+
+func (r *recorder) HandlePreVote(args raft.PreVoteArgs) raft.PreVoteReply {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.preVotes = append(r.preVotes, args)
+	return raft.PreVoteReply{Term: args.Term - 1, VoteGranted: r.id == "n2"}
 }
 
 func (r *recorder) HandleAppendEntries(args raft.AppendEntriesArgs) raft.AppendEntriesReply {
@@ -55,7 +64,7 @@ func (r *recorder) HandleInstallSnapshot(args raft.InstallSnapshotArgs) raft.Ins
 func (r *recorder) calls() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.votes) + len(r.appends) + len(r.installs)
+	return len(r.votes) + len(r.preVotes) + len(r.appends) + len(r.installs)
 }
 
 // newCluster returns a network with nodes n1..n<size> registered.
@@ -115,6 +124,37 @@ func TestDelivery(t *testing.T) {
 
 	if n := nodes["n1"].calls(); n != 0 {
 		t.Errorf("sender n1 handled %d RPCs, want 0", n)
+	}
+}
+
+// TestPreVoteDelivery checks that PreVote reaches HandlePreVote, not
+// HandleRequestVote, and that a cut stops it in the direction it is cut, as for
+// the other RPCs.
+func TestPreVoteDelivery(t *testing.T) {
+	net, nodes := newCluster(t, 1, 3)
+	ep := net.Endpoint("n1")
+	args := raft.PreVoteArgs{Term: 4, CandidateID: "n1", LastLogIndex: 2, LastLogTerm: 3}
+
+	reply, err := ep.PreVote(context.Background(), "n2", args)
+	if err != nil {
+		t.Fatalf("PreVote: %v", err)
+	}
+	if want := (raft.PreVoteReply{Term: 3, VoteGranted: true}); reply != want {
+		t.Errorf("PreVote reply = %+v, want %+v (n2's reply)", reply, want)
+	}
+	if got := nodes["n2"].preVotes; len(got) != 1 || got[0] != args {
+		t.Errorf("n2 received pre-votes %+v, want [%+v]", got, args)
+	}
+	if got := nodes["n2"].votes; len(got) != 0 {
+		t.Errorf("n2 received votes %+v for a pre-vote, want none", got)
+	}
+
+	net.CutLink("n1", "n3")
+	if _, err := ep.PreVote(context.Background(), "n3", args); !errors.Is(err, ErrUnreachable) {
+		t.Errorf("PreVote over a cut link: err = %v, want ErrUnreachable", err)
+	}
+	if got := nodes["n3"].preVotes; len(got) != 0 {
+		t.Errorf("n3 received %+v over a cut link, want nothing", got)
 	}
 }
 

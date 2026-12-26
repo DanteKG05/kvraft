@@ -101,6 +101,35 @@ type RequestVoteReply struct {
 	VoteGranted bool
 }
 
+// PreVoteArgs are the arguments of the PreVote RPC, with which a node that
+// timed out asks its peers whether they would vote for it before it raises
+// its term (Pre-Vote, §9.6 of Ongaro's dissertation, DECISIONS.md D040). They
+// have the shape of RequestVoteArgs, but a receiver that answers one changes
+// nothing.
+type PreVoteArgs struct {
+	// Term is the term the candidate would run in: its currentTerm plus
+	// one. The candidate has not adopted it.
+	Term int
+	// CandidateID is the node that would stand for election.
+	CandidateID string
+	// LastLogIndex is the index of the candidate's last log entry (§5.4.1).
+	LastLogIndex int
+	// LastLogTerm is the term of the candidate's last log entry (§5.4.1).
+	LastLogTerm int
+}
+
+// PreVoteReply is the result of the PreVote RPC.
+type PreVoteReply struct {
+	// Term is the receiver's currentTerm, for the candidate to update
+	// itself if it is behind.
+	Term int
+	// VoteGranted is true if the receiver would grant a vote in
+	// PreVoteArgs.Term: it has not heard from a leader lately, and the
+	// candidate's log is at least as up-to-date as its own. Nothing is
+	// reserved: the receiver may vote for another candidate afterwards.
+	VoteGranted bool
+}
+
 // AppendEntriesArgs are the arguments of the AppendEntries RPC, sent by the
 // leader to replicate log entries (§5.3) and, with no entries, as a
 // heartbeat (§5.2).

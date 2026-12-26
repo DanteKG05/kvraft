@@ -63,7 +63,8 @@ func (n *Node) resetElectionTimer() {
 // fires. It acquires n.mu itself.
 //
 // The timer keeps running in every role. A follower or candidate starts a
-// new election (Figure 2, Followers and Candidates rules). A leader does
+// new election (Figure 2, Followers and Candidates rules), after the PreVote
+// round of D040. A leader does
 // not time out: it only re-arms the timer, so that if it later steps down
 // it is already counting towards its next election. Heartbeats have a
 // timer of their own (heartbeat.go) and leave this one as it is.
@@ -79,7 +80,9 @@ func (n *Node) onElectionTimeout(gen uint64) {
 		n.armElectionTimer()
 		return
 	}
-	n.startElection()
+	// A node that has not heard from a leader first asks whether a majority
+	// would vote for it, and raises its term only if so (prevote.go).
+	n.startPreVote()
 }
 
 // startElection makes the node a candidate in a new term and asks every

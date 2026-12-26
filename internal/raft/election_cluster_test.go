@@ -36,11 +36,33 @@ func (nopStateMachine) Apply(int, []byte)    {}
 func (nopStateMachine) Snapshot() []byte     { return nil }
 func (nopStateMachine) Restore([]byte) error { return nil }
 
-// gate holds RequestVote RPCs back until it is released, so a test can let
-// several nodes become candidates before any of them hears from another.
+// gate holds RPCs back until it is released, so a test can let several nodes
+// reach the same point before any of them hears from another. A cluster has
+// two: one for PreVote and one for RequestVote, so that a test can let the
+// pre-vote round finish and stop the elections it leads to.
 type gate struct {
 	mu   sync.Mutex
 	open chan struct{} // nil when not holding; closed by release
+	// arrived receives a value each time an RPC reaches the gate while it
+	// is holding, so a test can wait until the RPCs it expects are held
+	// instead of polling.
+	arrived chan struct{}
+}
+
+func newGate() *gate { return &gate{arrived: make(chan struct{}, 256)} }
+
+// waitHeld waits until n RPCs have reached the gate since it began
+// holding, and fails the test if they do not come.
+func (g *gate) waitHeld(t *testing.T, n int) {
+	t.Helper()
+	timeout := time.After(10 * time.Second)
+	for range n {
+		select {
+		case <-g.arrived:
+		case <-timeout:
+			t.Fatalf("timed out waiting for %d RPCs to reach the gate", n)
+		}
+	}
 }
 
 func (g *gate) hold() {
@@ -63,6 +85,7 @@ func (g *gate) wait(ctx context.Context) error {
 	if ch == nil {
 		return nil
 	}
+	g.arrived <- struct{}{}
 	select {
 	case <-ch:
 		return nil
@@ -90,6 +113,26 @@ func (g gatedTransport) AppendEntries(ctx context.Context, peer string, args raf
 	return g.Transport.AppendEntries(ctx, peer, args)
 }
 
+// PreVote delivers the request at once and holds the reply back, unlike
+// RequestVote, which holds the request. A node that has won its pre-vote round
+// is a candidate in term 1, and from then on it refuses the pre-votes of the
+// others (their term is not ahead of its own), so a test can only get several
+// nodes into the same election if every pre-vote has been answered, by nodes
+// still in term 0, before any of them hears its answers.
+func (g gatedTransport) PreVote(ctx context.Context, peer string, args raft.PreVoteArgs) (raft.PreVoteReply, error) {
+	g.c.statsMu.Lock()
+	g.c.preVotesSent[args.CandidateID]++
+	g.c.statsMu.Unlock()
+	reply, err := g.Transport.PreVote(ctx, peer, args)
+	if err != nil {
+		return reply, err
+	}
+	if err := g.c.preGate.wait(ctx); err != nil {
+		return raft.PreVoteReply{}, err
+	}
+	return reply, nil
+}
+
 func (g gatedTransport) RequestVote(ctx context.Context, peer string, args raft.RequestVoteArgs) (raft.RequestVoteReply, error) {
 	if err := g.gate.wait(ctx); err != nil {
 		return raft.RequestVoteReply{}, err
@@ -101,7 +144,13 @@ type cluster struct {
 	t     *testing.T
 	clock *fakeclock.Clock
 	net   *transport.Network
-	gate  *gate
+	gate  *gate // holds RequestVote
+	// preGate holds the replies to PreVote.
+	preGate *gate
+	// preVotesSent counts the PreVote RPCs each node has sent, to every
+	// peer, so a test can show that a node tried and got nowhere.
+	statsMu      sync.Mutex
+	preVotesSent map[string]int
 	// ids lists every node, crashed or not; use running for the ones that are up.
 	ids   []string
 	nodes map[string]*raft.Node
@@ -171,14 +220,16 @@ func newClusterWith(t *testing.T, size int, seed uint64, sm func(id string) raft
 func startCluster(t *testing.T, size int, seed uint64, o nodeOptions) *cluster {
 	t.Helper()
 	c := &cluster{
-		t:         t,
-		clock:     fakeclock.New(time.Unix(1_000_000, 0)),
-		net:       transport.NewNetwork(seed),
-		gate:      &gate{},
-		leaderOf:  make(map[int]string),
-		committed: make(map[int]raft.LogEntry),
-		restarts:  make(map[string]int),
-		down:      make(map[string]bool),
+		t:            t,
+		clock:        fakeclock.New(time.Unix(1_000_000, 0)),
+		net:          transport.NewNetwork(seed),
+		gate:         newGate(),
+		preGate:      newGate(),
+		preVotesSent: make(map[string]int),
+		leaderOf:     make(map[int]string),
+		committed:    make(map[int]raft.LogEntry),
+		restarts:     make(map[string]int),
+		down:         make(map[string]bool),
 	}
 	for i := 1; i <= size; i++ {
 		c.ids = append(c.ids, fmt.Sprintf("n%d", i))
@@ -536,22 +587,28 @@ func TestClusterElectsOneLeader(t *testing.T) {
 }
 
 // TestClusterSplitVoteResolvesInLaterTerm checks the second acceptance
-// criterion of #4. All three nodes time out before any RequestVote is
-// delivered, so each votes for itself and refuses the others: no one wins
-// term 1. Their next timeouts are drawn independently, so one of them
-// times out first in term 2 and wins.
+// criterion of #4. All three nodes time out and win their pre-vote rounds
+// before any RequestVote is delivered, so each votes for itself and refuses
+// the others: no one wins term 1. Their next timeouts are drawn
+// independently, so one of them times out first in term 2 and wins.
 func TestClusterSplitVoteResolvesInLaterTerm(t *testing.T) {
 	for seed := range uint64(10) {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
 			c := newCluster(t, 3, seed)
 
-			c.gate.hold()
 			// Initial timeouts are in [150ms, 300ms) and a candidate's next
 			// one is at least 150ms after its first, so these three fires
-			// are the three nodes' first timeouts.
+			// are the three nodes' first timeouts. A pre-vote is granted
+			// while nobody has been elected, so each node's round is won
+			// whatever the others are doing.
+			c.preGate.hold()
+			c.gate.hold()
 			for range 3 {
 				c.clock.AdvanceToNext()
 			}
+			c.preGate.waitHeld(t, 6) // 3 nodes, 2 peers each
+			c.preGate.release()
+			c.gate.waitHeld(t, 6) // all three are candidates, with their requests held
 			c.gate.release()
 			c.settle()
 
@@ -579,9 +636,12 @@ func TestClusterSplitVoteResolvesInLaterTerm(t *testing.T) {
 	}
 }
 
-// TestClusterIsolatedNodeCannotWin isolates n1 from the other two nodes.
-// n1 keeps timing out and raising its term, but can never collect a
-// majority; n2 and n3 together are a majority and elect a leader.
+// TestClusterIsolatedNodeCannotWin isolates n1 from the other two nodes. n1
+// keeps timing out, but nobody answers its pre-vote rounds (D040), so it
+// never raises its term; n2 and n3 together are a majority and elect a
+// leader. Without Pre-Vote n1 would have been in a term of its own by then,
+// and its first message after the partition would have deposed that leader.
+// When the partition heals n1 follows the leader and the term is untouched.
 func TestClusterIsolatedNodeCannotWin(t *testing.T) {
 	for seed := range uint64(10) {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
@@ -600,23 +660,38 @@ func TestClusterIsolatedNodeCannotWin(t *testing.T) {
 					}
 				}
 			}
-			if s := c.nodes["n1"].Status(); s.Term < 2 {
-				t.Errorf("n1 is in term %d after 20 timeouts, want it to have kept starting elections", s.Term)
+			if s := c.nodes["n1"].Status(); s.Role != raft.Follower || s.Term != 0 || s.VotedFor != "" {
+				t.Errorf("n1: Status = %+v after 20 timeouts, want a follower still in term 0 that voted for no one", s)
 			}
 			if !majorityLeader {
-				t.Error("n2 and n3 never elected a leader")
+				t.Fatal("n2 and n3 never elected a leader")
+			}
+			leader := c.leaders()[0]
+
+			c.net.Heal()
+			c.fireUntil(20, "n1 following "+leader.ID, func() bool {
+				return c.nodes["n1"].Status().LeaderID == leader.ID
+			})
+			if s := c.nodes[leader.ID].Status(); s.Role != raft.Leader || s.Term != leader.Term {
+				t.Errorf("%s: Status = %+v, want still leader of term %d", leader.ID, s, leader.Term)
+			}
+			if s := c.nodes["n1"].Status(); s.Role != raft.Follower || s.Term != leader.Term {
+				t.Errorf("n1: Status = %+v, want a follower in term %d", s, leader.Term)
 			}
 		})
 	}
 }
 
 // TestClusterLeaderStepsDownWhenCandidateHasHigherTerm checks the "step
-// down on higher term" rule end to end. A follower cut off from the leader
-// stops hearing heartbeats, times out and raises its term. Once it can
-// reach the leader again, its RequestVote (or its reply to the leader's
-// next heartbeat) carries that higher term, and the leader steps down.
-// Without Pre-Vote (Ongaro's PhD thesis, §9.6; out of scope) this is
-// expected: the rejoining node forces a new election.
+// down on higher term" rule end to end. The leader is cut off from the
+// others, who stop hearing heartbeats, time out and elect a leader of a
+// higher term. The old leader, which cannot know, stays leader of term 1.
+// Once it can reach the others again, the first message of the new term
+// that reaches it makes it step down.
+//
+// Before Pre-Vote (D040) a follower cut off from the leader raised its term at
+// every timeout and deposed the leader when it came back, which is what this
+// test showed; now it takes a majority that cannot hear the leader.
 func TestClusterLeaderStepsDownWhenCandidateHasHigherTerm(t *testing.T) {
 	c := newCluster(t, 3, 7)
 	c.fireNext()
@@ -624,35 +699,29 @@ func TestClusterLeaderStepsDownWhenCandidateHasHigherTerm(t *testing.T) {
 	if len(first) != 1 {
 		t.Fatalf("leaders = %+v, want one", first)
 	}
-	leader := first[0].ID
-	var cutOff string
-	for _, id := range c.ids {
-		if id != leader {
-			cutOff = id
-			break
-		}
-	}
+	old := first[0]
+	rest := otherIDs(c.ids, old.ID)
 
-	c.net.Partition([]string{cutOff}, otherIDs(c.ids, cutOff))
-	for i := 0; c.nodes[cutOff].Status().Term < 3; i++ {
-		if i == 50 {
-			t.Fatalf("cut-off %s did not reach term 3 in 50 timers", cutOff)
-		}
-		c.fireNext()
-	}
-	if s := c.nodes[leader].Status(); s.Role != raft.Leader || s.Term != 1 {
-		t.Fatalf("leader %s: Status = %+v, want still leader of term 1 while the majority holds", leader, s)
+	c.net.Partition([]string{old.ID}, rest)
+	var next raft.Status
+	c.fireUntil(50, "a new leader among "+fmt.Sprint(rest), func() bool {
+		var ok bool
+		next, ok = c.leaderAmong(rest, old.Term)
+		return ok
+	})
+	if s := c.nodes[old.ID].Status(); s.Role != raft.Leader || s.Term != old.Term {
+		t.Fatalf("old leader %s: Status = %+v, want still leader of term %d while it is cut off", old.ID, s, old.Term)
 	}
 
 	c.net.Heal()
-	for i := 0; c.nodes[leader].Status().Term == 1; i++ {
-		if i == 10 {
-			t.Fatalf("leader %s still in term 1 after 10 timers with %s back", leader, cutOff)
-		}
-		c.fireNext()
+	c.fireUntil(10, old.ID+" stepping down", func() bool {
+		return c.nodes[old.ID].Status().Term == next.Term
+	})
+	if s := c.nodes[old.ID]; s.Status().Role != raft.Follower {
+		t.Errorf("old leader %s: Status = %+v, want a follower in term %d", old.ID, s.Status(), next.Term)
 	}
-	if s := c.nodes[leader].Status(); s.Role == raft.Leader {
-		t.Errorf("leader %s: Status = %+v, want it to have stepped down to the higher term", leader, s)
+	if s := c.nodes[next.ID].Status(); s.Role != raft.Leader || s.Term != next.Term {
+		t.Errorf("new leader %s: Status = %+v, want it to stay leader of term %d", next.ID, s, next.Term)
 	}
 }
 
@@ -718,4 +787,11 @@ func TestClusterOnSystemClock(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// preVoteCount returns how many PreVote RPCs node id has sent so far.
+func (c *cluster) preVoteCount(id string) int {
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	return c.preVotesSent[id]
 }

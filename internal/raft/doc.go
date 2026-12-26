@@ -26,8 +26,11 @@
 //
 // Lifecycle: NewNode builds a passive node that only answers RPCs. Start
 // arms its election timer; from then on the node starts an election
-// whenever it hears nothing for a randomized timeout (§5.2). A node that
-// wins an election sends heartbeats (empty AppendEntries) to every peer at
+// whenever it hears nothing for a randomized timeout (§5.2), after asking its
+// peers whether they would vote for it and hearing a majority say yes
+// (Pre-Vote, §9.6 of Ongaro's dissertation, DECISIONS.md D040), so that a node
+// that is cut off does not raise its term and depose a leader that works. A
+// node that wins an election sends heartbeats (empty AppendEntries) to every peer at
 // a fixed interval shorter than that timeout, which keeps the followers
 // from starting elections of their own while it is alive (§5.2). The
 // leader appends a no-op entry of its own term at once (an empty command

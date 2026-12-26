@@ -14,11 +14,10 @@ import (
 // Node is one member of a Raft cluster. It holds the state listed in
 // Figure 2 of the paper. The RequestVote receiver is in requestvote.go,
 // the election timer and candidate side in election.go, the PreVote round
-// that precedes an election and its receiver in prevote.go, the AppendEntries
-// receiver (including its log rules) in appendentries.go, the
+// that precedes an election and its receiver in prevote.go, the
+// AppendEntries receiver (including its log rules) in appendentries.go, the
 // InstallSnapshot receiver in installsnapshot.go and its sender in
-// sendsnapshot.go, the leader's
-// heartbeat timer in heartbeat.go, and the leader side of log replication
+// sendsnapshot.go, the leader's heartbeat timer in heartbeat.go, and the leader side of log replication
 // (Propose, nextIndex, matchIndex, advancing commitIndex) in
 // replication.go. The apply loop, which feeds committed entries to the
 // state machine, and WaitApplied are in apply.go; ReadBarrier, which makes
@@ -88,9 +87,12 @@ type Node struct {
 	// it never started one. It is running only while role is Candidate.
 	election *election
 
-	// preElection is the round of PreVote questions this node is waiting on,
-	// or nil (prevote.go). It is dropped when the round ends, when the node
-	// hears from a leader, and when the election it led to starts.
+	// preElection is the latest round of PreVote questions this node asked,
+	// or nil (prevote.go). Its replies count only while it is still this
+	// field, and it is dropped when a won round starts the election, when the
+	// node hears from a leader (acceptLeader) or becomes leader, and when
+	// the next round replaces it; a round that merely falls short stays
+	// until then, its replies already counted.
 	// lastLeaderContact is when a valid AppendEntries or InstallSnapshot of
 	// the current leader last arrived; the zero time means none since the
 	// node was built. HandlePreVote refuses while it is recent.

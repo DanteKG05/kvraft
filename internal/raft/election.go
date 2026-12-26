@@ -64,10 +64,10 @@ func (n *Node) resetElectionTimer() {
 //
 // The timer keeps running in every role. A follower or candidate starts a
 // new election (Figure 2, Followers and Candidates rules), after the PreVote
-// round of D040. A leader does
-// not time out: it only re-arms the timer, so that if it later steps down
-// it is already counting towards its next election. Heartbeats have a
-// timer of their own (heartbeat.go) and leave this one as it is.
+// round of D040. A leader does not time out: it only re-arms the timer, so
+// that if it later steps down it is already counting towards its next
+// election. Heartbeats have a timer of their own (heartbeat.go) and leave
+// this one as it is.
 func (n *Node) onElectionTimeout(gen uint64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -225,6 +225,12 @@ func (n *Node) becomeLeader() {
 	}
 	n.role = Leader
 	n.leaderID = n.id
+	if n.preElection != nil {
+		// A leader asks no one for votes; the replies of a round that was
+		// still outstanding must not start another election.
+		n.preElection.cancel()
+		n.preElection = nil
+	}
 	n.nextIndex = make(map[string]int, len(n.peers))
 	n.matchIndex = make(map[string]int, len(n.peers))
 	n.snapshotSends = make(map[string]snapshotSend, len(n.peers))

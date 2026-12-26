@@ -89,7 +89,9 @@ func TestHandlePreVote(t *testing.T) {
 			setup: func(t *testing.T, n *Node, _ func(time.Duration)) {
 				n.HandleInstallSnapshot(InstallSnapshotArgs{Term: 1, LeaderID: "n3", Snapshot: Snapshot{LastIncludedIndex: 1, LastIncludedTerm: 1}})
 			},
-			args: PreVoteArgs{Term: 2, CandidateID: "n2"},
+			// The log is as up to date as the snapshot's, so only the
+			// leader contact can make the answer no.
+			args: PreVoteArgs{Term: 2, CandidateID: "n2", LastLogIndex: 1, LastLogTerm: 1},
 			want: false,
 		},
 		{
@@ -422,6 +424,82 @@ func TestPreVoteIgnoredOnceALeaderIsHeard(t *testing.T) {
 	}
 	if tr.callCount() != 0 {
 		t.Errorf("%d RequestVotes sent after hearing a leader, want none", tr.callCount())
+	}
+}
+
+// The same, when the leader is of the node's current term, so that the term
+// does not move and only the round's being dropped stops the election: a
+// heartbeat that was delayed past the timeout arrives while the round is out.
+func TestPreVoteIgnoredOnceTheLeaderOfThisTermIsHeard(t *testing.T) {
+	release := make(chan struct{})
+	arrived := make(chan struct{}, 2)
+	tr := &scriptedTransport{
+		preVote: func(_ context.Context, _ string, args PreVoteArgs) (PreVoteReply, error) {
+			arrived <- struct{}{}
+			<-release
+			return PreVoteReply{Term: args.Term - 1, VoteGranted: true}, nil
+		},
+		vote: denyAll,
+	}
+	n, clock := newTimedNode(t, []string{"n2", "n3"}, tr, &MemoryPersister{})
+	n.mu.Lock()
+	if err := n.setTermAndVote(1, ""); err != nil {
+		t.Fatal(err)
+	}
+	n.mu.Unlock()
+	clock.AdvanceToNext() // round for term 2: both PreVotes block
+	waitSignals(t, arrived, 2)
+	if r := n.HandleAppendEntries(AppendEntriesArgs{Term: 1, LeaderID: "n2"}); !r.Success {
+		t.Fatalf("AppendEntries refused: %+v", r)
+	}
+	close(release)
+	n.WaitForRPCs()
+	if s := n.Status(); s.Role != Follower || s.Term != 1 || s.LeaderID != "n2" {
+		t.Errorf("Status = %+v, want a follower of n2 in term 1 that did not campaign", s)
+	}
+	if tr.callCount() != 0 {
+		t.Errorf("%d RequestVotes sent after hearing the leader of this term, want none", tr.callCount())
+	}
+}
+
+// A node that becomes leader while a newer round is still out must not start
+// another election when that round's grants arrive. The first round is won, and
+// its election's votes are held; the timer fires again, and the second round's
+// PreVotes are held; then the votes arrive and the node wins.
+func TestPreVoteGrantsAfterWinningTheElectionAreIgnored(t *testing.T) {
+	releaseVotes := make(chan struct{})
+	releasePre := make(chan struct{})
+	votes := make(chan struct{}, 2)
+	asked := make(chan struct{}, 2)
+	var rounds atomic.Int32
+	tr := &scriptedTransport{
+		preVote: func(_ context.Context, _ string, args PreVoteArgs) (PreVoteReply, error) {
+			if rounds.Add(1) > 2 { // the second round
+				asked <- struct{}{}
+				<-releasePre
+			}
+			return PreVoteReply{Term: args.Term - 1, VoteGranted: true}, nil
+		},
+		vote: func(_ context.Context, _ string, args RequestVoteArgs) (RequestVoteReply, error) {
+			votes <- struct{}{}
+			<-releaseVotes
+			return RequestVoteReply{Term: args.Term, VoteGranted: true}, nil
+		},
+	}
+	n, clock := newTimedNode(t, []string{"n2", "n3"}, tr, &MemoryPersister{})
+	clock.AdvanceToNext() // round 1 is won; the election for term 1 starts
+	waitSignals(t, votes, 2)
+	clock.AdvanceToNext() // round 2: both PreVotes block
+	waitSignals(t, asked, 2)
+	close(releaseVotes)
+	for n.Status().Role != Leader { // the votes' replies are handled on goroutines of their own
+		time.Sleep(time.Millisecond)
+	}
+	close(releasePre)
+	n.WaitForRPCs()
+
+	if s := n.Status(); s.Role != Leader || s.Term != 1 {
+		t.Errorf("Status = %+v, want still the leader of term 1: round 2's grants must not start an election", s)
 	}
 }
 

@@ -69,6 +69,9 @@ func (g *gate) hold() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.open = make(chan struct{})
+	for len(g.arrived) > 0 { // tokens of an earlier holding period
+		<-g.arrived
+	}
 }
 
 func (g *gate) release() {
@@ -85,7 +88,10 @@ func (g *gate) wait(ctx context.Context) error {
 	if ch == nil {
 		return nil
 	}
-	g.arrived <- struct{}{}
+	select {
+	case g.arrived <- struct{}{}:
+	default: // a test that never waits must not block the sender
+	}
 	select {
 	case <-ch:
 		return nil

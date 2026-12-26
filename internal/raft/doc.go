@@ -30,10 +30,10 @@
 // peers whether they would vote for it and hearing a majority say yes
 // (Pre-Vote, §9.6 of Ongaro's dissertation, DECISIONS.md D040), so that a node
 // that is cut off does not raise its term and depose a leader that works. A
-// node that wins an election sends heartbeats (empty AppendEntries) to every peer at
-// a fixed interval shorter than that timeout, which keeps the followers
-// from starting elections of their own while it is alive (§5.2). The
-// leader appends a no-op entry of its own term at once (an empty command
+// node that wins an election sends heartbeats (empty AppendEntries) to every
+// peer at a fixed interval shorter than that timeout, which keeps the
+// followers from starting elections of their own while it is alive (§5.2).
+// The leader appends a no-op entry of its own term at once (an empty command
 // that the state machine is given and ignores), and its first round of
 // AppendEntries carries it, so that everything before it commits within a
 // round trip (§8, DECISIONS.md D018). It

@@ -47,13 +47,12 @@ func (n *Node) startPreVote() {
 		n.preElection = nil
 	}
 	n.armElectionTimer()
-	ctx, cancel := context.WithCancel(n.ctx)
-	pe := &preElection{term: n.currentTerm + 1, grants: 1, pending: len(n.peers), cancel: cancel}
-	if pe.grants >= n.quorum() {
-		cancel()
+	if n.quorum() <= 1 {
 		n.startElection()
 		return
 	}
+	ctx, cancel := context.WithCancel(n.ctx)
+	pe := &preElection{term: n.currentTerm + 1, grants: 1, pending: len(n.peers), cancel: cancel}
 	n.preElection = pe
 	n.logger.Info("asking for pre-votes", "term", n.currentTerm, "role", n.role.String(), "pre_vote_term", pe.term)
 
@@ -75,7 +74,9 @@ func (n *Node) startPreVote() {
 
 // handlePreVoteReply processes the result of a PreVote sent for round pe,
 // and starts the election when it brings the grants to a majority. It
-// acquires n.mu itself.
+// acquires n.mu itself, and follows handleVoteReply (election.go) step by
+// step: the pending count, the log of a failed RPC, adopting a higher term, and
+// ignoring a reply whose round is over.
 func (n *Node) handlePreVoteReply(pe *preElection, peer string, reply PreVoteReply, err error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -100,10 +101,10 @@ func (n *Node) handlePreVoteReply(pe *preElection, peer string, reply PreVoteRep
 	}
 
 	// A reply for a round that is over must not count: another round began,
-	// the node heard from a leader (acceptLeader), became leader, or its
-	// term moved, so that pe.term is no longer the next one. After Stop it
-	// must not start an election either.
-	if !n.running() || n.preElection != pe || n.role == Leader || pe.term != n.currentTerm+1 || !reply.VoteGranted {
+	// the node heard from a leader (acceptLeader) or became leader (both
+	// drop the round), or its term moved, so that pe.term is no longer the
+	// next one. After Stop it must not start an election either.
+	if !n.running() || n.preElection != pe || pe.term != n.currentTerm+1 || !reply.VoteGranted {
 		return
 	}
 	pe.grants++

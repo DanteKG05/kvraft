@@ -146,39 +146,59 @@ func TestClusterReplicatesEntries(t *testing.T) {
 
 // TestClusterLaggingFollowerCatchesUp covers the second acceptance
 // criterion of #7. A follower is cut off while the leader commits three
-// entries with the rest. When the partition heals, the follower's higher
-// term (it kept starting elections, and there is no Pre-Vote) deposes the
-// leader; the follower cannot win with a log that holds only the first
-// leader's no-op (D018), and whoever does starts with nextIndex past its
-// own last entry for every peer, so it steps back to index 2 for the
-// lagging follower before it can send it the entries.
+// entries with the rest. It hears nothing, but its pre-vote rounds get no
+// answer (D040), so it stays in the leader's term with only the no-op in its
+// log. Then the partition heals, in one of two ways:
+//
+//   - The leader stays. It was never deposed, so its nextIndex for the
+//     follower is where it left off, and the next heartbeat brings the
+//     follower up to date.
+//   - The leader crashes at that moment, before it has sent the follower
+//     anything. The follower cannot win with a log that holds only the
+//     no-op (D018), and whoever does starts with nextIndex past its own
+//     last entry for every peer, so it steps back to index 2 for the lagging
+//     follower before it can send it the entries.
 func TestClusterLaggingFollowerCatchesUp(t *testing.T) {
 	for _, size := range []int{3, 5} {
-		for seed := range uint64(5) {
-			t.Run(fmt.Sprintf("%d nodes, seed %d", size, seed), func(t *testing.T) {
-				c := newCluster(t, size, seed)
-				l := c.electLeader()
-				lagging := otherIDs(c.ids, l.ID)[0]
-				c.net.Partition([]string{lagging}, otherIDs(c.ids, lagging))
-				for i := 1; i <= 3; i++ {
-					c.propose(l.ID, fmt.Sprintf("cmd%d", i))
-				}
-				if s := c.nodes[l.ID].Status(); s.CommitIndex != 4 {
-					t.Fatalf("leader CommitIndex = %d without %s, want 4 (the no-op and 3 entries; a majority is left)", s.CommitIndex, lagging)
-				}
-				for range 10 {
-					c.fireNext()
-				}
-				if s := c.nodes[lagging].Status(); s.LastLogIndex != 1 || s.Term <= l.Term {
-					t.Fatalf("cut-off %s: Status = %+v, want only the no-op in its log and a term above %d", lagging, s, l.Term)
-				}
+		for _, crashLeader := range []bool{false, true} {
+			for seed := range uint64(5) {
+				t.Run(fmt.Sprintf("%d nodes, leader crashes %v, seed %d", size, crashLeader, seed), func(t *testing.T) {
+					c := newCluster(t, size, seed)
+					l := c.electLeader()
+					lagging := otherIDs(c.ids, l.ID)[0]
+					c.net.Partition([]string{lagging}, otherIDs(c.ids, lagging))
+					for i := 1; i <= 3; i++ {
+						c.propose(l.ID, fmt.Sprintf("cmd%d", i))
+					}
+					if s := c.nodes[l.ID].Status(); s.CommitIndex != 4 {
+						t.Fatalf("leader CommitIndex = %d without %s, want 4 (the no-op and 3 entries; a majority is left)", s.CommitIndex, lagging)
+					}
+					for range 10 {
+						c.fireNext()
+					}
+					if s := c.nodes[lagging].Status(); s.LastLogIndex != 1 || s.Term != l.Term {
+						t.Fatalf("cut-off %s: Status = %+v, want only the no-op in its log and the leader's term %d", lagging, s, l.Term)
+					}
 
-				c.net.Heal()
-				final := c.converge()
-				if got := commands(final)[:4]; !slices.Equal(got, []string{"", "cmd1", "cmd2", "cmd3"}) {
-					t.Errorf("final log starts %v, want the no-op and the three committed commands", got)
-				}
-			})
+					c.net.Heal()
+					if crashLeader {
+						c.crash(l.ID)
+					}
+					final := c.converge()
+					if got := commands(final)[:4]; !slices.Equal(got, []string{"", "cmd1", "cmd2", "cmd3"}) {
+						t.Errorf("final log starts %v, want the no-op and the three committed commands", got)
+					}
+					leaders := c.leaders()
+					switch {
+					case len(leaders) != 1:
+						t.Errorf("leaders = %+v, want one", leaders)
+					case crashLeader && leaders[0].Term <= l.Term:
+						t.Errorf("leader %+v after the old one crashed, want a higher term than %d", leaders[0], l.Term)
+					case !crashLeader && (leaders[0].ID != l.ID || leaders[0].Term != l.Term):
+						t.Errorf("leader %+v after the heal, want %s still leading term %d", leaders[0], l.ID, l.Term)
+					}
+				})
+			}
 		}
 	}
 }

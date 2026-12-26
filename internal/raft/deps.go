@@ -20,6 +20,8 @@ import (
 type Transport interface {
 	// RequestVote sends a RequestVote RPC to peer (§5.2).
 	RequestVote(ctx context.Context, peer string, args RequestVoteArgs) (RequestVoteReply, error)
+	// PreVote sends a PreVote RPC to peer (§9.6 of the dissertation).
+	PreVote(ctx context.Context, peer string, args PreVoteArgs) (PreVoteReply, error)
 	// AppendEntries sends an AppendEntries RPC to peer (§5.3).
 	AppendEntries(ctx context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error)
 	// InstallSnapshot sends an InstallSnapshot RPC to peer (§7).

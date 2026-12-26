@@ -294,6 +294,13 @@ func (e *Endpoint) RequestVote(ctx context.Context, peer string, args raft.Reque
 	})
 }
 
+// PreVote delivers args to peer's HandlePreVote (§9.6 of the dissertation).
+func (e *Endpoint) PreVote(ctx context.Context, peer string, args raft.PreVoteArgs) (raft.PreVoteReply, error) {
+	return call(ctx, e, peer, func(h Handler) raft.PreVoteReply {
+		return h.HandlePreVote(args)
+	})
+}
+
 // AppendEntries delivers a deep copy of args to peer's HandleAppendEntries
 // (§5.3). The copy is taken before any delay, so the receiver never shares
 // Entries or any Command with the sender, as raft.Transport requires. A

@@ -17,17 +17,21 @@ import (
 // election_cluster_test.go.
 
 // scriptedTransport answers RequestVote and AppendEntries with functions
-// the test sets, and records the calls. If appendEntries is nil, every
+// the test sets, and records the calls. PreVote grants every request unless
+// the test sets preVote, so a node that times out goes on to a real election
+// as it did before Pre-Vote; the questions are recorded in preVotes. If appendEntries is nil, every
 // AppendEntries fails, as if the peers were unreachable, which leaves a
 // leader's state alone.
 type scriptedTransport struct {
 	vote          func(ctx context.Context, peer string, args RequestVoteArgs) (RequestVoteReply, error)
+	preVote       func(ctx context.Context, peer string, args PreVoteArgs) (PreVoteReply, error)
 	appendEntries func(ctx context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error)
 	// installSnapshot is optional; without it InstallSnapshot fails.
 	installSnapshot func(ctx context.Context, peer string, args InstallSnapshotArgs) (InstallSnapshotReply, error)
 
 	mu        sync.Mutex
 	calls     []RequestVoteArgs
+	preVotes  []PreVoteArgs
 	appends   []AppendEntriesArgs
 	snapshots []InstallSnapshotArgs
 }
@@ -37,6 +41,23 @@ func (s *scriptedTransport) RequestVote(ctx context.Context, peer string, args R
 	s.calls = append(s.calls, args)
 	s.mu.Unlock()
 	return s.vote(ctx, peer, args)
+}
+
+func (s *scriptedTransport) PreVote(ctx context.Context, peer string, args PreVoteArgs) (PreVoteReply, error) {
+	s.mu.Lock()
+	s.preVotes = append(s.preVotes, args)
+	s.mu.Unlock()
+	if s.preVote == nil {
+		return PreVoteReply{Term: args.Term - 1, VoteGranted: true}, nil
+	}
+	return s.preVote(ctx, peer, args)
+}
+
+// preVotesSent returns a copy of every PreVoteArgs sent so far.
+func (s *scriptedTransport) preVotesSent() []PreVoteArgs {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]PreVoteArgs(nil), s.preVotes...)
 }
 
 func (s *scriptedTransport) AppendEntries(ctx context.Context, peer string, args AppendEntriesArgs) (AppendEntriesReply, error) {
@@ -129,6 +150,24 @@ func fire(t *testing.T, n *Node, clock *fakeclock.Clock) {
 		t.Fatal("no timer pending")
 	}
 	n.WaitForRPCs()
+}
+
+// waitSignals receives n values from ch, which a scripted transport's
+// function sends when an RPC reaches it. An election now starts only after a
+// round of PreVote replies, on goroutines of its own, so a test whose
+// RequestVotes block cannot use WaitForRPCs to know the election has begun;
+// it waits for the RequestVotes themselves. It fails the test if they do not
+// come.
+func waitSignals(t *testing.T, ch <-chan struct{}, n int) {
+	t.Helper()
+	timeout := time.After(10 * time.Second)
+	for range n {
+		select {
+		case <-ch:
+		case <-timeout:
+			t.Fatalf("timed out waiting for %d RPCs to arrive", n)
+		}
+	}
 }
 
 func TestElectionTimeoutIsRandomizedWithinRange(t *testing.T) {
@@ -336,17 +375,23 @@ func TestCandidateStepsDownOnHigherTermInReply(t *testing.T) {
 // election 2 has started. They must not count towards election 2.
 func TestStaleVoteRepliesAreNotCounted(t *testing.T) {
 	release := make(chan struct{})
+	first := make(chan struct{}, 4)
+	second := make(chan struct{}, 4)
 	tr := &scriptedTransport{vote: func(_ context.Context, _ string, args RequestVoteArgs) (RequestVoteReply, error) {
 		if args.Term == 1 {
+			first <- struct{}{}
 			<-release // a reply still in flight, ignoring cancellation
 			return RequestVoteReply{Term: 1, VoteGranted: true}, nil
 		}
+		second <- struct{}{}
 		return RequestVoteReply{}, errors.New("unreachable")
 	}}
 	n, clock := newTimedNode(t, []string{"n2", "n3", "n4", "n5"}, tr, &MemoryPersister{})
 
 	clock.AdvanceToNext() // election 1: RequestVotes block
+	waitSignals(t, first, 4)
 	clock.AdvanceToNext() // election 2: RequestVotes fail
+	waitSignals(t, second, 4)
 	close(release)
 	n.WaitForRPCs()
 
@@ -464,17 +509,40 @@ func TestStartAndStop(t *testing.T) {
 		n.Start()
 	})
 	t.Run("stop cancels in-flight RequestVotes and waits for them", func(t *testing.T) {
+		arrived := make(chan struct{}, 2)
 		returned := make(chan struct{}, 2)
 		tr := &scriptedTransport{vote: func(ctx context.Context, _ string, _ RequestVoteArgs) (RequestVoteReply, error) {
+			arrived <- struct{}{}
 			<-ctx.Done() // a peer that never answers
 			returned <- struct{}{}
 			return RequestVoteReply{}, ctx.Err()
 		}}
 		n, clock := newTimedNode(t, []string{"n2", "n3"}, tr, &MemoryPersister{})
 		clock.AdvanceToNext()
-		n.Stop() // hangs if the RPCs are not cancelled
+		waitSignals(t, arrived, 2) // the pre-vote round has been won and the election started
+		n.Stop()                   // hangs if the RPCs are not cancelled
 		if len(returned) != 2 {
 			t.Errorf("Stop returned with %d of 2 RPC goroutines finished", len(returned))
+		}
+	})
+	t.Run("stop cancels in-flight PreVotes and waits for them", func(t *testing.T) {
+		arrived := make(chan struct{}, 2)
+		returned := make(chan struct{}, 2)
+		tr := &scriptedTransport{preVote: func(ctx context.Context, _ string, _ PreVoteArgs) (PreVoteReply, error) {
+			arrived <- struct{}{}
+			<-ctx.Done()
+			returned <- struct{}{}
+			return PreVoteReply{}, ctx.Err()
+		}}
+		n, clock := newTimedNode(t, []string{"n2", "n3"}, tr, &MemoryPersister{})
+		clock.AdvanceToNext()
+		waitSignals(t, arrived, 2)
+		n.Stop()
+		if len(returned) != 2 {
+			t.Errorf("Stop returned with %d of 2 RPC goroutines finished", len(returned))
+		}
+		if s := n.Status(); s.Role != Follower || s.Term != 0 {
+			t.Errorf("Status = %+v after Stop, want the follower in term 0 that never started an election", s)
 		}
 	})
 }
@@ -483,8 +551,10 @@ func TestStartAndStop(t *testing.T) {
 // election timed out abandons the RPCs it sent for the old term.
 func TestNewElectionCancelsPreviousRequestVotes(t *testing.T) {
 	cancelled := make(chan int, 4)
+	arrived := make(chan struct{}, 4)
 	tr := &scriptedTransport{vote: func(ctx context.Context, _ string, args RequestVoteArgs) (RequestVoteReply, error) {
 		if args.Term == 1 {
+			arrived <- struct{}{}
 			<-ctx.Done()
 			cancelled <- args.Term
 			return RequestVoteReply{}, ctx.Err()
@@ -492,8 +562,9 @@ func TestNewElectionCancelsPreviousRequestVotes(t *testing.T) {
 		return RequestVoteReply{Term: args.Term}, nil
 	}}
 	n, clock := newTimedNode(t, []string{"n2", "n3"}, tr, &MemoryPersister{})
-	clock.AdvanceToNext() // term 1: both RPCs block until cancelled
-	fire(t, n, clock)     // term 2: must cancel term 1's RPCs, or this hangs
+	clock.AdvanceToNext()      // term 1: both RPCs block until cancelled
+	waitSignals(t, arrived, 2) // the election has started
+	fire(t, n, clock)          // term 2: must cancel term 1's RPCs, or this hangs
 	if len(cancelled) != 2 {
 		t.Errorf("%d of term 1's RequestVotes were cancelled, want 2", len(cancelled))
 	}
@@ -595,12 +666,15 @@ func TestStaleTimerCallbackIsIgnored(t *testing.T) {
 // does not make the stopped node leader.
 func TestVoteReplyAfterStopIsIgnored(t *testing.T) {
 	release := make(chan struct{})
+	arrived := make(chan struct{}, 2)
 	tr := &scriptedTransport{vote: func(_ context.Context, _ string, args RequestVoteArgs) (RequestVoteReply, error) {
+		arrived <- struct{}{}
 		<-release // the peer granted before Stop; the reply arrives after
 		return RequestVoteReply{Term: args.Term, VoteGranted: true}, nil
 	}}
 	n, clock := newTimedNode(t, []string{"n2", "n3"}, tr, &MemoryPersister{})
 	clock.AdvanceToNext()
+	waitSignals(t, arrived, 2) // the election has started
 
 	stopped := make(chan struct{})
 	go func() {

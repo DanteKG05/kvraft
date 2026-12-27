@@ -149,8 +149,11 @@ func (g gatedTransport) RequestVote(ctx context.Context, peer string, args raft.
 type cluster struct {
 	t     *testing.T
 	clock *fakeclock.Clock
-	net   *transport.Network
-	gate  *gate // holds RequestVote
+	// clocks are the nodes' views of clock, which stall and resume freeze
+	// and thaw one by one.
+	clocks map[string]*fakeclock.Stallable
+	net    *transport.Network
+	gate   *gate // holds RequestVote
 	// preGate holds the replies to PreVote.
 	preGate *gate
 	// preVotesSent counts the PreVote RPCs each node has sent, to every
@@ -228,6 +231,7 @@ func startCluster(t *testing.T, size int, seed uint64, o nodeOptions) *cluster {
 	c := &cluster{
 		t:            t,
 		clock:        fakeclock.New(time.Unix(1_000_000, 0)),
+		clocks:       make(map[string]*fakeclock.Stallable),
 		net:          transport.NewNetwork(seed),
 		gate:         newGate(),
 		preGate:      newGate(),
@@ -240,7 +244,10 @@ func startCluster(t *testing.T, size int, seed uint64, o nodeOptions) *cluster {
 	for i := 1; i <= size; i++ {
 		c.ids = append(c.ids, fmt.Sprintf("n%d", i))
 	}
-	o.clock = c.clock
+	for _, id := range c.ids {
+		c.clocks[id] = fakeclock.NewStallable(c.clock)
+	}
+	o.clockOf = func(id string) raft.Clock { return c.clocks[id] }
 	o.electionTimeout = 150 * time.Millisecond
 	o.seed = &seed
 	o.wrap = func(tr raft.Transport) raft.Transport { return gatedTransport{tr, c.gate, c} }
@@ -317,6 +324,35 @@ func (c *cluster) recover(id string) {
 	c.settle()
 }
 
+// stall freezes node id's timers, as a process that is paused would be: no
+// election or heartbeat timeout of its runs, and its clock stands still,
+// until resume. It still answers the RPCs that reach it and a test can still
+// call it. A leader that is cut off and stalled stays leader, which is how a
+// test reaches a leader that has been replaced and does not know it: a
+// leader that runs steps down after an election timeout without a majority's
+// replies (D041). A node's clock is stalled whole, so a stalled node sends no
+// heartbeat and, if it is leader, no longer checks that a majority answers.
+func (c *cluster) stall(id string) {
+	c.t.Helper()
+	cl, ok := c.clocks[id]
+	if !ok {
+		c.t.Fatalf("stall: unknown node %q", id)
+	}
+	cl.Stall()
+}
+
+// resume thaws node id after stall: its clock follows the cluster's again and
+// the timers that came due meanwhile run, late.
+func (c *cluster) resume(id string) {
+	c.t.Helper()
+	cl, ok := c.clocks[id]
+	if !ok {
+		c.t.Fatalf("resume: unknown node %q", id)
+	}
+	cl.Resume()
+	c.settle()
+}
+
 // restart crashes node id and recovers it at once, in the same step of
 // simulated time, so the others never run without it. To keep a node down
 // while they run, call crash and recover with the steps between them.
@@ -354,6 +390,9 @@ func (c *cluster) crashed() []string {
 type nodeOptions struct {
 	// clock is shared by every node; nil means raft.SystemClock.
 	clock raft.Clock
+	// clockOf, if set, returns the clock of the node with the given ID, and
+	// takes precedence over clock.
+	clockOf func(id string) raft.Clock
 	// electionTimeout is every node's ElectionTimeout.
 	electionTimeout time.Duration
 	// seed, if set, seeds the Rand of the node at ids[i] with *seed+i; nil
@@ -430,6 +469,14 @@ func startNodes(t *testing.T, net *transport.Network, ids []string, o nodeOption
 	return nodes
 }
 
+// clockFor returns the clock of the node with the given ID.
+func (o nodeOptions) clockFor(id string) raft.Clock {
+	if o.clockOf != nil {
+		return o.clockOf(id)
+	}
+	return o.clock
+}
+
 // buildNode builds, without registering or starting it, the node id of a
 // cluster whose members are ids, over persister p. If o.seed is set, the
 // node's Rand is seeded with *o.seed plus the node's position in ids, on a
@@ -457,7 +504,7 @@ func buildNode(t *testing.T, net *transport.Network, id string, ids []string, p 
 		Transport:       tr,
 		StateMachine:    sm,
 		Persister:       p,
-		Clock:           o.clock,
+		Clock:           o.clockFor(id),
 		Logger:          slog.New(slog.DiscardHandler),
 		ElectionTimeout: o.electionTimeout,
 
@@ -691,9 +738,10 @@ func TestClusterIsolatedNodeCannotWin(t *testing.T) {
 // TestClusterLeaderStepsDownWhenCandidateHasHigherTerm checks the "step
 // down on higher term" rule end to end. The leader is cut off from the
 // others, who stop hearing heartbeats, time out and elect a leader of a
-// higher term. The old leader, which cannot know, stays leader of term 1.
-// Once it can reach the others again, the first message of the new term
-// that reaches it makes it step down.
+// higher term. The old leader is stalled, so it cannot know and stays leader
+// of term 1 (one that ran would step down by itself, D041; see
+// TestClusterPartitionedLeaderIsReplaced). Once it can reach the others again,
+// the first message of the new term that reaches it makes it step down.
 //
 // Before Pre-Vote (D040) a follower cut off from the leader raised its term at
 // every timeout and deposed the leader when it came back, which is what this
@@ -708,6 +756,9 @@ func TestClusterLeaderStepsDownWhenCandidateHasHigherTerm(t *testing.T) {
 	old := first[0]
 	rest := otherIDs(c.ids, old.ID)
 
+	// Stalled, the old leader does not run its heartbeat timer, so it does not
+	// notice that no majority answers it (D041), and stays leader of its term.
+	c.stall(old.ID)
 	c.net.Partition([]string{old.ID}, rest)
 	var next raft.Status
 	c.fireUntil(50, "a new leader among "+fmt.Sprint(rest), func() bool {

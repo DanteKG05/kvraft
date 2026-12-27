@@ -28,8 +28,10 @@ import (
 
 // httpCluster is a started 3-node cluster with a server on each node.
 type httpCluster struct {
-	t      *testing.T
-	clock  *fakeclock.Clock
+	t     *testing.T
+	clock *fakeclock.Clock
+	// clocks are the nodes' views of clock; stallLeader freezes one.
+	clocks map[string]*fakeclock.Stallable
 	net    *transport.Network
 	ids    []string
 	nodes  map[string]*raft.Node
@@ -45,6 +47,7 @@ func startHTTPCluster(t *testing.T, seed uint64, commitTimeout time.Duration) *h
 	c := &httpCluster{
 		t:      t,
 		clock:  fakeclock.New(time.Unix(1_000_000, 0)),
+		clocks: make(map[string]*fakeclock.Stallable),
 		net:    transport.NewNetwork(seed),
 		ids:    []string{"n1", "n2", "n3"},
 		nodes:  make(map[string]*raft.Node),
@@ -67,13 +70,14 @@ func startHTTPCluster(t *testing.T, seed uint64, commitTimeout time.Duration) *h
 			}
 		}
 		c.stores[id] = store.NewWithLogger(logger.With("node", id))
+		c.clocks[id] = fakeclock.NewStallable(c.clock)
 		n, err := raft.NewNode(raft.Config{
 			ID:           id,
 			Peers:        peers,
 			Transport:    c.net.Endpoint(id),
 			StateMachine: c.stores[id],
 			Persister:    &raft.MemoryPersister{},
-			Clock:        c.clock,
+			Clock:        c.clocks[id],
 			Logger:       logger,
 			Rand:         rand.New(rand.NewPCG(seed+uint64(i), 0)),
 		})
@@ -307,9 +311,12 @@ func TestClusterFollowerRedirectsReads(t *testing.T) {
 	}
 }
 
-// deposeLeader writes k=old, cuts the leader off, waits for the other two
-// nodes to elect a new one and writes k=new through it. It returns the old
-// leader, which still calls itself leader and still has k=old in its store.
+// deposeLeader writes k=old, cuts the leader off and stalls it, waits for the
+// other two nodes to elect a new one and writes k=new through it. It returns
+// the old leader, which still calls itself leader and still has k=old in its
+// store. It is stalled, as a paused process would be, because a leader that
+// ran would step down after an election timeout without replies (D041) and
+// would no longer be the deposed leader that does not know it.
 func (c *httpCluster) deposeLeader() (old, next string) {
 	c.t.Helper()
 	old = c.leader()
@@ -317,6 +324,7 @@ func (c *httpCluster) deposeLeader() (old, next string) {
 		c.t.Fatalf("PUT old: status %d, want 204", code)
 	}
 	rest := otherIDs(c.ids, old)
+	c.clocks[old].Stall()
 	c.net.Partition([]string{old}, rest)
 	c.eventually("a new leader among the majority", func() { c.clock.AdvanceToNext() }, func() bool {
 		for _, id := range rest {

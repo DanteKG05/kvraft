@@ -58,14 +58,19 @@ func (n *Node) armHeartbeatTimer() {
 }
 
 // onHeartbeatTimeout runs when the heartbeat timer armed with generation
-// gen fires: a node that is still the running leader sends another round
-// and re-arms the timer. It acquires n.mu itself.
+// gen fires: a node that is still the running leader checks that a majority
+// has answered it lately (checkquorum.go), and if so sends another round and
+// re-arms the timer. It acquires n.mu itself.
 func (n *Node) onHeartbeatTimeout(gen uint64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if !n.running() || n.role != Leader || gen != n.heartbeatTimerGen {
 		// Stopped, stepped down, or replaced by a newer timer (a later
 		// leadership) after this callback was already on its way.
+		return
+	}
+	if !n.hearsFromQuorum() {
+		n.stepDownWithoutQuorum()
 		return
 	}
 	n.sendAppendEntries()

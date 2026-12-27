@@ -39,17 +39,19 @@ func (c *cluster) barrier(id string, timeout time.Duration) error {
 	return c.nodes[id].ReadBarrier(ctx)
 }
 
-// TestClusterReadBarrierOnADeposedLeader cuts the leader off and lets the
-// others elect a new one, which commits a write. The old leader still
-// calls itself leader, but its barrier cannot commit, so it never lets a
-// read miss that write; once the partition heals, a barrier still waiting
-// there ends with ErrEntryReplaced.
+// TestClusterReadBarrierOnADeposedLeader cuts the leader off, stalls it, and
+// lets the others elect a new one, which commits a write. The old leader still
+// calls itself leader (a leader that ran would have stepped down for lack of
+// replies, D041, so this is a leader whose process was paused), but its
+// barrier cannot commit, so it never lets a read miss that write; once the
+// partition heals, a barrier still waiting there ends with ErrEntryReplaced.
 func TestClusterReadBarrierOnADeposedLeader(t *testing.T) {
 	for seed := range uint64(5) {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
 			c, logs := newAppliedCluster(t, 3, seed)
 			old := c.electLeader()
 			rest := otherIDs(c.ids, old.ID)
+			c.stall(old.ID)
 			c.net.Partition([]string{old.ID}, rest)
 
 			var next raft.Status

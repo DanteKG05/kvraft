@@ -191,6 +191,11 @@ func TestLeaderSendsOneSnapshotAtATime(t *testing.T) {
 		t.Fatal("no snapshot was sent")
 	}
 	for range 3 {
+		// WaitForRPCs cannot wait here, since the snapshot is held, so wait
+		// for n2's reply to the round just sent: a leader that has not
+		// recorded it by the next tick, an election timeout later, steps down
+		// instead of sending the heartbeat this test counts (D041).
+		waitForReply(t, n, "n2")
 		clock.AdvanceToNext() // more heartbeats while it is outstanding
 	}
 	// Each heartbeat to n3 is a request after the base with no entries.
@@ -505,5 +510,28 @@ func TestBackOffReachesTheCompactedBase(t *testing.T) {
 	n.handleAppendEntriesReply("n2", args, AppendEntriesReply{Term: 2, Success: true}, nil)
 	if s := n.leaderStateForTest(); s.match["n2"] != 5 || s.next["n2"] != 6 {
 		t.Errorf("(matchIndex, nextIndex) = (%d, %d) after the peer matched the base, want (5, 6)", s.match["n2"], s.next["n2"])
+	}
+}
+
+// waitForReply waits until the leader n has recorded a reply from peer to the
+// round it sent at the clock's current time, which a test that cannot use
+// WaitForRPCs needs before it advances the clock again (checkquorum.go). It
+// fails the test if that takes ten seconds, or if n is no longer a leader.
+func waitForReply(t *testing.T, n *Node, peer string) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) { // only the poll interval
+		n.mu.Lock()
+		now, role := n.clock.Now(), n.role
+		recorded := !n.lastReply[peer].Before(now)
+		n.mu.Unlock()
+		if role != Leader {
+			t.Fatalf("waiting for a reply from %s: the node is a %v, not the leader", peer, role)
+		}
+		if recorded {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no reply from %s was recorded at %v", peer, now)
+		}
 	}
 }

@@ -170,6 +170,9 @@ func (n *Node) handleAppendEntriesReply(peer string, args AppendEntriesArgs, rep
 		// not adopt this term, carries nothing more.
 		return
 	}
+	// The peer got the request and answered in this term, whatever it
+	// thought of the entries (checkquorum.go).
+	n.noteReply(peer)
 
 	if reply.Success {
 		match := args.PrevLogIndex + len(args.Entries)

@@ -193,7 +193,7 @@ type Node struct {
 	// Invariant: lastApplied <= commitIndex.
 	lastApplied int
 
-	// Volatile state on leaders (Figure 2). Both maps are nil unless role
+	// Volatile state on leaders (Figure 2). The maps below are nil unless role
 	// is Leader and are reinitialized after every election.
 
 	// nextIndex is, for each peer, the index of the next log entry to send
@@ -206,6 +206,13 @@ type Node struct {
 	// by peer: whether one is outstanding, and when the next may start
 	// (sendsnapshot.go).
 	snapshotSends map[string]snapshotSend
+	// lastReply is, for each peer, when the leader last got a reply from it
+	// in its own term, to either AppendEntries or InstallSnapshot, whether
+	// the peer accepted the request or not. The heartbeat timer steps the
+	// leader down when a majority has not replied for an election timeout
+	// (checkquorum.go). It is nil unless role is Leader; a peer missing from
+	// it has never replied.
+	lastReply map[string]time.Time
 }
 
 // Config holds everything NewNode needs to build a Node. Required fields
@@ -523,9 +530,11 @@ type Status struct {
 	// ID is the node's ID.
 	ID string `json:"id"`
 	// Role is the node's current role, as the node itself sees it. A
-	// leader cut off from the majority keeps reporting Leader for its old
-	// term until it hears a higher one (DECISIONS.md D010), so Leader is
-	// not proof that the node currently leads the cluster.
+	// leader cut off from the majority keeps reporting Leader for up to an
+	// election timeout, after which it steps down (DECISIONS.md D041); a
+	// leader that is paused, or that holds its mutex for that long, can
+	// report it for longer, so Leader is not proof that the node currently
+	// leads the cluster.
 	Role Role `json:"role"`
 	// Term is the node's currentTerm.
 	Term int `json:"term"`

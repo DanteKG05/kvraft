@@ -390,8 +390,8 @@ func (c *cluster) crashed() []string {
 type nodeOptions struct {
 	// clock is shared by every node; nil means raft.SystemClock.
 	clock raft.Clock
-	// clockOf, if set, returns the clock of the node with the given ID in
-	// place of clock.
+	// clockOf, if set, returns the clock of the node with the given ID, and
+	// takes precedence over clock.
 	clockOf func(id string) raft.Clock
 	// electionTimeout is every node's ElectionTimeout.
 	electionTimeout time.Duration

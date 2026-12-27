@@ -33,6 +33,10 @@
 // node that wins an election sends heartbeats (empty AppendEntries) to every
 // peer at a fixed interval shorter than that timeout, which keeps the
 // followers from starting elections of their own while it is alive (§5.2).
+// A leader that has had no reply from a majority for an election timeout
+// steps down (CheckQuorum, §6.2 of the dissertation, DECISIONS.md D041), so
+// that a leader whose replies are all lost, which would otherwise hold off
+// the followers' elections for good, gives way to one that can commit.
 // The leader appends a no-op entry of its own term at once (an empty command
 // that the state machine is given and ignores), and its first round of
 // AppendEntries carries it, so that everything before it commits within a

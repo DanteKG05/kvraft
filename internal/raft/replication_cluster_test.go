@@ -386,9 +386,11 @@ func TestClusterFigure8CommitThroughCurrentTerm(t *testing.T) {
 // majority proposes entries nobody else gets, while the majority elects a
 // new leader that commits entries of its own. The old leader is stalled, as a
 // paused process would be, so that it has not stepped down for lack of
-// replies (D041). After the heal it takes one more proposal and one Advance
-// fires the new leader's heartbeat timer, so the deposed leader's requests,
-// whose Entries are slices of its log, are sent concurrently with the new
+// replies (D041). A stalled leader sends no heartbeat, so after the heal the
+// deposed leader's request comes from one more proposal, not from a timer
+// as before: it is one request in the air instead of a round, and one Advance
+// fires the new leader's heartbeat timer, so the request, whose Entries are
+// slices of the deposed leader's log, is sent concurrently with the new
 // leader's requests that truncate that log.
 //
 // The in-memory transport copies Entries before it delays a request

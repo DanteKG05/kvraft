@@ -22,6 +22,14 @@ import (
 // process that wakes up finds its timers expired. Everything else about the
 // process, such as the RPC handlers a test calls on it, keeps working.
 //
+// A Stallable has the methods of raft.Clock, like Clock, and does not import
+// package raft. Resume runs the held callbacks before anything else of the
+// process runs, so a leader that is resumed after being replaced finds its
+// heartbeat timer expired, checks for a majority's replies, and steps down
+// (D041) before any RPC from the new leader reaches it; a test that wants the
+// RPCs to arrive first leaves the process stalled. A callback that comes due
+// while Resume is still replaying may run before the held ones that are left.
+//
 // A Stallable is safe for concurrent use.
 type Stallable struct {
 	clock *Clock

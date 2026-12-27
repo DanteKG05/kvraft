@@ -1,7 +1,5 @@
 package raft
 
-import "time"
-
 // This file holds CheckQuorum, the rule that a leader which has not heard
 // from a majority of the cluster for an election timeout stops leading
 // (§6.2 of Ongaro's dissertation). Without it a leader whose replies are
@@ -19,8 +17,9 @@ import "time"
 // the question is whether the peer is connected, not whether it can store.
 func (n *Node) noteReply(peer string) {
 	if n.lastReply == nil {
-		// A leader that a unit test set up without an election.
-		n.lastReply = make(map[string]time.Time, len(n.peers))
+		// A leader that a unit test set up without an election has no
+		// record and no heartbeat timer to read it.
+		return
 	}
 	n.lastReply[peer] = n.clock.Now()
 }
@@ -31,8 +30,12 @@ func (n *Node) noteReply(peer string) {
 // always does. The window is the shortest election timeout a follower waits
 // (the one HandlePreVote uses, D040) and several heartbeat intervals long
 // (D010), so a peer that is connected answers in it several times, and a
-// lost request or reply does not by itself end the leadership. The caller
-// must hold n.mu and the node must be the leader.
+// lost request or reply does not by itself end the leadership. The check runs
+// only at heartbeat ticks, so a leader steps down between an election timeout
+// and one heartbeat interval more after the last reply it needed. Replies
+// are stamped when their handler gets n.mu, so a leader that is paused or
+// holds n.mu for an election timeout can find them not yet recorded (D041).
+// The caller must hold n.mu and the node must be the leader.
 func (n *Node) hearsFromQuorum() bool {
 	now := n.clock.Now()
 	heard := 1
@@ -55,8 +58,10 @@ func (n *Node) hearsFromQuorum() bool {
 // its term (D040). The caller must hold n.mu and the node must be the
 // leader.
 func (n *Node) stepDownWithoutQuorum() {
-	n.logger.Warn("stepping down: no reply from a majority within an election timeout",
-		"term", n.currentTerm, "role", n.role.String(), "election_timeout", n.electionTimeout.String())
+	oldRole := n.role
 	n.becomeFollower()
 	n.leaderID = ""
+	n.logger.Warn("stepping down: no reply from a majority within an election timeout",
+		"term", n.currentTerm, "role", n.role.String(), "old_role", oldRole.String(),
+		"election_timeout", n.electionTimeout.String())
 }

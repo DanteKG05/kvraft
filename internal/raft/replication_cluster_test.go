@@ -228,7 +228,9 @@ func TestClusterLaggingFollowerCatchesUp(t *testing.T) {
 // from the three nodes is lost, so s5 wins with nothing replicated, and in
 // (c) every AppendEntries is lost except those to x, so w's no-op is on w
 // and x only, two of five. The filter stays on when figure8 returns, so w
-// cannot commit anything; the caller lifts it with c.setDrop(nil).
+// cannot commit anything; the caller lifts it with c.setDrop(nil). w and x are
+// stalled (c.stall) as well, since a leader that runs steps down when only one
+// peer answers it.
 //
 // It returns s1's term, s5's ID and w.
 func figure8(t *testing.T, c *cluster) (aTerm int, s5 string, w raft.Status) {
@@ -266,6 +268,12 @@ func figure8(t *testing.T, c *cluster) (aTerm int, s5 string, w raft.Status) {
 	if w.ID != s1.ID && w.ID != s2 {
 		t.Fatalf("leader %s won with a short log", w.ID)
 	}
+	// w hears from x only, which is not a majority, so a w that ran would
+	// step down after an election timeout (D041) and the state of Figure 8
+	// would be gone: stall it, and x with it, so that x, which stops hearing
+	// w, does not start an election either. Both still handle every RPC.
+	c.stall(w.ID)
+	c.stall(x)
 	if got := commands(c.nodes[x].Log()); !slices.Equal(got, []string{"", "a", ""}) {
 		t.Fatalf("%s holds %v, want [\"\" a \"\"]: the test needs \"a\" on three nodes", x, got)
 	}
@@ -376,8 +384,10 @@ func TestClusterFigure8CommitThroughCurrentTerm(t *testing.T) {
 // TestClusterDeposedLeaderEntriesInFlight runs, end to end and with real
 // delays, the interleaving #30 asked for: a leader cut off from the
 // majority proposes entries nobody else gets, while the majority elects a
-// new leader that commits entries of its own. After the heal, one Advance
-// fires both leaders' heartbeat timers, so the deposed leader's requests,
+// new leader that commits entries of its own. The old leader is stalled, as a
+// paused process would be, so that it has not stepped down for lack of
+// replies (D041). After the heal it takes one more proposal and one Advance
+// fires the new leader's heartbeat timer, so the deposed leader's requests,
 // whose Entries are slices of its log, are sent concurrently with the new
 // leader's requests that truncate that log.
 //
@@ -395,6 +405,9 @@ func TestClusterDeposedLeaderEntriesInFlight(t *testing.T) {
 			c.net.SetMaxDelay(2 * time.Millisecond)
 			old := c.electLeader()
 			rest := otherIDs(c.ids, old.ID)
+			// Stalled, the old leader does not notice that nobody answers it
+			// (D041); a leader that ran would be a follower by the heal.
+			c.stall(old.ID)
 			c.net.Partition([]string{old.ID}, rest)
 			for i := 1; i <= 3; i++ {
 				c.propose(old.ID, fmt.Sprintf("old%d", i))
@@ -410,6 +423,12 @@ func TestClusterDeposedLeaderEntriesInFlight(t *testing.T) {
 			}
 
 			c.net.Heal()
+			// The stalled old leader sends no heartbeat, so one more proposal is
+			// what puts its requests, with Entries sliced from its log, in the
+			// air as the new leader's heartbeats arrive.
+			if _, _, ok := c.nodes[old.ID].Propose([]byte("old4")); !ok {
+				t.Fatalf("the old leader refused a proposal: Status = %+v", c.nodes[old.ID].Status())
+			}
 			c.clock.Advance(3 * 50 * time.Millisecond) // several heartbeat intervals at once
 			c.settle()
 			final := c.converge()
@@ -418,7 +437,7 @@ func TestClusterDeposedLeaderEntriesInFlight(t *testing.T) {
 				t.Errorf("final log starts %v, want the two no-ops and the committed [new1 new2]", got)
 			}
 			for _, cmd := range commands(final) {
-				if cmd == "old1" || cmd == "old2" || cmd == "old3" {
+				if cmd == "old1" || cmd == "old2" || cmd == "old3" || cmd == "old4" {
 					t.Errorf("final log %v holds the deposed leader's uncommitted %q", commands(final), cmd)
 				}
 			}

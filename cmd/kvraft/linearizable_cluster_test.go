@@ -353,8 +353,13 @@ func TestClusterHTTPHistoryIsLinearizable(t *testing.T) {
 			// Stage 2: the leader is cut off, and the clients start at once,
 			// before the others have elected a new one. The clock moves only
 			// to fire their election timeouts.
+			// The old leader is stalled, as a paused process would be: one
+			// that ran would step down after an election timeout without
+			// replies (D041), and the probes below need a leader that has
+			// been replaced and does not know it.
 			old := c.leader()
 			rest := otherIDs(c.ids, old)
+			c.clocks[old].Stall()
 			c.net.Partition([]string{old}, rest)
 			cs.begin(1)
 			var next string

@@ -124,6 +124,7 @@ func (n *Node) handleInstallSnapshotReply(peer string, args InstallSnapshotArgs,
 	if n.role != Leader || args.Term != n.currentTerm || reply.Term != n.currentTerm {
 		return
 	}
+	n.noteReply(peer) // a refusal shows the peer is reachable too (checkquorum.go)
 	index := args.Snapshot.LastIncludedIndex
 	if !reply.Success {
 		n.logger.Warn("peer did not install the snapshot",

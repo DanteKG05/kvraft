@@ -56,13 +56,15 @@ func TestClusterHeartbeatsKeepLeader(t *testing.T) {
 	}
 }
 
-// TestClusterPartitionedLeaderIsReplaced covers the acceptance criteria of
-// #5. Cutting the leader off from the rest stops its heartbeats; the
-// majority side times out and elects a new leader in a higher term. The
-// old leader cannot know and stays leader of its old term, which is safe:
-// no two leaders share a term (settle checks this after every timer).
-// When the partition heals, the old leader hears the higher term, from
-// the new leader's heartbeat or from the reply to its own, and steps down.
+// TestClusterPartitionedLeaderIsReplaced is the acceptance test of #5, as
+// changed by CheckQuorum (D041). Cutting the leader off from the rest stops
+// its heartbeats; the majority side times out and elects a new leader in a
+// higher term. The old leader hears nobody, so after an election timeout it
+// steps down by itself: it is a follower of its old term, which it cannot
+// know is over, and no longer names itself as the leader. No two leaders
+// share a term (settle checks this after every timer). When the partition
+// heals, the new leader's heartbeat carries the higher term and the old
+// leader adopts it.
 func TestClusterPartitionedLeaderIsReplaced(t *testing.T) {
 	for _, size := range []int{3, 5} {
 		for seed := range uint64(10) {
@@ -88,23 +90,27 @@ func TestClusterPartitionedLeaderIsReplaced(t *testing.T) {
 					t.Fatalf("new leader %s in term %d, want a term above the old leader's %d",
 						replacement.ID, replacement.Term, old.Term)
 				}
-				if s := c.nodes[old.ID].Status(); s.Role != raft.Leader || s.Term != old.Term {
-					t.Fatalf("cut-off old leader: Status = %+v, want still leader of term %d (it cannot know yet)", s, old.Term)
+				// Its last reply is an election timeout old at the latest by the
+				// time a follower has timed out and won, so it has stepped down;
+				// a timer or two more is only for the one that fires at the same
+				// instant as the follower's.
+				c.fireUntil(5, old.ID+" stepping down for lack of replies", func() bool {
+					return c.nodes[old.ID].Status().Role != raft.Leader
+				})
+				if s := c.nodes[old.ID].Status(); s.Role != raft.Follower || s.Term != old.Term || s.LeaderID != "" {
+					t.Fatalf("cut-off old leader: Status = %+v, want a follower of term %d that knows no leader", s, old.Term)
 				}
 
-				// The next heartbeat round in either direction carries the new
-				// term, so the old leader steps down within one heartbeat
-				// interval.
+				// The next heartbeat round carries the new term to it (it may
+				// learn the term a moment earlier, from the reply to its own
+				// pre-vote, but not who leads it).
 				c.net.Heal()
-				for i := 0; c.nodes[old.ID].Status().Role == raft.Leader; i++ {
-					if i == size+1 {
-						t.Fatalf("old leader %s still leader %d timers after the heal", old.ID, i)
-					}
-					c.fireNext()
-				}
-				s := c.nodes[old.ID].Status()
-				if s.Role != raft.Follower || s.Term != replacement.Term {
-					t.Errorf("old leader after heal: Status = %+v, want follower in term %d", s, replacement.Term)
+				c.fireUntil(size+1, old.ID+" following "+replacement.ID, func() bool {
+					s := c.nodes[old.ID].Status()
+					return s.Term == replacement.Term && s.LeaderID == replacement.ID
+				})
+				if s := c.nodes[old.ID].Status(); s.Role != raft.Follower {
+					t.Errorf("old leader after heal: Status = %+v, want a follower of %s in term %d", s, replacement.ID, replacement.Term)
 				}
 				if l := c.leaders(); len(l) != 1 || l[0].ID != replacement.ID {
 					t.Errorf("leaders after heal = %+v, want only %s", l, replacement.ID)

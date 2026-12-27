@@ -3,7 +3,9 @@ package raft_test
 import (
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/DanteKG05/kvraft/internal/raft"
 )
@@ -136,12 +138,31 @@ func TestClusterFollowerThatCannotHearTheLeader(t *testing.T) {
 	}
 }
 
+// fireFor fires timers until at least d of simulated time has passed since the
+// call, failing the test if that takes more than a thousand.
+func (c *cluster) fireFor(d time.Duration) {
+	c.t.Helper()
+	start := c.clock.Now()
+	for i := 0; c.clock.Now().Sub(start) < d; i++ {
+		if i == 1000 {
+			c.t.Fatalf("1000 timers advanced the clock only %v of %v", c.clock.Now().Sub(start), d)
+		}
+		c.fireNext()
+	}
+}
+
 // TestClusterLeaderWithRepliesCut cuts the direction from each follower to the
 // leader. The leader's requests still arrive, so the followers store what it
-// sends and, hearing its heartbeats, do not campaign; but it never learns that
-// they did, so nothing commits. It stays leader for as long as the cut lasts,
-// since a leader does not check that a majority still answers it, and commits
-// once the replies get through again.
+// sends, but it never learns that they did, so it cannot commit. Before
+// CheckQuorum (D041) it stayed leader for as long as the cut lasted, and its
+// heartbeats kept the followers from campaigning, so nothing committed
+// although they were a majority that could reach one another. Now it steps
+// down after an election timeout, the followers elect a leader among
+// themselves, and that leader commits the entry the old one stored. The old
+// leader is then a node that can send but not receive: it keeps asking for
+// pre-votes, which the followers refuse while they hear their new leader
+// (D040), so the new leader stays in place for as long as the cut lasts. Once
+// the replies get through again the old leader follows it.
 func TestClusterLeaderWithRepliesCut(t *testing.T) {
 	for _, size := range []int{3, 5} {
 		for seed := range uint64(5) {
@@ -156,24 +177,47 @@ func TestClusterLeaderWithRepliesCut(t *testing.T) {
 				}
 
 				stuck := c.propose(leader.ID, "stuck")
-				start := c.clock.Now()
+				if s := c.nodes[leader.ID].Status(); s.CommitIndex != stuck-1 {
+					t.Fatalf("%s: CommitIndex %d right after the proposal, want %d: its replies are cut", leader.ID, s.CommitIndex, stuck-1)
+				}
+				var next raft.Status
+				c.fireUntil(50, "a new leader among "+fmt.Sprint(followers), func() bool {
+					var ok bool
+					next, ok = c.leaderAmong(followers, leader.Term)
+					return ok
+				})
+				// The no-op the new leader appends commits "stuck" before it.
+				c.fireUntil(20, "\"stuck\" committed on every follower", func() bool {
+					for _, id := range followers {
+						if c.nodes[id].Status().CommitIndex <= stuck {
+							return false
+						}
+					}
+					return true
+				})
+				if s := c.nodes[leader.ID].Status(); s.Role != raft.Follower || s.Term != leader.Term || s.LeaderID != "" {
+					t.Errorf("%s: Status = %+v, want a follower of term %d that knows no leader: it steps down and hears no one",
+						leader.ID, s, leader.Term)
+				}
+
+				// The cut lasts: far longer than any follower waits, the new
+				// leader stays and nobody's term moves, although the old leader
+				// keeps asking for votes.
+				asked := c.preVoteCount(leader.ID)
 				// Long enough that a follower hearing nothing would have timed
 				// out many times over.
-				for range 40 {
-					c.fireNext()
+				c.fireFor(10 * c.opts.electionTimeout)
+				if got := c.preVoteCount(leader.ID); got <= asked {
+					t.Errorf("%s asked for no pre-votes while cut off, so the test did not show them refused", leader.ID)
 				}
-				if d := c.clock.Now().Sub(start); d < 10*c.opts.electionTimeout {
-					t.Fatalf("40 timers advanced the clock only %v", d)
-				}
-				for _, id := range c.ids {
+				for _, id := range followers {
 					s := c.nodes[id].Status()
-					if s.Term != leader.Term || s.LeaderID != leader.ID {
-						t.Errorf("%s: Status = %+v, want leader %s still in term %d", id, s, leader.ID, leader.Term)
+					if s.Term != next.Term || s.LeaderID != next.ID || (id == next.ID) != (s.Role == raft.Leader) {
+						t.Errorf("%s: Status = %+v, want %s still leading term %d", id, s, next.ID, next.Term)
 					}
-					if s.LastLogIndex != stuck || s.CommitIndex != stuck-1 {
-						t.Errorf("%s: LastLogIndex %d, CommitIndex %d, want the entry stored at %d and not committed",
-							id, s.LastLogIndex, s.CommitIndex, stuck)
-					}
+				}
+				if s := c.nodes[leader.ID].Status(); s.Role != raft.Follower || s.Term != leader.Term {
+					t.Errorf("%s: Status = %+v, want a follower still in term %d", leader.ID, s, leader.Term)
 				}
 
 				for _, id := range followers {
@@ -183,8 +227,50 @@ func TestClusterLeaderWithRepliesCut(t *testing.T) {
 				if got := commands(final); got[stuck-1] != "stuck" {
 					t.Errorf("final log %q, want \"stuck\" at index %d", got, stuck)
 				}
-				if s := c.nodes[leader.ID].Status(); s.Role != raft.Leader || s.Term != leader.Term {
-					t.Errorf("%s: Status = %+v, want still leader in term %d", leader.ID, s, leader.Term)
+				if l := c.leaders(); len(l) != 1 || l[0].ID != next.ID || l[0].Term != next.Term {
+					t.Errorf("leaders after the heal = %+v, want only %s in term %d", l, next.ID, next.Term)
+				}
+			})
+		}
+	}
+}
+
+// TestClusterLeaderKeepsLeadingWhileAMajorityAnswers shows that CheckQuorum
+// does not depose a leader that has a majority: it needs the replies of a
+// majority, counting itself, not of everyone, and a reply lost now and then
+// does not matter. In one run the replies of as many followers as can be
+// missing are cut for good; in the other, every other AppendEntries to each
+// follower is lost, so each follower answers only every second heartbeat.
+func TestClusterLeaderKeepsLeadingWhileAMajorityAnswers(t *testing.T) {
+	for _, size := range []int{3, 5} {
+		for _, lossy := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d nodes, lossy %v", size, lossy), func(t *testing.T) {
+				c := newCluster(t, size, 1)
+				leader := c.electLeader()
+				followers := otherIDs(c.ids, leader.ID)
+				if lossy {
+					var mu sync.Mutex
+					seen := make(map[string]int)
+					c.setDrop(func(to string, _ raft.AppendEntriesArgs) bool {
+						mu.Lock()
+						defer mu.Unlock()
+						seen[to]++
+						return seen[to]%2 == 0
+					})
+				} else {
+					// The leader and a majority of the followers' answers, less
+					// one: size 3 loses one follower, size 5 two.
+					for _, id := range followers[:len(followers)/2] {
+						c.net.CutLink(id, leader.ID)
+					}
+				}
+
+				c.fireFor(20 * c.opts.electionTimeout)
+				for _, id := range c.ids {
+					s := c.nodes[id].Status()
+					if s.Term != leader.Term || s.LeaderID != leader.ID || (id == leader.ID) != (s.Role == raft.Leader) {
+						t.Errorf("%s: Status = %+v, want %s still leading term %d", id, s, leader.ID, leader.Term)
+					}
 				}
 			})
 		}

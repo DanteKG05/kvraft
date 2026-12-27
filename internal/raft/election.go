@@ -201,6 +201,7 @@ func (n *Node) becomeFollower() {
 	n.nextIndex = nil
 	n.matchIndex = nil
 	n.snapshotSends = nil
+	n.lastReply = nil
 }
 
 // becomeLeader makes the candidate the leader of its current term after it
@@ -234,7 +235,13 @@ func (n *Node) becomeLeader() {
 	n.nextIndex = make(map[string]int, len(n.peers))
 	n.matchIndex = make(map[string]int, len(n.peers))
 	n.snapshotSends = make(map[string]snapshotSend, len(n.peers))
+	n.lastReply = make(map[string]time.Time, len(n.peers))
+	now := n.clock.Now()
 	for _, p := range n.peers {
+		// The votes just counted show that a majority was reachable a moment
+		// ago, so each peer starts with a full election timeout in which to
+		// answer the first heartbeats (checkquorum.go).
+		n.lastReply[p] = now
 		// Set to the no-op's index, so the first AppendEntries to each peer
 		// carries it, after the repair of the peer's log if it needs one.
 		n.nextIndex[p] = next

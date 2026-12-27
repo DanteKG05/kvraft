@@ -206,6 +206,13 @@ type Node struct {
 	// by peer: whether one is outstanding, and when the next may start
 	// (sendsnapshot.go).
 	snapshotSends map[string]snapshotSend
+	// lastReply is, for each peer, when the leader last got a reply from it
+	// in its own term, to either AppendEntries or InstallSnapshot, whether
+	// the peer accepted the request or not. The heartbeat timer steps the
+	// leader down when a majority has not replied for an election timeout
+	// (checkquorum.go). It is nil unless role is Leader; a peer missing from
+	// it has never replied.
+	lastReply map[string]time.Time
 }
 
 // Config holds everything NewNode needs to build a Node. Required fields

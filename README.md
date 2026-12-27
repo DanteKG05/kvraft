@@ -2,7 +2,7 @@
 
 A replicated, fault-tolerant key-value store built on the [Raft consensus algorithm](https://raft.github.io/raft.pdf), written in Go from scratch (no Raft library).
 
-A cluster of 3–5 nodes elects a leader, replicates every write to a majority before acknowledging it, and keeps serving reads and writes as long as a majority of nodes is alive and connected. A network that fails in one direction only can still stall it: a leader whose replies are all lost stays leader and commits nothing ([D032](DECISIONS.md)). A node that hears no leader asks its peers for pre-votes before it raises its term, so a node that is cut off, or that can send but not receive, does not depose a working leader ([D040](DECISIONS.md)).
+A cluster of 3–5 nodes elects a leader, replicates every write to a majority before acknowledging it, and keeps serving reads and writes as long as a majority of nodes is alive and connected. A leader that has heard from no majority for an election timeout steps down, so a network that fails in one direction only, such as one that loses every reply to the leader, ends with the others electing a leader that can commit ([D032](DECISIONS.md), [D041](DECISIONS.md)). A node that hears no leader asks its peers for pre-votes before it raises its term, so a node that is cut off, or that can send but not receive, does not depose a working leader ([D040](DECISIONS.md)).
 
 ## Status
 

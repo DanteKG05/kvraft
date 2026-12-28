@@ -56,7 +56,14 @@ const (
 	// faulty by then, so it can only mean a node refuses or hangs on a healthy
 	// cluster. giveUp and finishRead check that.
 	finalClient = "final"
+	// finalKey is the key of the write the schedules end with, after the
+	// clients' keys.
+	finalKey = "final"
 )
+
+// faultClient returns the name of logical client i, from 0, which is also its
+// client ID (D020).
+func faultClient(i int) string { return fmt.Sprintf("c%d", 1+i) }
 
 // faultKeys are the keys the clients use. Few keys, so that operations meet.
 var faultKeys = []string{"a", "b"}
@@ -126,7 +133,10 @@ type clientOp struct {
 	// in the client's ID and the request's ID (D020). attempts is how many
 	// attempts a node has accepted, and stalled says that the latest one has
 	// waited too long, or lost its node, and the client will send the request
-	// again at the start of the next step if it has attempts left.
+	// again at the start of the next step if it has attempts left. A write
+	// goes: sent, then stalled, then sent again (stalled false, one more
+	// attempt), until it is answered or has no attempt left and is given up.
+	// Only the latest attempt is waited for.
 	cmd      []byte
 	attempts int
 	stalled  bool
@@ -203,7 +213,7 @@ func (r *faultRun) busy(client string) bool {
 func (r *faultRun) clientWrite(stats *faultStats) {
 	c := r.c
 	c.t.Helper()
-	client := fmt.Sprintf("c%d", 1+r.rng.IntN(faultClients))
+	client := faultClient(r.rng.IntN(faultClients))
 	key := faultKeys[r.rng.IntN(len(faultKeys))]
 	via := r.clientVia(client)
 	del := r.rng.IntN(4) == 0
@@ -249,7 +259,7 @@ func (r *faultRun) clientWrite(stats *faultStats) {
 // step, so that the sequence of draws stays the seed's alone (D033).
 func (r *faultRun) drawRetryNodes() {
 	for i := range faultClients {
-		r.retryVia[fmt.Sprintf("c%d", 1+i)] = r.c.ids[r.rng.IntN(len(r.c.ids))]
+		r.retryVia[faultClient(i)] = r.c.ids[r.rng.IntN(len(r.c.ids))]
 	}
 }
 
@@ -291,7 +301,7 @@ func (r *faultRun) retryStalled(stats *faultStats) {
 func (r *faultRun) clientRead(stats *faultStats) {
 	c := r.c
 	c.t.Helper()
-	client := fmt.Sprintf("c%d", 1+r.rng.IntN(faultClients))
+	client := faultClient(r.rng.IntN(faultClients))
 	key := faultKeys[r.rng.IntN(len(faultKeys))]
 	via := r.clientVia(client)
 	op := linearize.Op{Client: client, Key: key, Kind: linearize.Get}

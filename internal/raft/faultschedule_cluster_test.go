@@ -26,8 +26,10 @@ const (
 	// faultSeeds is how many seeds each configuration of the schedule test
 	// runs. A seed that fails gives the step list to rebuild the situation
 	// from; with loss or duplication on it may need -count to fail again
-	// (D033).
-	faultSeeds = 20
+	// (D033). Adding draws to a step, as D042 did, changes every seed's
+	// schedule, so a seed noted in an earlier issue or PR no longer reproduces
+	// its failure.
+	faultSeeds = 30
 	// faultSteps is how many steps each schedule has before the cluster is
 	// healed and checked for convergence.
 	faultSteps = 60
@@ -98,7 +100,8 @@ type faultStats struct {
 	writesReturned, readsReturned, lost int
 	// retries counts the attempts after the first that a node accepted;
 	// duplicated counts the requests that reached the log twice or more and
-	// were committed in more than one entry, which the store applies once.
+	// were committed in more than one entry, which the store applies once. It
+	// is added to once, at the end of the run.
 	retries, duplicated int
 }
 
@@ -245,37 +248,26 @@ func (r *faultRun) recoverNode(id string, stats *faultStats) {
 	c.recover(id)
 }
 
-// checkStoreAgainstLog replays the entries that every node applied through a
-// model of the store with its session table (D020) and fails the test if the
-// leader's store holds anything else under a key the clients or the final write
-// used. It returns how many requests the log holds in more than one entry:
-// retries that reached the log twice, which the model, like the store, applies
-// once.
-//
-// The history check cannot see a request applied twice: both entries come
-// after the request's call and before the answer to its last attempt, so a
-// second application looks like a write that took effect later, which the
-// check allows. The model sees it, as a key that holds an earlier value than
-// the writes the store was given since.
-func (r *faultRun) checkStoreAgainstLog(leader string, applied []appliedEntry) int {
-	c := r.c
-	c.t.Helper()
+// replayApplied runs the entries a node applied through a plain map with its
+// own table of client sessions, and returns the map and how many requests the
+// entries hold more than once. A request whose ID is not higher than the last
+// one taken for its client is skipped. Keep this in step with Store.Apply
+// (D020): it exists to be a second statement of that rule.
+func replayApplied(applied []appliedEntry) (want map[string]string, twice int, err error) {
 	type request struct {
 		client string
 		id     uint64
 	}
-	var (
-		want     = make(map[string]string)
-		sessions = make(map[string]uint64)
-		entries  = make(map[request]int)
-	)
+	want = make(map[string]string)
+	sessions := make(map[string]uint64)
+	entries := make(map[request]int)
 	for _, e := range applied {
 		if e.cmd == "" {
 			continue // a no-op
 		}
 		cmd, err := store.DecodeCommand([]byte(e.cmd))
 		if err != nil {
-			c.t.Fatalf("entry %d, which the clients or the test proposed, does not decode: %v", e.index, err)
+			return nil, 0, fmt.Errorf("entry %d does not decode: %w", e.index, err)
 		}
 		if cmd.ClientID != "" {
 			entries[request{cmd.ClientID, cmd.RequestID}]++
@@ -291,18 +283,40 @@ func (r *faultRun) checkStoreAgainstLog(leader string, applied []appliedEntry) i
 			delete(want, cmd.Key)
 		}
 	}
-	for _, key := range append(slices.Clone(faultKeys), "final") {
+	for _, n := range entries {
+		if n > 1 {
+			twice++
+		}
+	}
+	return want, twice, nil
+}
+
+// checkStoreAgainstLog replays the leader's applied log through replayApplied
+// and fails the test if the leader's store holds anything else under a key the
+// clients or the final write used. It returns how many requests the log holds
+// in more than one entry: retries that reached the log twice, which the model,
+// like the store, applies once.
+//
+// The history check cannot see a request applied twice: both entries come
+// after the request's call and before the answer to its last attempt, so a
+// second application looks like a write that took effect later, which the
+// check allows. The model sees it, as a key that holds an earlier value than
+// the writes the store was given since. It was shown to fail only with the
+// change described in D042 (the session test of Store.Apply skipped); the
+// deterministic cases of TestReplayAppliedMatchesStore cover the rule itself.
+func (r *faultRun) checkStoreAgainstLog(leader string, applied []appliedEntry) int {
+	c := r.c
+	c.t.Helper()
+	want, twice, err := replayApplied(applied)
+	if err != nil {
+		c.t.Fatalf("%s: %v", leader, err)
+	}
+	for _, key := range append(slices.Clone(faultKeys), finalKey) {
 		got, err := r.stores[leader].Get(key)
 		w, wantFound := want[key]
 		if gotFound := err == nil; gotFound != wantFound || got != w {
 			c.t.Errorf("%s's store holds %q (found %v) under %q, but the entries it applied leave %q (found %v), applying each request once",
 				leader, got, gotFound, key, w, wantFound)
-		}
-	}
-	twice := 0
-	for _, n := range entries {
-		if n > 1 {
-			twice++
 		}
 	}
 	return twice
@@ -366,7 +380,7 @@ func runFaultSchedule(t *testing.T, size int, seed uint64, open func(*testing.T)
 	r.note("fire timers until one leader is followed by every node")
 	leader := c.currentLeader()
 	r.note("final write through %s (term %d)", leader.ID, leader.Term)
-	c.propose(leader.ID, string(store.EncodePut("final", "final")))
+	c.propose(leader.ID, string(store.EncodePut(finalKey, finalKey)))
 	checkSameState(c, r.logs, c.nodes[leader.ID].Status())
 	want := r.stores[leader.ID].Snapshot()
 	for _, id := range c.ids {
@@ -379,7 +393,7 @@ func runFaultSchedule(t *testing.T, size int, seed uint64, open func(*testing.T)
 	// committed is what every node applied at that index, including the
 	// entries that nodes have since discarded behind a snapshot.
 	applied := r.logs[leader.ID].get()
-	stats.duplicated = r.checkStoreAgainstLog(leader.ID, applied)
+	stats.duplicated += r.checkStoreAgainstLog(leader.ID, applied)
 	for index, e := range c.committed {
 		if index > len(applied) {
 			t.Errorf("index %d was committed as %q, but only %d entries were applied", index, e.Command, len(applied))
@@ -448,7 +462,7 @@ func TestClusterSurvivesRandomFaultSchedules(t *testing.T) {
 					{"partitions", total.partitions}, {"cuts", total.cuts},
 				} {
 					if f.n == 0 {
-						t.Errorf("the %d schedules took no %s between them: %+v", faultSeeds, f.name, total)
+						t.Errorf("the %d schedules took no %s between them: %+v (a floor on what the schedules cover: if only the retries or the requests in two entries are short, raise faultSeeds, see D042)", faultSeeds, f.name, total)
 					}
 				}
 				// The point of keeping a node down: the others compact their logs

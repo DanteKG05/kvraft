@@ -28,6 +28,13 @@ import (
 // leader it names. The steps of a schedule are instants and nothing in them
 // waits, so an operation is started in one step and looked at again after
 // every later step, until it has an answer or the client gives up.
+//
+// A write carries its client's ID and a request ID (store.EncodeRequest,
+// D020), and a client whose write has waited too long sends it again, with the
+// same two IDs, to whichever node it reaches next (#128, D042). The retry
+// may therefore reach the log while the first attempt is still in another log,
+// and both entries may commit; the store applies the request once. The history
+// still holds one operation per request, from the first attempt's call.
 
 const (
 	// faultClients is how many logical clients the schedules have. Each has at
@@ -38,6 +45,11 @@ const (
 	// gives up, as the HTTP API's commit timeout makes a client do (a 504). The
 	// operation's outcome is then unknown.
 	faultOpTimeout = 10
+	// faultAttempts is how many times a client sends one write, the first
+	// attempt included, before it gives the request up for good (D042). Each
+	// attempt waits faultOpTimeout steps, so a request can keep its client busy
+	// for faultAttempts*faultOpTimeout steps of a schedule's faultSteps.
+	faultAttempts = 3
 	// finalClient names the reads made once the cluster is healed and
 	// converged; they are not drawn by the schedule. A final read that is dropped
 	// or not served is a failure of the test, not an outcome to record: nothing is
@@ -104,10 +116,20 @@ type clientOp struct {
 	id   string
 	node *raft.Node
 	// index and term identify the entry of a write; of a read, index is the
-	// entry its barrier added to the node's log.
+	// entry its barrier added to the node's log. Of a write that has been
+	// retried they identify the entry of the latest attempt, the one the client
+	// is waiting for; id and node are that attempt's node.
 	index, term int
-	// step is the step the client sent the request in.
+	// step is the step the client sent the request, or its latest attempt, in.
 	step int
+	// cmd is what every attempt of a write proposes: the put or delete wrapped
+	// in the client's ID and the request's ID (D020). attempts is how many
+	// attempts a node has accepted, and stalled says that the latest one has
+	// waited too long, or lost its node, and the client will send the request
+	// again at the start of the next step if it has attempts left.
+	cmd      []byte
+	attempts int
+	stalled  bool
 	// done and cancel belong to a read: ReadBarrier's result, and the way to
 	// end it.
 	done   <-chan error
@@ -194,6 +216,11 @@ func (r *faultRun) clientWrite(stats *faultStats) {
 		op.Kind, op.Input = linearize.Put, fmt.Sprintf("v%d", r.writes)
 		cmd = store.EncodePut(key, op.Input)
 	}
+	// A client numbers its requests 1, 2, 3, ...: the next number is used up
+	// only once a node has accepted the request, since a request that no log
+	// has seen cannot be replayed by a late copy (D020).
+	request := r.requests[client] + 1
+	cmd = store.EncodeRequest(client, request, cmd)
 	id := r.target(via)
 	switch {
 	case r.busy(client):
@@ -211,9 +238,52 @@ func (r *faultRun) clientWrite(stats *faultStats) {
 		r.note("%v via %s: %s does not lead, so nothing was proposed", op, via, id)
 		return
 	}
-	r.note("%v via %s: proposed by %s as entry %d of term %d", op, via, id, index, term)
+	r.requests[client] = request
+	r.note("%v via %s: request %d proposed by %s as entry %d of term %d", op, via, request, id, index, term)
 	stats.writes++
-	r.ops = append(r.ops, &clientOp{op: op, id: id, node: node, index: index, term: term, step: r.stepNo})
+	r.ops = append(r.ops, &clientOp{op: op, id: id, node: node, index: index, term: term, step: r.stepNo, cmd: cmd, attempts: 1})
+}
+
+// drawRetryNodes draws, for every client, the node a retry sent in this step
+// would start at, whether or not any client retries: the draws belong to the
+// step, so that the sequence of draws stays the seed's alone (D033).
+func (r *faultRun) drawRetryNodes() {
+	for i := range faultClients {
+		r.retryVia[fmt.Sprintf("c%d", 1+i)] = r.c.ids[r.rng.IntN(len(r.c.ids))]
+	}
+}
+
+// retryStalled sends again, in the step that starts, every write whose latest
+// attempt has stalled and has attempts left. The retry goes where a request
+// sent from the node drawn for the client goes (target); if no node names a
+// leader, or the node refuses, the write stays stalled and is tried again
+// at the start of the next step. It runs before the step's own action so that
+// the RPCs a Propose starts are settled by the step's end (see startRead).
+func (r *faultRun) retryStalled(stats *faultStats) {
+	c := r.c
+	c.t.Helper()
+	for _, p := range r.ops {
+		if !p.stalled {
+			continue
+		}
+		via := r.retryVia[p.op.Client]
+		id := r.target(via)
+		if id == "" {
+			r.note("%v: retry via %s: no node names a leader", p.op, via)
+			continue
+		}
+		node := c.nodes[id]
+		index, term, ok := node.Propose(p.cmd)
+		if !ok {
+			r.note("%v: retry via %s: %s does not lead, so nothing was proposed", p.op, via, id)
+			continue
+		}
+		p.attempts++
+		r.lastNode[p.op.Client] = id
+		p.id, p.node, p.index, p.term, p.step, p.stalled = id, node, index, term, r.stepNo, false
+		stats.retries++
+		r.note("%v: retry %d via %s: proposed by %s as entry %d of term %d", p.op, p.attempts, via, id, index, term)
+	}
 }
 
 // clientRead is a step: a client reads a key through a node, with a read
@@ -305,11 +375,14 @@ func (r *faultRun) pollOps(stats *faultStats) {
 //   - A write whose entry applied on the node it was sent to returned, with
 //     the time it was noticed, which is not before it happened: a later Return
 //     only makes the operation overlap more others.
-//   - A write whose entry was replaced by another leader's certainly changed
-//     nothing, and is left out.
-//   - A write whose node crashed, or that has waited too long, or whose entry
-//     a snapshot covered before the node could say which it was, may have
-//     taken effect at any time after its call: NoReturn.
+//   - A write sent once whose entry was replaced by another leader's certainly
+//     changed nothing, and is left out. One that was sent again may have
+//     taken effect through an earlier attempt, so it is NoReturn.
+//   - A write whose node crashed, or that has waited too long, with no attempt
+//     left, or whose entry a snapshot covered before the node could say which
+//     it was, may have taken effect at any time after its call: NoReturn. A
+//     write that has attempts left is not given up but marked stalled, and is
+//     sent again (retryStalled).
 //   - A read that was served returned the value it read; any other read is left
 //     out, because a read that returned nothing constrains nothing.
 func (r *faultRun) resolve(p *clientOp, final bool, stats *faultStats) bool {
@@ -317,6 +390,9 @@ func (r *faultRun) resolve(p *clientOp, final bool, stats *faultStats) bool {
 	c.t.Helper()
 	gone := c.down[p.id] || c.nodes[p.id] != p.node
 	switch {
+	case gone && !final && p.retryable():
+		p.stalled = true
+		return false
 	case gone:
 		r.giveUp(p, "its node crashed", stats)
 	case p.node.Status().CommitIndex >= p.index:
@@ -327,12 +403,21 @@ func (r *faultRun) resolve(p *clientOp, final bool, stats *faultStats) bool {
 		} else {
 			r.finishWrite(p, stats)
 		}
+	case !final && r.stepNo-p.step >= faultOpTimeout && p.retryable():
+		p.stalled = true
+		return false
 	case final || r.stepNo-p.step >= faultOpTimeout:
 		r.giveUp(p, "no answer in time", stats)
 	default:
 		return false
 	}
 	return true
+}
+
+// retryable reports whether p is a write that may still be sent again: a read
+// is never retried, and a write is sent at most faultAttempts times.
+func (p *clientOp) retryable() bool {
+	return p.op.Kind != linearize.Get && p.attempts < faultAttempts
 }
 
 // giveUp ends p with no answer: a write whose outcome is unknown is recorded
@@ -364,8 +449,15 @@ func (r *faultRun) finishWrite(p *clientOp, stats *faultStats) {
 		r.history = append(r.history, p.op)
 		stats.writesReturned++
 		r.note("%v: returned", p.op)
-	case errors.Is(err, raft.ErrEntryReplaced):
+	case errors.Is(err, raft.ErrEntryReplaced) && p.attempts == 1:
 		r.note("%v: its entry was replaced, left out", p.op)
+	case errors.Is(err, raft.ErrEntryReplaced):
+		// The entry of the latest attempt is gone, but an earlier attempt's may
+		// still commit and apply, so the request may have taken effect.
+		p.op.Return = linearize.NoReturn
+		r.history = append(r.history, p.op)
+		stats.lost++
+		r.note("%v: unknown, the entry of attempt %d was replaced and an earlier one may not have been", p.op, p.attempts)
 	case errors.Is(err, raft.ErrEntryCompacted):
 		p.op.Return = linearize.NoReturn
 		r.history = append(r.history, p.op)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 
@@ -59,6 +60,11 @@ type faultRun struct {
 	history []linearize.Op
 	// lastNode is the node each client's last request reached.
 	lastNode map[string]string
+	// requests is the ID of the last request each client had a node accept
+	// (D020); retryVia the node a retry of each client would start at in the
+	// step in progress (drawRetryNodes).
+	requests map[string]uint64
+	retryVia map[string]string
 	// lastIndexAtCrash is the index of the last entry in the log of each node
 	// that is crashed, read from the stopped node's stored log after the crash:
 	// what the node will recover with. Recovery removes the entry.
@@ -90,6 +96,10 @@ type faultStats struct {
 	// a client got an answer to; lost counts the writes in it that it did not
 	// (NoReturn).
 	writesReturned, readsReturned, lost int
+	// retries counts the attempts after the first that a node accepted;
+	// duplicated counts the requests that reached the log twice or more and
+	// were committed in more than one entry, which the store applies once.
+	retries, duplicated int
 }
 
 func (s *faultStats) add(o faultStats) {
@@ -98,6 +108,8 @@ func (s *faultStats) add(o faultStats) {
 	s.writesReturned += o.writesReturned
 	s.readsReturned += o.readsReturned
 	s.lost += o.lost
+	s.retries += o.retries
+	s.duplicated += o.duplicated
 	s.restarts += o.restarts
 	s.crashes += o.crashes
 	s.recoveries += o.recoveries
@@ -125,6 +137,8 @@ func (r *faultRun) step(stats *faultStats) {
 	c := r.c
 	c.t.Helper()
 	r.stepNo++
+	r.drawRetryNodes()
+	r.retryStalled(stats)
 	switch k := r.rng.IntN(31); {
 	case k < 9: // a client writes
 		r.clientWrite(stats)
@@ -231,6 +245,69 @@ func (r *faultRun) recoverNode(id string, stats *faultStats) {
 	c.recover(id)
 }
 
+// checkStoreAgainstLog replays the entries that every node applied through a
+// model of the store with its session table (D020) and fails the test if the
+// leader's store holds anything else under a key the clients or the final write
+// used. It returns how many requests the log holds in more than one entry:
+// retries that reached the log twice, which the model, like the store, applies
+// once.
+//
+// The history check cannot see a request applied twice: both entries come
+// after the request's call and before the answer to its last attempt, so a
+// second application looks like a write that took effect later, which the
+// check allows. The model sees it, as a key that holds an earlier value than
+// the writes the store was given since.
+func (r *faultRun) checkStoreAgainstLog(leader string, applied []appliedEntry) int {
+	c := r.c
+	c.t.Helper()
+	type request struct {
+		client string
+		id     uint64
+	}
+	var (
+		want     = make(map[string]string)
+		sessions = make(map[string]uint64)
+		entries  = make(map[request]int)
+	)
+	for _, e := range applied {
+		if e.cmd == "" {
+			continue // a no-op
+		}
+		cmd, err := store.DecodeCommand([]byte(e.cmd))
+		if err != nil {
+			c.t.Fatalf("entry %d, which the clients or the test proposed, does not decode: %v", e.index, err)
+		}
+		if cmd.ClientID != "" {
+			entries[request{cmd.ClientID, cmd.RequestID}]++
+			if last, ok := sessions[cmd.ClientID]; ok && cmd.RequestID <= last {
+				continue
+			}
+			sessions[cmd.ClientID] = cmd.RequestID
+		}
+		switch cmd.Op {
+		case store.OpPut:
+			want[cmd.Key] = cmd.Value
+		case store.OpDelete:
+			delete(want, cmd.Key)
+		}
+	}
+	for _, key := range append(slices.Clone(faultKeys), "final") {
+		got, err := r.stores[leader].Get(key)
+		w, wantFound := want[key]
+		if gotFound := err == nil; gotFound != wantFound || got != w {
+			c.t.Errorf("%s's store holds %q (found %v) under %q, but the entries it applied leave %q (found %v), applying each request once",
+				leader, got, gotFound, key, w, wantFound)
+		}
+	}
+	twice := 0
+	for _, n := range entries {
+		if n > 1 {
+			twice++
+		}
+	}
+	return twice
+}
+
 // note records the step being taken.
 func (r *faultRun) note(format string, args ...any) {
 	r.steps = append(r.steps, fmt.Sprintf("%d: ", len(r.steps)+1)+fmt.Sprintf(format, args...))
@@ -247,6 +324,8 @@ func runFaultSchedule(t *testing.T, size int, seed uint64, open func(*testing.T)
 		logs:             make(map[string]*appliedLog),
 		stores:           make(map[string]*store.Store),
 		lastNode:         make(map[string]string),
+		requests:         make(map[string]uint64),
+		retryVia:         make(map[string]string),
 		lastIndexAtCrash: make(map[string]int),
 		rng:              rand.New(rand.NewPCG(seed, 0x6661756c74)), // "fault"
 	}
@@ -300,6 +379,7 @@ func runFaultSchedule(t *testing.T, size int, seed uint64, open func(*testing.T)
 	// committed is what every node applied at that index, including the
 	// entries that nodes have since discarded behind a snapshot.
 	applied := r.logs[leader.ID].get()
+	stats.duplicated = r.checkStoreAgainstLog(leader.ID, applied)
 	for index, e := range c.committed {
 		if index > len(applied) {
 			t.Errorf("index %d was committed as %q, but only %d entries were applied", index, e.Command, len(applied))
@@ -361,6 +441,8 @@ func TestClusterSurvivesRandomFaultSchedules(t *testing.T) {
 					{"writes that returned", total.writesReturned},
 					{"reads that returned", total.readsReturned},
 					{"writes whose outcome stayed unknown", total.lost},
+					{"retries of a write", total.retries},
+					{"requests committed in two entries", total.duplicated},
 					{"restarts", total.restarts},
 					{"crashes", total.crashes}, {"recoveries", total.recoveries},
 					{"partitions", total.partitions}, {"cuts", total.cuts},

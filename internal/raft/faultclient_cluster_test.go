@@ -334,7 +334,10 @@ func (r *faultRun) clientRead(stats *faultStats) {
 // This is cluster.startBarrier (read_cluster_test.go) with two differences
 // that a shared helper would have to carry: a node that refuses is a result
 // here, not a failure, and the caller needs the index of the entry. Change the
-// polling of one and look at the other.
+// polling of one and look at the other. startBarrier never looks at the
+// result before the entry is in the log, so it does not have the race that
+// the second Status call below closes: a barrier that finished between two
+// polls just ends its loop one poll earlier.
 func (r *faultRun) startRead(op linearize.Op, id string) bool {
 	c := r.c
 	c.t.Helper()
@@ -351,11 +354,21 @@ func (r *faultRun) startRead(op linearize.Op, id string) bool {
 		}
 		select {
 		case err := <-done:
-			cancel()
-			if !errors.Is(err, raft.ErrNotLeader) {
-				c.t.Fatalf("%s: ReadBarrier returned %v without adding an entry", id, err)
+			if errors.Is(err, raft.ErrNotLeader) {
+				cancel()
+				return false
 			}
-			return false
+			// The barrier may have proposed its entry, committed it and been
+			// answered between the Status call above and this receive (the
+			// network delivers synchronously, so one poll can be enough). The
+			// entry went into the log before the result was sent, so look again.
+			if s := node.Status(); s.LastLogIndex > before {
+				done <- err // the channel is buffered and empty again: finishRead reads the result
+				r.ops = append(r.ops, &clientOp{op: op, id: id, node: node, index: s.LastLogIndex, step: r.stepNo, done: done, cancel: cancel})
+				return true
+			}
+			cancel()
+			c.t.Fatalf("%s: ReadBarrier returned %v without adding an entry", id, err)
 		default:
 		}
 		if time.Now().After(deadline) {

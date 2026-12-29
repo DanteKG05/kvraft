@@ -348,32 +348,36 @@ func (r *faultRun) startRead(op linearize.Op, id string) bool {
 	op.Call = r.tick()
 	go func() { done <- node.ReadBarrier(ctx) }()
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) { // only the poll interval
-		if s := node.Status(); s.LastLogIndex > before {
-			r.ops = append(r.ops, &clientOp{op: op, id: id, node: node, index: s.LastLogIndex, step: r.stepNo, done: done, cancel: cancel})
-			return true
-		}
-		select {
-		case err := <-done:
-			if errors.Is(err, raft.ErrNotLeader) {
-				cancel()
-				return false
+		s := node.Status()
+		if s.LastLogIndex <= before {
+			select {
+			case err := <-done:
+				if errors.Is(err, raft.ErrNotLeader) {
+					cancel()
+					return false
+				}
+				// The barrier may have proposed its entry, committed it and been
+				// answered between the Status call above and this receive (the
+				// network delivers synchronously, so one poll can be enough). The
+				// entry went into the log before the result was sent, so look again.
+				if s = node.Status(); s.LastLogIndex <= before {
+					cancel()
+					c.t.Fatalf("%s: ReadBarrier returned %v without adding an entry", id, err)
+					return false // not reached: Fatalf ends the test
+				}
+				// Hand the result back for finishRead. The send cannot block: the
+				// sender goroutine has returned, nothing else reads done until
+				// finishRead, and the receive above emptied its one slot.
+				done <- err
+			default:
+				if time.Now().After(deadline) {
+					c.t.Fatalf("%s: ReadBarrier neither refused nor added an entry to the log", id)
+				}
+				continue
 			}
-			// The barrier may have proposed its entry, committed it and been
-			// answered between the Status call above and this receive (the
-			// network delivers synchronously, so one poll can be enough). The
-			// entry went into the log before the result was sent, so look again.
-			if s := node.Status(); s.LastLogIndex > before {
-				done <- err // the channel is buffered and empty again: finishRead reads the result
-				r.ops = append(r.ops, &clientOp{op: op, id: id, node: node, index: s.LastLogIndex, step: r.stepNo, done: done, cancel: cancel})
-				return true
-			}
-			cancel()
-			c.t.Fatalf("%s: ReadBarrier returned %v without adding an entry", id, err)
-		default:
 		}
-		if time.Now().After(deadline) {
-			c.t.Fatalf("%s: ReadBarrier neither refused nor added an entry to the log", id)
-		}
+		r.ops = append(r.ops, &clientOp{op: op, id: id, node: node, index: s.LastLogIndex, step: r.stepNo, done: done, cancel: cancel})
+		return true
 	}
 }
 

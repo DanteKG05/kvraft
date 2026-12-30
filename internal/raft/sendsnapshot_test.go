@@ -135,15 +135,20 @@ func TestLeaderSendsItsSnapshotToAPeerBehindTheBase(t *testing.T) {
 	if s := n.leaderStateForTest(); s.match["n3"] != 8 || s.next["n3"] != 9 {
 		t.Errorf("(matchIndex, nextIndex) of n3 = (%d, %d), want (8, 9)", s.match["n3"], s.next["n3"])
 	}
-	// n3 was sent a heartbeat after the base (3), then the entries after the
-	// snapshot (PrevLogIndex 6), and nothing that needed the discarded ones.
+	// n3 was sent a heartbeat after the base (3), then the entries after what
+	// it holds, and nothing that needed the discarded ones. The entries follow
+	// the snapshot (PrevLogIndex 6) when its reply is processed first. If the
+	// heartbeat's reply is, they follow the heartbeat instead (PrevLogIndex 3,
+	// D043): n3 had installed the snapshot by then, so it matched at 3, and
+	// the leader sends from there without waiting for the snapshot's reply.
 	var prev []int
 	for _, a := range tr.appendEntriesSent()[appendsBefore:] {
 		prev = append(prev, a.PrevLogIndex)
 	}
 	slices.Sort(prev)
-	if want := []int{3, 6, 8}; !slices.Equal(prev, want) {
-		t.Errorf("the requests after the heartbeat had PrevLogIndex %v, want %v (n2's heartbeat, the probe, the follow-up)", prev, want)
+	// 8 is n2's heartbeat.
+	if !slices.Equal(prev, []int{3, 6, 8}) && !slices.Equal(prev, []int{3, 3, 8}) {
+		t.Errorf("the requests after the heartbeat had PrevLogIndex %v, want [3 6 8] or [3 3 8] (the probe, the follow-up, n2's heartbeat)", prev)
 	}
 
 	// Caught up, n3 is not sent another snapshot.
@@ -196,6 +201,9 @@ func TestLeaderSendsOneSnapshotAtATime(t *testing.T) {
 		// recorded it by the next tick, an election timeout later, steps down
 		// instead of sending the heartbeat this test counts (D041).
 		waitForReply(t, n, "n2")
+		// n3 has one AppendEntries outstanding at a time (D043), so the
+		// next heartbeat to it goes out only once the last has been answered.
+		waitForReply(t, n, "n3")
 		clock.AdvanceToNext() // more heartbeats while it is outstanding
 	}
 	// Each heartbeat to n3 is a request after the base with no entries.
@@ -273,6 +281,40 @@ func TestPeerWithinTheKeptEntriesIsNotSentASnapshot(t *testing.T) {
 	}
 }
 
+// TestSnapshotIsSentWhileAHeartbeatIsOutstanding: a peer behind the base is
+// sent the snapshot even though an AppendEntries to it is outstanding (D043).
+// That request can hang for an election timeout, and the snapshot has its own
+// limit (D030), so it must not wait behind it. The outstanding request also
+// means no second AppendEntries goes out.
+func TestSnapshotIsSentWhileAHeartbeatIsOutstanding(t *testing.T) {
+	tr := &scriptedTransport{}
+	var peer lagger // n2 holds nothing
+	tr.installSnapshot = peer.installSnapshot
+	cfg := validConfig()
+	cfg.Transport = tr
+	n, p := newNodeWithBase(t, cfg, baseLog{base: 5, baseTerm: 2, terms: []int{3, 3, 3}, commit: 6, term: 3})
+	if err := p.SaveSnapshot(Snapshot{LastIncludedIndex: 5, LastIncludedTerm: 2, Data: []byte("state")}); err != nil {
+		t.Fatal(err)
+	}
+	n.mu.Lock()
+	n.role = Leader
+	n.leaderCtx = context.Background()
+	n.nextIndex = map[string]int{"n2": 1, "n3": 9}
+	n.matchIndex = map[string]int{"n2": 0, "n3": 0}
+	n.snapshotSends = map[string]snapshotSend{}
+	n.appendInFlight = map[string]bool{"n2": true}
+	n.sendAppendEntriesTo("n2")
+	n.mu.Unlock()
+	n.WaitForRPCs()
+
+	if sent := tr.snapshotsSent(); len(sent) != 1 || sent[0].Snapshot.LastIncludedIndex != 5 {
+		t.Errorf("sent %+v, want the snapshot at 5", sent)
+	}
+	if sent := tr.appendEntriesSent(); len(sent) != 0 {
+		t.Errorf("sent %+v, want no AppendEntries while one is outstanding", sent)
+	}
+}
+
 // TestLeaderWithAReplacedLogSendsItsSnapshotAtTheBase covers a leader whose
 // log was replaced by a received snapshot (D028, D029): its base is the
 // snapshot's last entry, and a peer that lacks entries at or before it is
@@ -293,6 +335,7 @@ func TestLeaderWithAReplacedLogSendsItsSnapshotAtTheBase(t *testing.T) {
 	n.nextIndex = map[string]int{"n2": 1, "n3": 9}
 	n.matchIndex = map[string]int{"n2": 0, "n3": 0}
 	n.snapshotSends = map[string]snapshotSend{}
+	n.appendInFlight = map[string]bool{}
 	n.sendAppendEntriesTo("n2")
 	n.mu.Unlock()
 	n.WaitForRPCs()
@@ -385,6 +428,7 @@ func testNoSnapshotToSend(t *testing.T, saved int) {
 	n.nextIndex = map[string]int{"n2": 2, "n3": 9}
 	n.matchIndex = map[string]int{"n2": 0, "n3": 0}
 	n.snapshotSends = map[string]snapshotSend{}
+	n.appendInFlight = map[string]bool{}
 	n.sendAppendEntriesTo("n2")
 	n.mu.Unlock()
 	n.WaitForRPCs()
@@ -482,6 +526,7 @@ func TestBackOffReachesTheCompactedBase(t *testing.T) {
 	n.nextIndex = map[string]int{"n2": 8, "n3": 9}
 	n.matchIndex = map[string]int{"n2": 0, "n3": 0}
 	n.snapshotSends = map[string]snapshotSend{}
+	n.appendInFlight = map[string]bool{}
 	n.mu.Unlock()
 	// A refusal at 5 puts nextIndex at 5, which needs the snapshot. A second
 	// refusal of the same request, or of the heartbeat after the base that is

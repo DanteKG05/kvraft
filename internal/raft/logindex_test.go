@@ -357,6 +357,7 @@ func TestLeaderRequestsOnLogWithBase(t *testing.T) {
 			n.nextIndex = map[string]int{"n2": tt.next, "n3": 9}
 			n.matchIndex = map[string]int{"n2": 0, "n3": 0}
 			n.snapshotSends = map[string]snapshotSend{}
+			n.appendInFlight = map[string]bool{}
 			n.sendAppendEntriesTo("n2")
 			n.mu.Unlock()
 			n.WaitForRPCs()

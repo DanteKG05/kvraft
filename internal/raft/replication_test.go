@@ -566,8 +566,10 @@ func TestEntriesSentAreCappedSlices(t *testing.T) {
 	n, _ := startLeaderWithLog(t, []string{"n2", "n3"}, tr, 2, 0, 1)
 	for range 3 {
 		n.Propose([]byte("x"))
+		// One request per peer is outstanding at a time (D043): wait for each
+		// failure so that the next proposal sends again.
+		n.WaitForRPCs()
 	}
-	n.WaitForRPCs()
 	mu.Lock()
 	defer mu.Unlock()
 	for i := range caps {

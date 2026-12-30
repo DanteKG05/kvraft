@@ -113,7 +113,7 @@ func TestLeaderStepsDownOnHigherTermInHeartbeatReply(t *testing.T) {
 		t.Errorf("persisted %+v, want term 4 with no vote", got)
 	}
 	n.mu.Lock()
-	if n.nextIndex != nil || n.matchIndex != nil || n.leaderCtx != nil {
+	if n.nextIndex != nil || n.matchIndex != nil || n.appendInFlight != nil || n.leaderCtx != nil {
 		t.Error("deposed leader kept its leader state")
 	}
 	n.mu.Unlock()

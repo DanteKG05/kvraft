@@ -206,6 +206,10 @@ type Node struct {
 	// by peer: whether one is outstanding, and when the next may start
 	// (sendsnapshot.go).
 	snapshotSends map[string]snapshotSend
+	// appendInFlight holds the peers with an AppendEntries outstanding: sent,
+	// and neither answered nor failed yet. The leader keeps at most one per
+	// peer (replication.go, D043).
+	appendInFlight map[string]bool
 	// lastReply is, for each peer, when the leader last got a reply from it
 	// in its own term, to either AppendEntries or InstallSnapshot, whether
 	// the peer accepted the request or not. The heartbeat timer steps the

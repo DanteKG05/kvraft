@@ -10,7 +10,8 @@ import "context"
 //
 // A round is built by sendAppendEntries (replication.go): a peer that is
 // up to date gets an empty request, a heartbeat in the paper's sense, and
-// a peer that is behind gets the entries it is missing (D012).
+// a peer that is behind gets the entries it is missing (D012). A peer that
+// still has a request outstanding gets none (D043).
 
 // startHeartbeats sends the first round of AppendEntries of a new leadership
 // and arms the heartbeat timer. It creates leaderCtx, the parent context of

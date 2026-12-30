@@ -2,6 +2,7 @@ package raft
 
 import (
 	"bytes"
+	"context"
 	"slices"
 )
 
@@ -10,7 +11,8 @@ import (
 // AppendEntries the leader sends carries the entries a peer is missing,
 // and the replies move nextIndex and matchIndex and, through them,
 // commitIndex. The timer that sends a round to every peer is in
-// heartbeat.go. See DECISIONS.md D012.
+// heartbeat.go. At most one AppendEntries to a peer is outstanding, D043. See
+// DECISIONS.md D012.
 
 // Propose appends command to the log if this node is the running leader,
 // and starts replicating it to every peer at once rather than at the next
@@ -61,10 +63,10 @@ func (n *Node) Propose(command []byte) (index, term int, ok bool) {
 	return index, term, true
 }
 
-// sendAppendEntries sends one AppendEntries to every peer. The heartbeat
-// timer calls it every heartbeatInterval and Propose calls it for every
-// new entry. The caller must hold n.mu and the node must be the running
-// leader.
+// sendAppendEntries sends one AppendEntries to every peer that has none
+// outstanding (D043). The heartbeat timer calls it every heartbeatInterval
+// and Propose calls it for every new entry. The caller must hold n.mu and the
+// node must be the running leader.
 func (n *Node) sendAppendEntries() {
 	for _, peer := range n.peers {
 		n.sendAppendEntriesTo(peer)
@@ -76,16 +78,26 @@ func (n *Node) sendAppendEntries() {
 // Leaders: "If last log index >= nextIndex for a follower: send
 // AppendEntries RPC with log entries starting at nextIndex"). A peer that
 // is up to date gets no entries, which makes the request a heartbeat
-// (§5.2). The RPC runs on its own goroutine, counted in n.wg, under
-// leaderCtx, and handleAppendEntriesReply processes the reply. The caller
-// must hold n.mu and the node must be the running leader.
+// (§5.2). The RPC runs on its own goroutine, counted in n.wg, under a
+// context derived from leaderCtx, and handleAppendEntriesReply processes
+// the reply. The caller must hold n.mu and the node must be the running
+// leader.
+//
+// At most one AppendEntries to a peer is outstanding (D043). If one is, this
+// sends nothing: the request would carry the same entries again, and a peer
+// whose RPCs hang would otherwise collect another goroutine every heartbeat
+// interval. Whatever the outstanding request did not cover is sent when its
+// reply is processed (handleAppendEntriesReply). A request that has not been
+// answered after an election timeout is cancelled, so a peer whose RPC never
+// returns is tried again.
 //
 // A peer whose nextIndex is at or below baseIndex needs entries this log has
-// discarded, so it is sent the snapshot instead (§7, sendSnapshotTo). Until
-// the snapshot is in, and so that the peer keeps hearing from this leader
-// meanwhile, the request is a heartbeat after the entry at baseIndex, which
-// the sentinel still describes: a peer that has it answers like any other
-// peer, and one that does not refuses, which leaves nextIndex where it is.
+// discarded, so it is sent the snapshot instead (§7, sendSnapshotTo), which has
+// its own limit. Until the snapshot is in, and so that the peer keeps hearing
+// from this leader meanwhile, the request is a heartbeat after the entry at
+// baseIndex, which the sentinel still describes: a peer that has it answers
+// like any other peer, and one that does not refuses, which leaves nextIndex
+// where it is.
 //
 // Entries is a slice of the leader's own log, not a copy: the transport
 // copies it (see Transport), and the slice stays valid because a leader
@@ -96,10 +108,18 @@ func (n *Node) sendAppendEntries() {
 // (DECISIONS.md D011).
 func (n *Node) sendAppendEntriesTo(peer string) {
 	next := n.nextIndex[peer]
+	if next <= n.baseIndex {
+		// Before the check below on purpose: the snapshot has its own limit
+		// (D030), and a request that hangs for an election timeout must not hold
+		// it up (TestSnapshotIsSentWhileAHeartbeatIsOutstanding).
+		n.sendSnapshotTo(peer)
+	}
+	if n.appendInFlight[peer] {
+		return
+	}
 	prev := next - 1 // the entry the request follows on from
 	var entries []LogEntry
 	if next <= n.baseIndex {
-		n.sendSnapshotTo(peer)
 		prev = n.baseIndex // a heartbeat after the base, not a retry of nextIndex
 	} else {
 		entries = n.entriesFrom(next)
@@ -112,12 +132,18 @@ func (n *Node) sendAppendEntriesTo(peer string) {
 		LeaderCommit: n.commitIndex,
 		Entries:      entries,
 	}
-	ctx := n.leaderCtx
+	ctx, cancel := context.WithCancel(n.leaderCtx)
+	// electionTimeout is the shortest a follower waits, the bound D041's quorum
+	// check uses too, deliberately not a randomized timeout.
+	stopTimeout := n.clock.AfterFunc(n.electionTimeout, cancel)
+	n.appendInFlight[peer] = true
 	n.wg.Add(1)
 	go func() {
 		defer n.wg.Done()
 		// As for RequestVote, the RPC runs without n.mu.
 		reply, err := n.transport.AppendEntries(ctx, peer, args)
+		stopTimeout()
+		cancel()
 		n.handleAppendEntriesReply(peer, args, reply, err)
 	}()
 }
@@ -132,10 +158,11 @@ func (n *Node) sendAppendEntriesTo(peer string) {
 // in a later term), and so is a reply with a lower term, which a follower
 // sends when it could not save the leader's term (HandleAppendEntries).
 //
-// Replies can arrive late and out of order, because every heartbeat and
-// every Propose sends a request without waiting for the previous one. So
-// a success only ever raises matchIndex and nextIndex, and a failure only
-// counts if it answers a request sent at the peer's current nextIndex:
+// With one request outstanding per peer (D043) the replies of one leadership
+// arrive in the order of the requests, but a reply can still be late (after a
+// snapshot moved nextIndex) or from an earlier leadership. So a success only
+// ever raises matchIndex and nextIndex, and a failure only counts if it
+// answers a request sent at the peer's current nextIndex:
 //
 //   - Success: the peer holds the leader's log up to PrevLogIndex +
 //     len(Entries) (D011), which becomes its matchIndex if that is higher,
@@ -148,11 +175,19 @@ func (n *Node) sendAppendEntriesTo(peer string) {
 //     in k round trips instead of k heartbeat intervals. Past baseIndex the
 //     peer needs the snapshot, and the retry sends it (sendAppendEntriesTo).
 //
-// A failed RPC is not retried here: the next heartbeat or Propose sends
-// the same entries again.
+// A failed RPC is not retried here, since an unreachable peer would be asked
+// again at once, as fast as the transport fails: the next heartbeat or Propose
+// sends the same entries again. After a success that leaves entries unsent
+// they go out at once.
 func (n *Node) handleAppendEntriesReply(peer string, args AppendEntriesArgs, reply AppendEntriesReply, err error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.role == Leader && args.Term == n.currentTerm {
+		// The request is answered or failed, so the next one may go. The map
+		// belongs to one leadership, and a node leads a term at most once, so
+		// this clears the flag only of the request it belongs to.
+		delete(n.appendInFlight, peer)
+	}
 	if err != nil {
 		n.logger.Debug("AppendEntries failed",
 			"term", n.currentTerm, "role", n.role.String(), "peer", peer, "args_term", args.Term, "err", err)
@@ -183,12 +218,28 @@ func (n *Node) handleAppendEntriesReply(peer string, args AppendEntriesArgs, rep
 			n.nextIndex[peer] = match + 1
 		}
 		n.advanceCommitIndex()
+		if n.running() && n.nextIndex[peer] <= n.lastLogIndex() {
+			// Entries were appended while this request was out; Propose sent
+			// none to this peer (D043), so send them now rather than at the
+			// next heartbeat.
+			n.sendAppendEntriesTo(peer)
+		}
 		return
 	}
 
 	if args.PrevLogIndex+1 != n.nextIndex[peer] {
-		// nextIndex has moved since this request was sent: an earlier
-		// reply already stepped it back, or a success moved it on.
+		// nextIndex has moved since this request was sent: a snapshot
+		// installed meanwhile (the heartbeat after the base can be outstanding
+		// when it is), or a success moved it on. That event tried to send the
+		// entries from the new nextIndex, but this request was outstanding and
+		// it sent nothing (D043), so send them now. A nextIndex at or below
+		// the base is no such case, and sending would only repeat the
+		// heartbeat after the base that was just refused
+		// (TestRefusalAfterNextIndexMovedSendsFromTheNewOne,
+		// TestRefusalWithNextIndexAtTheBaseSendsNothing).
+		if n.running() && n.nextIndex[peer] > n.baseIndex && n.nextIndex[peer] <= n.lastLogIndex() {
+			n.sendAppendEntriesTo(peer)
+		}
 		return
 	}
 	// matchIndex+1 matters only for a follower that refuses to delete a

@@ -196,6 +196,9 @@ func TestLeaderSendsOneSnapshotAtATime(t *testing.T) {
 		// recorded it by the next tick, an election timeout later, steps down
 		// instead of sending the heartbeat this test counts (D041).
 		waitForReply(t, n, "n2")
+		// n3 has one AppendEntries outstanding at a time (D043), so the
+		// next heartbeat to it goes out only once the last has been answered.
+		waitForReply(t, n, "n3")
 		clock.AdvanceToNext() // more heartbeats while it is outstanding
 	}
 	// Each heartbeat to n3 is a request after the base with no entries.
@@ -293,6 +296,7 @@ func TestLeaderWithAReplacedLogSendsItsSnapshotAtTheBase(t *testing.T) {
 	n.nextIndex = map[string]int{"n2": 1, "n3": 9}
 	n.matchIndex = map[string]int{"n2": 0, "n3": 0}
 	n.snapshotSends = map[string]snapshotSend{}
+	n.appendInFlight = map[string]bool{}
 	n.sendAppendEntriesTo("n2")
 	n.mu.Unlock()
 	n.WaitForRPCs()
@@ -385,6 +389,7 @@ func testNoSnapshotToSend(t *testing.T, saved int) {
 	n.nextIndex = map[string]int{"n2": 2, "n3": 9}
 	n.matchIndex = map[string]int{"n2": 0, "n3": 0}
 	n.snapshotSends = map[string]snapshotSend{}
+	n.appendInFlight = map[string]bool{}
 	n.sendAppendEntriesTo("n2")
 	n.mu.Unlock()
 	n.WaitForRPCs()
@@ -482,6 +487,7 @@ func TestBackOffReachesTheCompactedBase(t *testing.T) {
 	n.nextIndex = map[string]int{"n2": 8, "n3": 9}
 	n.matchIndex = map[string]int{"n2": 0, "n3": 0}
 	n.snapshotSends = map[string]snapshotSend{}
+	n.appendInFlight = map[string]bool{}
 	n.mu.Unlock()
 	// A refusal at 5 puts nextIndex at 5, which needs the snapshot. A second
 	// refusal of the same request, or of the heartbeat after the base that is

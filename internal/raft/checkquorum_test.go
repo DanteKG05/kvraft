@@ -59,7 +59,7 @@ func TestLeaderStepsDownAnElectionTimeoutAfterTheLastReply(t *testing.T) {
 		t.Errorf("persisted %+v, want term 1 and the vote for n1 as they were", got)
 	}
 	n.mu.Lock()
-	if n.nextIndex != nil || n.matchIndex != nil || n.lastReply != nil || n.leaderCtx != nil {
+	if n.nextIndex != nil || n.matchIndex != nil || n.lastReply != nil || n.appendInFlight != nil || n.leaderCtx != nil {
 		t.Error("a leader that stepped down kept its leader state")
 	}
 	n.mu.Unlock()

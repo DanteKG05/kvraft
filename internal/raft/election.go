@@ -188,8 +188,8 @@ func (n *Node) quorum() int {
 }
 
 // becomeFollower makes the node a follower and drops the leader-only
-// state, keeping the invariant that nextIndex, matchIndex, snapshotSends and
-// lastReply are nil unless the node is leader (see Node). A leader stops sending heartbeats
+// state, keeping the invariant that nextIndex, matchIndex, snapshotSends,
+// appendInFlight and lastReply are nil unless the node is leader (see Node). A leader stops sending heartbeats
 // and cancels the ones in flight. An election in progress stops
 // counting votes, because replies only count while the node is a
 // candidate; its RPCs still in flight are left to finish, not cancelled
@@ -201,6 +201,7 @@ func (n *Node) becomeFollower() {
 	n.nextIndex = nil
 	n.matchIndex = nil
 	n.snapshotSends = nil
+	n.appendInFlight = nil
 	n.lastReply = nil
 }
 
@@ -235,6 +236,7 @@ func (n *Node) becomeLeader() {
 	n.nextIndex = make(map[string]int, len(n.peers))
 	n.matchIndex = make(map[string]int, len(n.peers))
 	n.snapshotSends = make(map[string]snapshotSend, len(n.peers))
+	n.appendInFlight = make(map[string]bool, len(n.peers))
 	n.lastReply = make(map[string]time.Time, len(n.peers))
 	now := n.clock.Now()
 	for _, p := range n.peers {

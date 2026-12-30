@@ -135,15 +135,20 @@ func TestLeaderSendsItsSnapshotToAPeerBehindTheBase(t *testing.T) {
 	if s := n.leaderStateForTest(); s.match["n3"] != 8 || s.next["n3"] != 9 {
 		t.Errorf("(matchIndex, nextIndex) of n3 = (%d, %d), want (8, 9)", s.match["n3"], s.next["n3"])
 	}
-	// n3 was sent a heartbeat after the base (3), then the entries after the
-	// snapshot (PrevLogIndex 6), and nothing that needed the discarded ones.
+	// n3 was sent a heartbeat after the base (3), then the entries after what
+	// it holds, and nothing that needed the discarded ones. The entries follow
+	// the snapshot (PrevLogIndex 6) when its reply is processed first. If the
+	// heartbeat's reply is, they follow the heartbeat instead (PrevLogIndex 3,
+	// D043): n3 had installed the snapshot by then, so it matched at 3, and
+	// the leader sends from there without waiting for the snapshot's reply.
 	var prev []int
 	for _, a := range tr.appendEntriesSent()[appendsBefore:] {
 		prev = append(prev, a.PrevLogIndex)
 	}
 	slices.Sort(prev)
-	if want := []int{3, 6, 8}; !slices.Equal(prev, want) {
-		t.Errorf("the requests after the heartbeat had PrevLogIndex %v, want %v (n2's heartbeat, the probe, the follow-up)", prev, want)
+	// 8 is n2's heartbeat.
+	if !slices.Equal(prev, []int{3, 6, 8}) && !slices.Equal(prev, []int{3, 3, 8}) {
+		t.Errorf("the requests after the heartbeat had PrevLogIndex %v, want [3 6 8] or [3 3 8] (the probe, the follow-up, n2's heartbeat)", prev)
 	}
 
 	// Caught up, n3 is not sent another snapshot.

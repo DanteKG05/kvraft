@@ -13,6 +13,11 @@ import (
 // dropped, ctx cancelled); it says nothing about whether the peer granted a
 // vote or accepted entries. Raft tolerates lost RPCs by retrying (§5.1).
 //
+// An RPC must return when its ctx is cancelled. A leader keeps one
+// AppendEntries outstanding per peer and cancels it an election timeout after
+// it was sent (DECISIONS.md D043); a transport that ignores ctx keeps that
+// peer from being sent anything until the call returns.
+//
 // The receiving node must not share memory with the sender's args: an
 // in-process implementation has to deep-copy Entries (including each
 // Command) and a snapshot's Data, otherwise leader and follower would alias

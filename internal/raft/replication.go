@@ -11,7 +11,8 @@ import (
 // AppendEntries the leader sends carries the entries a peer is missing,
 // and the replies move nextIndex and matchIndex and, through them,
 // commitIndex. The timer that sends a round to every peer is in
-// heartbeat.go. See DECISIONS.md D012.
+// heartbeat.go. At most one AppendEntries to a peer is outstanding, D043. See
+// DECISIONS.md D012.
 
 // Propose appends command to the log if this node is the running leader,
 // and starts replicating it to every peer at once rather than at the next
@@ -62,10 +63,10 @@ func (n *Node) Propose(command []byte) (index, term int, ok bool) {
 	return index, term, true
 }
 
-// sendAppendEntries sends one AppendEntries to every peer. The heartbeat
-// timer calls it every heartbeatInterval and Propose calls it for every
-// new entry. The caller must hold n.mu and the node must be the running
-// leader.
+// sendAppendEntries sends one AppendEntries to every peer that has none
+// outstanding (D043). The heartbeat timer calls it every heartbeatInterval
+// and Propose calls it for every new entry. The caller must hold n.mu and the
+// node must be the running leader.
 func (n *Node) sendAppendEntries() {
 	for _, peer := range n.peers {
 		n.sendAppendEntriesTo(peer)
@@ -108,6 +109,9 @@ func (n *Node) sendAppendEntries() {
 func (n *Node) sendAppendEntriesTo(peer string) {
 	next := n.nextIndex[peer]
 	if next <= n.baseIndex {
+		// Before the check below on purpose: the snapshot has its own limit
+		// (D030), and a request that hangs for an election timeout must not hold
+		// it up (TestSnapshotIsSentWhileAHeartbeatIsOutstanding).
 		n.sendSnapshotTo(peer)
 	}
 	if n.appendInFlight[peer] {
@@ -129,6 +133,8 @@ func (n *Node) sendAppendEntriesTo(peer string) {
 		Entries:      entries,
 	}
 	ctx, cancel := context.WithCancel(n.leaderCtx)
+	// electionTimeout is the shortest a follower waits, the bound D041's quorum
+	// check uses too, deliberately not a randomized timeout.
 	stopTimeout := n.clock.AfterFunc(n.electionTimeout, cancel)
 	n.appendInFlight[peer] = true
 	n.wg.Add(1)
@@ -228,7 +234,9 @@ func (n *Node) handleAppendEntriesReply(peer string, args AppendEntriesArgs, rep
 		// entries from the new nextIndex, but this request was outstanding and
 		// it sent nothing (D043), so send them now. A nextIndex at or below
 		// the base is no such case, and sending would only repeat the
-		// heartbeat after the base that was just refused.
+		// heartbeat after the base that was just refused
+		// (TestRefusalAfterNextIndexMovedSendsFromTheNewOne,
+		// TestRefusalWithNextIndexAtTheBaseSendsNothing).
 		if n.running() && n.nextIndex[peer] > n.baseIndex && n.nextIndex[peer] <= n.lastLogIndex() {
 			n.sendAppendEntriesTo(peer)
 		}

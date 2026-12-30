@@ -293,3 +293,23 @@ func TestRefusalAfterNextIndexMovedSendsFromTheNewOne(t *testing.T) {
 		t.Errorf("nextIndex[n2] = %d, want 3: the refusal answered a request that is not the current one", s.next["n2"])
 	}
 }
+
+// TestRefusalWithNextIndexAtTheBaseSendsNothing: when nextIndex is at or below
+// the base, a refusal that it has moved past is the heartbeat after the base
+// (D030), and sending again would only repeat it, as fast as the peer
+// refuses. The leader's base is 0 here, so nextIndex 0 stands for "at the base".
+func TestRefusalWithNextIndexAtTheBaseSendsNothing(t *testing.T) {
+	tr := &scriptedTransport{vote: grantAll}
+	n, _ := startLeaderWithLog(t, []string{"n2", "n3"}, tr, 2, 0, 1, 1)
+	n.WaitForRPCs()
+	n.mu.Lock()
+	n.nextIndex["n2"] = n.baseIndex
+	n.mu.Unlock()
+	sent := len(tr.appendEntriesSent())
+
+	n.handleAppendEntriesReply("n2", AppendEntriesArgs{Term: 2, LeaderID: "n1", PrevLogIndex: n.baseIndex}, AppendEntriesReply{Term: 2}, nil)
+	n.WaitForRPCs()
+	if got := len(tr.appendEntriesSent()) - sent; got != 0 {
+		t.Errorf("%d requests were sent after a refusal with nextIndex at the base, want 0", got)
+	}
+}

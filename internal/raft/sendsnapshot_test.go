@@ -276,6 +276,40 @@ func TestPeerWithinTheKeptEntriesIsNotSentASnapshot(t *testing.T) {
 	}
 }
 
+// TestSnapshotIsSentWhileAHeartbeatIsOutstanding: a peer behind the base is
+// sent the snapshot even though an AppendEntries to it is outstanding (D043).
+// That request can hang for an election timeout, and the snapshot has its own
+// limit (D030), so it must not wait behind it. The outstanding request also
+// means no second AppendEntries goes out.
+func TestSnapshotIsSentWhileAHeartbeatIsOutstanding(t *testing.T) {
+	tr := &scriptedTransport{}
+	var peer lagger // n2 holds nothing
+	tr.installSnapshot = peer.installSnapshot
+	cfg := validConfig()
+	cfg.Transport = tr
+	n, p := newNodeWithBase(t, cfg, baseLog{base: 5, baseTerm: 2, terms: []int{3, 3, 3}, commit: 6, term: 3})
+	if err := p.SaveSnapshot(Snapshot{LastIncludedIndex: 5, LastIncludedTerm: 2, Data: []byte("state")}); err != nil {
+		t.Fatal(err)
+	}
+	n.mu.Lock()
+	n.role = Leader
+	n.leaderCtx = context.Background()
+	n.nextIndex = map[string]int{"n2": 1, "n3": 9}
+	n.matchIndex = map[string]int{"n2": 0, "n3": 0}
+	n.snapshotSends = map[string]snapshotSend{}
+	n.appendInFlight = map[string]bool{"n2": true}
+	n.sendAppendEntriesTo("n2")
+	n.mu.Unlock()
+	n.WaitForRPCs()
+
+	if sent := tr.snapshotsSent(); len(sent) != 1 || sent[0].Snapshot.LastIncludedIndex != 5 {
+		t.Errorf("sent %+v, want the snapshot at 5", sent)
+	}
+	if sent := tr.appendEntriesSent(); len(sent) != 0 {
+		t.Errorf("sent %+v, want no AppendEntries while one is outstanding", sent)
+	}
+}
+
 // TestLeaderWithAReplacedLogSendsItsSnapshotAtTheBase covers a leader whose
 // log was replaced by a received snapshot (D028, D029): its base is the
 // snapshot's last entry, and a peer that lacks entries at or before it is

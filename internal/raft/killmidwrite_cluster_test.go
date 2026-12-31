@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -176,9 +177,7 @@ func (f killTempFile) Write(b []byte) (int, error) {
 	if f.k.dead() {
 		return 0, errKilled
 	}
-	f.k.mu.Lock()
-	f.k.ownVote = bytes.Contains(b, []byte(f.k.id))
-	f.k.mu.Unlock()
+	f.k.setOwnVote(b)
 	n, err := f.k.cutWrite(b, f.TempFile.Write)
 	f.k.mu.Lock()
 	f.k.tmpBytes = bytes.Clone(b[:f.k.kept])
@@ -249,14 +248,31 @@ func (c *cluster) killStateWrite(s *killStorage, id string, stage killStage, cut
 			if err != nil {
 				return err
 			}
-			k.mu.Lock()
-			k.ownVote = bytes.Contains(record, []byte(id))
-			k.mu.Unlock()
+			k.setOwnVote(record)
 			k.die(0, 0)
 			return errKilled
 		})
 	}
 	return k
+}
+
+// setOwnVote records whether the state record that is being saved is a vote
+// for the node itself, by reading it back the way a new process would, so the
+// test does not depend on the layout of the record.
+func (k *kill) setOwnVote(record []byte) {
+	scratch := filepath.Join(k.c.t.TempDir(), "state")
+	if err := os.WriteFile(scratch, record, 0o600); err != nil {
+		k.c.t.Error(err)
+		return
+	}
+	state, err := raft.NewFilePersister(scratch).LoadState()
+	if err != nil {
+		k.c.t.Errorf("the record that %s was saving does not decode: %v", k.id, err)
+		return
+	}
+	k.mu.Lock()
+	k.ownVote = state.VotedFor == k.id
+	k.mu.Unlock()
 }
 
 // mustHaveFired fails the test if the step that was meant to kill the node did
@@ -285,32 +301,28 @@ func (k *kill) crash() {
 	}
 }
 
-// cuts are the places a write can be cut, as a function of its length n.
-var cuts = []struct {
-	name string
-	cut  func(n int) int
-}{
-	{"nothing written", func(int) int { return 0 }},
-	{"inside the first field", func(int) int { return 3 }},
-	{"half", func(n int) int { return n / 2 }},
-	{"all but the last byte", func(n int) int { return n - 1 }},
-	{"everything, not fsynced", func(n int) int { return n }},
-}
+// The places a write can be cut, as functions of its length n.
+func cutNothing(int) int      { return 0 }
+func cutInsideField(int) int  { return 3 } // inside the first field of a record, the magic of a state file
+func cutAfterLength(int) int  { return 8 } // a log record's length and its checksum, and no more
+func cutHalf(n int) int       { return n / 2 }
+func cutLastByte(n int) int   { return n - 1 }
+func cutEverything(n int) int { return n } // all of it reaches the file, and the process dies before the fsync
 
 // logCuts are the places the process can die in the write of a log record:
 // before its length is complete, after the length and its checksum (the
-// shortest prefix that says how long the record is, logfile.go), part of the way
-// through, one byte short, and complete but not fsynced.
+// shortest prefix that says how long the record is, logfile.go), part of the
+// way through, one byte short, and complete but not fsynced.
 var logCuts = []struct {
 	name string
 	cut  func(n int) int
 }{
-	cuts[0],
-	cuts[1],
-	{"the length and its checksum", func(int) int { return 8 }},
-	cuts[2],
-	cuts[3],
-	cuts[4],
+	{"nothing written", cutNothing},
+	{"inside the first field", cutInsideField},
+	{"the length and its checksum", cutAfterLength},
+	{"half", cutHalf},
+	{"all but the last byte", cutLastByte},
+	{"everything, not fsynced", cutEverything},
 }
 
 // storedCommands returns the commands of the log that a new process reads from
@@ -335,7 +347,7 @@ func fileSize(t *testing.T, path string) int64 {
 }
 
 // TestClusterFollowerKilledMidLogWrite kills a follower in the write of the
-// record that holds the entry "x", at each of several cut points. The leader
+// record that holds the entry "x" (longEntry), at each of several cut points. The leader
 // and the other follower hold "x", which commits it. The dead follower's log
 // file ends with a torn record, or with a whole one that was never fsynced; a
 // new node over it holds the log it had before "x" in the first case and "x" in
@@ -392,11 +404,16 @@ func TestClusterFollowerKilledMidLogWrite(t *testing.T) {
 }
 
 // TestClusterLeaderKilledMidLogWrite kills a leader in the write of its own
-// entry "x", before it has sent the entry to anyone. Propose fails and nothing
+// entry "x" (longEntry), before it has sent the entry to anyone. Propose fails and nothing
 // acknowledged "x"; the others elect a new leader, which commits more, and the
 // old leader comes back over a log file that ends with a torn record or, if
 // the record was whole, with "x". Either way the new leader's log wins: "x" is
-// replaced and the committed entries stay.
+// replaced and the committed entries stay. This is the test that shows that
+// the first append after a restart cuts a torn tail off: the new leader's
+// records are shorter than the torn one, so a record written after the tail
+// and not over it would leave garbage in the file (the follower test cannot
+// show this, since its first record after the restart carries the long entry
+// again).
 func TestClusterLeaderKilledMidLogWrite(t *testing.T) {
 	for _, tc := range logCuts {
 		t.Run(tc.name, func(t *testing.T) {
@@ -457,11 +474,11 @@ var stateKills = []struct {
 	stage killStage
 	cut   func(n int) int
 }{
-	{"temporary file, nothing written", killWritingTemp, cuts[0].cut},
-	{"temporary file, inside the magic", killWritingTemp, func(int) int { return 3 }},
-	{"temporary file, half", killWritingTemp, cuts[2].cut},
-	{"temporary file, all but the last byte", killWritingTemp, cuts[3].cut},
-	{"temporary file, everything, not fsynced", killWritingTemp, cuts[4].cut},
+	{"temporary file, nothing written", killWritingTemp, cutNothing},
+	{"temporary file, inside the magic", killWritingTemp, cutInsideField},
+	{"temporary file, half", killWritingTemp, cutHalf},
+	{"temporary file, all but the last byte", killWritingTemp, cutLastByte},
+	{"temporary file, everything, not fsynced", killWritingTemp, cutEverything},
 	{"after the rename, before the directory fsync", killAfterRename, nil},
 }
 
@@ -482,6 +499,9 @@ func TestClusterNodeKilledMidStateWrite(t *testing.T) {
 	for _, tc := range stateKills {
 		t.Run(tc.name, func(t *testing.T) {
 			roles := map[bool]int{} // by ownVote
+			// ran counts the subtests that started, so that the check of the
+			// roles below is made only when the whole table ran: with -run
+			// selecting a subtest it could not hold.
 			ran := 0
 			for seed := range uint64(killSeeds) {
 				for pick := range 2 {

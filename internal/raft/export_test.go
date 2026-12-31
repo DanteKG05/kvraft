@@ -100,7 +100,9 @@ func (p *FilePersister) WrapLogFile(wrap func(LogFile) LogFile) bool {
 }
 
 // SetOpenTemp replaces the function p opens the temporary file of a replaced
-// file with (the state file, the snapshot file, a compacted log).
+// file with (the state file, the snapshot file, a compacted log). It takes
+// p.mu, which a save of the state holds but a save of the snapshot does not
+// (snapshotMu), so call it only while no snapshot is being saved.
 func (p *FilePersister) SetOpenTemp(f func(path string) (TempFile, error)) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

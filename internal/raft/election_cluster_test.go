@@ -186,7 +186,12 @@ type cluster struct {
 	// a write (killmidwrite_cluster_test.go): they answer nothing and
 	// settle and leaders skip them, but they stay in nodes until the test
 	// calls crash for them, which stops them, and recover. killMu guards it,
-	// since the kill happens on the node's own goroutine.
+	// since the kill happens on the node's own goroutine. A killed node is
+	// deliberately not in down: only running and settle know about it, and
+	// crashed and the helpers that read down (the fault clients, the
+	// schedules) do not, so a test that kills a node uses none of those until
+	// it has called kill.crash for it (not cluster.crash, which would not put
+	// back the temporary file the dead process left).
 	killMu sync.Mutex
 	killed map[string]bool
 	// dropMu guards drop, which, if set, selects the AppendEntries RPCs the

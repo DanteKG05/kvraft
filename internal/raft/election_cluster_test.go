@@ -182,6 +182,13 @@ type cluster struct {
 	// its Status is that of a process that is gone, so settle and leaders
 	// skip it.
 	down map[string]bool
+	// killed holds the nodes whose process a test has killed in the middle of
+	// a write (killmidwrite_cluster_test.go): they answer nothing and
+	// settle and leaders skip them, but they stay in nodes until the test
+	// calls crash for them, which stops them, and recover. killMu guards it,
+	// since the kill happens on the node's own goroutine.
+	killMu sync.Mutex
+	killed map[string]bool
 	// dropMu guards drop, which, if set, selects the AppendEntries RPCs the
 	// cluster loses (see setDrop).
 	dropMu sync.Mutex
@@ -240,6 +247,7 @@ func startCluster(t *testing.T, size int, seed uint64, o nodeOptions) *cluster {
 		committed:    make(map[int]raft.LogEntry),
 		restarts:     make(map[string]int),
 		down:         make(map[string]bool),
+		killed:       make(map[string]bool),
 	}
 	for i := 1; i <= size; i++ {
 		c.ids = append(c.ids, fmt.Sprintf("n%d", i))
@@ -273,8 +281,9 @@ func startCluster(t *testing.T, size int, seed uint64, o nodeOptions) *cluster {
 // writes fail through it will have to close it here.
 //
 // The crash happens between two steps in simulated time, so no write is cut
-// short; cutting one short is #62. crash then settles the others. The node
-// must be running.
+// short; cutting one short is what kill does (killmidwrite_cluster_test.go,
+// D044), and crash is how a killed node is then stopped. crash then settles
+// the others. The node must be running or killed.
 func (c *cluster) crash(id string) {
 	c.t.Helper()
 	n, ok := c.nodes[id]
@@ -319,6 +328,9 @@ func (c *cluster) recover(id string) {
 	c.net.Register(id, n)
 	c.nodes[id] = n
 	delete(c.down, id)
+	c.killMu.Lock()
+	delete(c.killed, id)
+	c.killMu.Unlock()
 	n.Start()
 	c.t.Cleanup(n.Stop) // Stop is idempotent, so this does not depend on startNodes' cleanup
 	c.settle()
@@ -362,12 +374,14 @@ func (c *cluster) restart(id string) {
 	c.recover(id)
 }
 
-// running returns the IDs of the nodes that are not crashed, in the order of
-// c.ids.
+// running returns the IDs of the nodes that are neither crashed nor killed, in
+// the order of c.ids.
 func (c *cluster) running() []string {
+	c.killMu.Lock()
+	defer c.killMu.Unlock()
 	var out []string
 	for _, id := range c.ids {
-		if !c.down[id] {
+		if !c.down[id] && !c.killed[id] {
 			out = append(out, id)
 		}
 	}
@@ -547,11 +561,12 @@ func (c *cluster) fireNext() {
 // holds is checked again once it recovers.
 func (c *cluster) settle() {
 	c.t.Helper()
-	up := c.running()
-	for _, id := range up {
+	for _, id := range c.running() {
 		c.nodes[id].WaitForRPCs()
 	}
-	for _, id := range up {
+	// A node can be killed while the RPCs are finishing (kill.die), so the
+	// nodes to check are the ones still running afterwards.
+	for _, id := range c.running() {
 		s := c.nodes[id].Status()
 		base, log, stored, err := c.nodes[id].LogState()
 		if err != nil {

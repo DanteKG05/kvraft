@@ -69,3 +69,47 @@ func (n *Node) LogState() (base int, log, stored []LogEntry, err error) {
 	}
 	return n.baseIndex, append([]LogEntry(nil), n.entriesFrom(n.baseIndex+1)...), stored, nil
 }
+
+// LogFile and TempFile name the interfaces through which a FilePersister
+// writes its log file and the temporary file of a replaced file, so that a
+// test in raft_test can wrap them (DECISIONS.md D044).
+type (
+	LogFile  = logFile
+	TempFile = tempFile
+)
+
+// OpenTemp is the default way a FilePersister opens a temporary file, for a
+// wrapper that passes the call on.
+func OpenTemp(path string) (TempFile, error) { return openTemp(path) }
+
+// Path returns the path of p's state file; the log file, the snapshot file and
+// the temporary files are named after it.
+func (p *FilePersister) Path() string { return p.path }
+
+// WrapLogFile replaces p's open log file with wrap(file), and reports false
+// if p has not opened its log file yet, which it does on its first write.
+// The wrapper sees every write, truncation and fsync that follows.
+func (p *FilePersister) WrapLogFile(wrap func(LogFile) LogFile) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.logF == nil {
+		return false
+	}
+	p.logF = wrap(p.logF)
+	return true
+}
+
+// SetOpenTemp replaces the function p opens the temporary file of a replaced
+// file with (the state file, the snapshot file, a compacted log).
+func (p *FilePersister) SetOpenTemp(f func(path string) (TempFile, error)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.openTemp = f
+}
+
+// SetSyncDir replaces the function p fsyncs a directory with.
+func (p *FilePersister) SetSyncDir(f func(dir string) error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.syncDir = f
+}

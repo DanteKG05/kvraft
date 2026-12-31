@@ -28,7 +28,8 @@ import (
 // node's log file after each step, including the truncations that replace
 // conflicting entries. A restart here stops the node between two steps, so
 // no write is ever cut short: torn files are the subject of the tests in
-// logfile_test.go and persist_test.go, and killing nodes mid-write is M6.
+// logfile_test.go and persist_test.go, and killmidwrite_cluster_test.go kills
+// nodes mid-write (D044).
 
 // restartSeeds is how many seeds each restart test runs.
 const restartSeeds = 5

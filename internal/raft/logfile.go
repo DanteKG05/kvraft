@@ -91,7 +91,7 @@ type logFile interface {
 // openLog opens the log file at path for reading and writing, creating it
 // with mode 0600 if it does not exist. It is the default of
 // FilePersister.openLog; a test replaces the field to make the header write
-// or the fsync that follows it fail (D039).
+// or the fsync that follows it fail (D045).
 func openLog(path string) (logFile, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {

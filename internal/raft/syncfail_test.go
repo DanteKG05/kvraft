@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -297,6 +298,72 @@ func TestFilePersisterFirstAppendSyncFailure(t *testing.T) {
 	p.syncDir = syncDir
 	mustAppend(t, p, 1, a, b)
 	checkLog(t, NewFilePersister(path), 0, 0, a, b)
+}
+
+// closeCounter counts the Close calls on a log file.
+type closeCounter struct {
+	logFile
+	closed int
+}
+
+func (c *closeCounter) Close() error {
+	c.closed++
+	return c.logFile.Close()
+}
+
+// TestFilePersisterFirstAppendHeaderFailure: the first write creates the log
+// file, writes its header and fsyncs it before the directory. If the header
+// write stops half way or the fsync fails, nothing is stored, the file is
+// closed, the same persister and a new one both see an empty log, and the
+// next call, with the disk healthy, writes the header again and stores its
+// entries (D045).
+func TestFilePersisterFirstAppendHeaderFailure(t *testing.T) {
+	tests := []struct {
+		name                string
+		failWrite, failSync bool
+		want                string // part of the error AppendEntries returns: the injected failure stopped the call
+		headerBytes         int64  // what the failed call leaves in the file
+	}{
+		{"write", true, false, "disk full", int64(logHeaderSize) / 2}, // failingFile writes half
+		{"fsync", false, true, "fsync failed", int64(logHeaderSize)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := statePath(t)
+			p := NewFilePersister(path)
+			a, b := entry(1, "a"), entry(1, "b")
+			var files []*closeCounter
+			p.openLog = func(path string) (logFile, error) {
+				f, err := openLog(path)
+				if err != nil {
+					return nil, err
+				}
+				c := &closeCounter{logFile: &failingFile{logFile: f, failWrite: tt.failWrite, failSync: tt.failSync}}
+				files = append(files, c)
+				return c, nil
+			}
+
+			err := p.AppendEntries(1, []LogEntry{a})
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("AppendEntries with a failing header %s: error = %v, want one containing %q", tt.name, err, tt.want)
+			}
+			if len(files) != 1 || files[0].closed != 1 {
+				t.Errorf("after the failed call: %d files opened, closes = %v, want one file, closed once", len(files), files)
+			}
+			if got := len(readFile(t, path+".log")); int64(got) != tt.headerBytes {
+				t.Errorf("log file holds %d bytes after the failure, want %d", got, tt.headerBytes)
+			}
+			checkLog(t, p, 0, 0)
+			checkLog(t, NewFilePersister(path), 0, 0)
+
+			// The disk is healthy again: the next call opens the file
+			// afresh, and truncates and rewrites what the failure left.
+			p.openLog = openLog
+			mustAppend(t, p, 1, a, b)
+			checkLog(t, p, 0, 0, a, b)
+			checkLog(t, NewFilePersister(path), 0, 0, a, b)
+		})
+	}
 }
 
 // TestNodeRefusesVoteItCouldNotSync: a node whose save of the vote fails at an

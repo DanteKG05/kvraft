@@ -451,11 +451,13 @@ type FilePersister struct {
 	logOnDisk   int64   // length of the file when it was last read or written
 	logBroken   error   // set when the file's state is unknown after a failure
 
-	// openTemp creates the temporary file that replaceFile writes, and
-	// syncDir makes a rename in a directory durable. They are the functions
-	// of the same names except in tests, which make a write, an fsync or the
-	// directory fsync fail.
+	// openTemp creates the temporary file that replaceFile writes, openLog
+	// opens the log file for openLogLocked, and syncDir makes a rename or a
+	// new file in a directory durable. They are the functions of the same
+	// names except in tests, which make a write, an fsync or the directory
+	// fsync fail.
 	openTemp func(path string) (tempFile, error)
+	openLog  func(path string) (logFile, error)
 	syncDir  func(dir string) error
 
 	snapshotMu sync.Mutex // serializes the snapshot file's operations
@@ -467,7 +469,7 @@ var _ Persister = (*FilePersister)(nil)
 // path, its log at path+".log" and its snapshot at path+".snapshot". It
 // touches no file until one of its methods is called.
 func NewFilePersister(path string) *FilePersister {
-	return &FilePersister{path: path, openTemp: openTemp, syncDir: syncDir}
+	return &FilePersister{path: path, openTemp: openTemp, openLog: openLog, syncDir: syncDir}
 }
 
 // SaveState durably replaces the stored state with s. If it returns an

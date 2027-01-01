@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -297,6 +298,55 @@ func TestFilePersisterFirstAppendSyncFailure(t *testing.T) {
 	p.syncDir = syncDir
 	mustAppend(t, p, 1, a, b)
 	checkLog(t, NewFilePersister(path), 0, 0, a, b)
+}
+
+// TestFilePersisterFirstAppendHeaderFailure: the first write creates the log
+// file, writes its header and fsyncs it before the directory. If the header
+// write stops half way or the fsync fails, nothing is stored, the same
+// persister and a new one both see an empty log, and the next call, with the
+// disk healthy, writes the header again and stores its entries.
+func TestFilePersisterFirstAppendHeaderFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		file func(f logFile) *failingFile
+		// want is a part of the error AppendEntries returns, which shows that
+		// the injected failure was the one that stopped the call.
+		want string
+	}{
+		{"write", func(f logFile) *failingFile { return &failingFile{logFile: f, failWrite: true} }, "disk full"},
+		{"fsync", func(f logFile) *failingFile { return &failingFile{logFile: f, failSync: true} }, "fsync failed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := statePath(t)
+			p := NewFilePersister(path)
+			a, b := entry(1, "a"), entry(1, "b")
+			opened := 0
+			p.openLog = func(path string) (logFile, error) {
+				f, err := openLog(path)
+				if err != nil {
+					return nil, err
+				}
+				opened++
+				return tt.file(f), nil
+			}
+
+			err := p.AppendEntries(1, []LogEntry{a})
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("AppendEntries with a failing header %s: error = %v, want one containing %q", tt.name, err, tt.want)
+			}
+			if opened != 1 {
+				t.Errorf("log file opened %d times by the first call, want 1", opened)
+			}
+			checkLog(t, p, 0, 0)
+			checkLog(t, NewFilePersister(path), 0, 0)
+
+			p.openLog = openLog
+			mustAppend(t, p, 1, a, b)
+			checkLog(t, p, 0, 0, a, b)
+			checkLog(t, NewFilePersister(path), 0, 0, a, b)
+		})
+	}
 }
 
 // TestNodeRefusesVoteItCouldNotSync: a node whose save of the vote fails at an

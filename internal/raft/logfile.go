@@ -88,6 +88,18 @@ type logFile interface {
 	Close() error
 }
 
+// openLog opens the log file at path for reading and writing, creating it
+// with mode 0600 if it does not exist. It is the default of
+// FilePersister.openLog; a test replaces the field to make the header write
+// or the fsync that follows it fail (D039).
+func openLog(path string) (logFile, error) {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
 // encodeLogRecord returns the bytes of the record for AppendEntries(from,
 // entries). It fails for a call no node makes (an index below 1, a negative
 // term) or a record that the format cannot express, so that the file never
@@ -507,7 +519,7 @@ func (p *FilePersister) openLogLocked() error {
 	if p.logF != nil {
 		return nil
 	}
-	f, err := os.OpenFile(p.logPath(), os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := p.openLog(p.logPath())
 	if err != nil {
 		return fmt.Errorf("raft: opening log: %w", err)
 	}

@@ -140,6 +140,11 @@ type clientOp struct {
 	cmd      []byte
 	attempts int
 	stalled  bool
+	// nodeLost says that the node of an attempt crashed or was replaced while
+	// the write waited, whether or not the attempt had stalled by time first.
+	// retryStalled counts the retry that follows (faultStats.retriedAfterCrash)
+	// and clears it.
+	nodeLost bool
 	// done and cancel belong to a read: ReadBarrier's result, and the way to
 	// end it.
 	done   <-chan error
@@ -292,6 +297,10 @@ func (r *faultRun) retryStalled(stats *faultStats) {
 		r.lastNode[p.op.Client] = id
 		p.id, p.node, p.index, p.term, p.step, p.stalled = id, node, index, term, r.stepNo, false
 		stats.retries++
+		if p.nodeLost {
+			stats.retriedAfterCrash++
+			p.nodeLost = false
+		}
 		r.note("%v: retry %d via %s: proposed by %s as entry %d of term %d", p.op, p.attempts, via, id, index, term)
 	}
 }
@@ -418,7 +427,7 @@ func (r *faultRun) resolve(p *clientOp, final bool, stats *faultStats) bool {
 	gone := c.down[p.id] || c.nodes[p.id] != p.node
 	switch {
 	case gone && !final && p.retryable():
-		p.stalled = true
+		p.stalled, p.nodeLost = true, true
 		return false
 	case gone:
 		r.giveUp(p, "its node crashed", stats)
@@ -484,6 +493,7 @@ func (r *faultRun) finishWrite(p *clientOp, stats *faultStats) {
 		p.op.Return = linearize.NoReturn
 		r.history = append(r.history, p.op)
 		stats.lost++
+		stats.replacedAfterRetry++
 		r.note("%v: unknown, the entry of attempt %d was replaced and an earlier one may not have been", p.op, p.attempts)
 	case errors.Is(err, raft.ErrEntryCompacted):
 		p.op.Return = linearize.NoReturn

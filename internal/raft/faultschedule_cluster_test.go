@@ -107,7 +107,8 @@ type faultStats struct {
 	// attempt's entry another leader replaced, which are recorded as NoReturn
 	// because an earlier attempt may have taken effect (finishWrite);
 	// retriedAfterCrash counts the retries that a node accepted after the node
-	// of the write's previous attempt had crashed (resolve, retryStalled). Each
+	// of the write's previous attempt had crashed, or had been replaced by a
+	// restart (resolve, retryStalled). Each
 	// is also counted in lost or retries. They are separate because the weights
 	// of the steps could stop reaching either path without failing anything else.
 	replacedAfterRetry, retriedAfterCrash int
@@ -435,9 +436,11 @@ func runFaultSchedule(t *testing.T, size int, seed uint64, open func(*testing.T)
 // restarts from a snapshot all fall among the faults. Time moves only through
 // the cluster's fake clock.
 func TestClusterSurvivesRandomFaultSchedules(t *testing.T) {
-	// all sums the four configurations, for the one count that is too rare to
-	// require of each (replacedAfterRetry, D046).
+	// all sums the configurations that ran, for the one count that is too rare
+	// to require of each (replacedAfterRetry, D046); ran counts them, so that a
+	// run narrowed with -run to fewer than four does not apply the floor.
 	var all faultStats
+	ran := 0
 	for _, storage := range []struct {
 		name string
 		open func(*testing.T) persisterOpener
@@ -476,7 +479,7 @@ func TestClusterSurvivesRandomFaultSchedules(t *testing.T) {
 					{"partitions", total.partitions}, {"cuts", total.cuts},
 				} {
 					if f.n == 0 {
-						t.Errorf("the %d schedules took no %s between them: %+v (a floor on what the schedules cover: if only the retries or the requests in two entries are short, raise faultSeeds, see D042)", faultSeeds, f.name, total)
+						t.Errorf("the %d schedules took no %s between them: %+v (a floor on what the schedules cover: if only the retries or the requests in two entries are short, raise faultSeeds, see D042 and D046)", faultSeeds, f.name, total)
 					}
 				}
 				// The point of keeping a node down: the others compact their logs
@@ -489,15 +492,17 @@ func TestClusterSurvivesRandomFaultSchedules(t *testing.T) {
 					t.Errorf("only %d of %d schedules compacted a log; they do not exercise snapshots", total.compacted, faultSeeds)
 				}
 				all.add(total)
+				ran++
 			})
 		}
 	}
 	// A write that was sent again and whose latest entry another leader
 	// replaced needs a deposed leader that accepted an attempt, a retry that
-	// reaches the new leader, and a heal before the write's wait runs out. Across
-	// 100 seeds a configuration has none to three of them, so each of the four
-	// cannot be required to have one; the four together can (D046).
-	if !t.Failed() && all.replacedAfterRetry == 0 {
+	// reaches the new leader, and a heal before the write's wait runs out. A
+	// configuration often has none, so it cannot be required of each; the four
+	// together can (D046). A run narrowed to fewer configurations skips the
+	// floor, since it would fail by chance.
+	if ran == 4 && !t.Failed() && all.replacedAfterRetry == 0 {
 		t.Errorf("the %d schedules of each of the four configurations took no retried write whose latest entry was replaced between them: %+v (raise faultSeeds, see D046)", faultSeeds, all)
 	}
 }
